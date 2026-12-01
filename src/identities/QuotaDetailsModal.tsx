@@ -476,14 +476,37 @@ export function QuotaDetailsModal({
                   <span className="quota-details-strong">{resets && !resets.ended
                     ? t('identityCard.manualResetsCount', {count: resets.remaining, v0: resets.remaining})
                     : resets?.ended ? t('identityCard.manualResetsEnded') : t('identityCard.notProvided')}</span>
+                  {resets?.source === 'manual' && (
+                    <small>{t('identityCard.manualBadge')}</small>
+                  )}
                   {resetUrgency && resetExpiresAt ? (
                     <small className="identity-reset-urgency-badge" data-urgency={resetUrgency}>
                       {t('quota.manualResetsExpiringSoon', {countdown: formatCompactEta(resetExpiresAt, nowSec)})}
                       {resetExpiryClock ? ` · ${resetExpiryClock}` : ''}
                     </small>
+                  ) : resetExpiresAt && resets?.source === 'manual' && resets.expiryYmd ? (
+                    <small>
+                      {t('quota.manualResetsValidUntil')}{' '}
+                      {new Date(resetExpiresAt * 1000).toLocaleDateString(locale === 'zh' ? 'zh-CN' : 'en-US', {
+                        year: 'numeric',
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </small>
                   ) : resetExpiresAt && resetExpiryClock ? (
                     <small>{t('quota.manualResetsValidUntil')} {resetExpiryClock}</small>
                   ) : null}
+                  {quotaDetails && (
+                    <button
+                      type="button"
+                      className="identity-expiry-inline-edit"
+                      data-open-resets-calibration
+                      disabled={busy || loading || !!state?.recovery}
+                      onClick={() => onOpenExpiryEditor(detailsAreCurrent ? 'current' : quotaDetails.id, quotaDetails.name, detailsSummary)}
+                    >
+                      {t('identityCard.editExpiryShort')}
+                    </button>
+                  )}
                   {(resets?.remaining ?? 0) > 0 && (detailsQuota?.used7d ?? 0) >= 90 && quotaDetails?.expectedIdentity && (
                     <>
                       <button

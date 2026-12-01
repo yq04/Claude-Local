@@ -1,5 +1,5 @@
 // [INPUT]: Windows external links, exact Claude OAuth+PKCE URL shape and proven local CLI identity/profile binding.
-// [OUTPUT]: An authorization page in the existing CLI-bound profile (`LaunchPurpose::OAuth` with `enable_quota_bridge: false`, ensured non-zero seed, Kill-Switch launch-route guard, `SingletonLock` safety check, readiness wait, and `notify_browser_activity`) while the selected warming profile/session stays untouched.
+// [OUTPUT]: An authorization page in the existing CLI-bound profile (`LaunchPurpose::OAuth` with `enable_quota_bridge: false`, ensured non-zero seed, `LaunchRuntimeSnapshot` drift restart & persistence, Kill-Switch launch-route guard, `SingletonLock` safety check, readiness wait, and `notify_browser_activity`) while the selected warming profile/session stays untouched.
 // [POS]: Private external-link guard; no general URL IPC, authorization request, credential refresh, URL logging or fallback to warming.
 // [PROTOCOL]: Update header on change and check CLAUDE.md.
 use super::*;
@@ -177,9 +177,17 @@ fn launch_authorization_locked(
     let config = load_config_ensured_seed(&root_dir, &target.scope, Some(&target.slot))?;
     let machine = config::machine()?;
     config.validate(&machine)?;
-    let running = profile::running(&target.profile)?;
+    let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::OAuth);
+    let state = app.state::<Browser>();
+    let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
+    let mut running = profile::running(&target.profile)?;
+    let drifted = running
+        && quota_connection::launch_config_drifted(
+            state.read_launched_config(&target.scope, &target.slot).as_ref(),
+            &desired,
+        );
     super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&target.slot), &config, &machine)?;
-    config::preflight_browser_launch_policy(&config, &machine, !running)?;
+    config::preflight_browser_launch_policy(&config, &machine, !running || drifted)?;
     let engine = prepare_engine(app)?;
     let mut args = config::arguments_with_options(
         &config,
@@ -187,7 +195,7 @@ fn launch_authorization_locked(
         &target.profile,
         "",
         &version(&engine),
-        config::LaunchOptions::for_purpose(config::LaunchPurpose::OAuth),
+        options,
     );
     args.pop();
     args.push(url.0.clone());
@@ -199,10 +207,16 @@ fn launch_authorization_locked(
     {
         return Err(FAILED.into());
     }
+    if drifted {
+        profile::quit(&target.profile)?;
+        state.clear_launched_config(&target.scope, &target.slot);
+        running = false;
+    }
     if !running {
         super::launch::prepare_slot_singleton_for_launch(&root_dir, &target.profile)?;
         profile::preferences(&target.profile, &config, &machine)?;
     }
+    profile::invalidate_running_memo(&target.profile);
     let mut child = Command::new(binary(&engine))
         .args(args)
         .stdin(Stdio::null())
@@ -212,6 +226,7 @@ fn launch_authorization_locked(
         .map_err(|_| FAILED)?;
     if !running {
         super::launch::wait_scope_launch_ready(&target.profile, &mut child)?;
+        state.record_launched_config(&target.scope, &target.slot, &desired);
     }
     super::kill_switch::on_managed_browser_spawned(app, true);
     std::thread::spawn(move || {

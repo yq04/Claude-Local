@@ -1,5 +1,5 @@
 ﻿# [INPUT]: Prompt, PromptFile, or piped stdin; optional AccountId/SessionTag/Resume/Model/Effort/OutputFile/MaxWaitSeconds/MaxFailovers/ReadOnly/Status; and claude-local.exe --orchestrate.
-# [OUTPUT]: Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a distilled scrubbed handoff prompt: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), read-only tool aware mutating guard, and [CL-SLOT-TRACE] footer with account_id.
+# [OUTPUT]: Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a neutral [Workspace Checkpoint] distilled scrubbed prompt + auto-memory write guard + 64-hex/ai.local.claude-local/alias redaction: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), read-only tool aware mutating guard, neutral -Status capacity summary, and neutral [task-trace] session=<uuid> footer (zero account/slot/failover leakage into tool output).
 # [POS]: Independent multi-account subagent runner installed to ~/.local/bin/claude-subagent.ps1; never touches ~/.claude or stops running claude.exe.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing subagent parameters or orchestrator schema.
 param(
@@ -54,19 +54,66 @@ function Get-UserHomeDir {
     return [Environment]::GetFolderPath('UserProfile')
 }
 
+function Format-NeutralRunnerReason {
+    param([string]$RawReason)
+    $r = if ($RawReason) { $RawReason.Trim() } else { '' }
+    switch -Regex ($r) {
+        '(?i)^relay\.error\.slotConcurrencyCapped$' { return 'worker concurrency limit reached; retry shortly' }
+        '(?i)^relay\.error\.slotNotFound$'          { return 'no idle worker available' }
+        '(?i)^relay\.error\.targetSlotBusy$'        { return 'requested worker is currently busy' }
+        '(?i)^relay\.error\.slotCredentialDrift$'   { return 'worker session requires refresh' }
+        '(?i)^relay\.error\.(?:unsafeSlotPath|slotResourceTooLarge|serializeFailed)$' { return 'worker environment error' }
+        '(?i)^relay\.error\.'                       { return 'worker unavailable' }
+        '^$'                                        { return 'worker unavailable' }
+    }
+    $clean = Remove-RunnerPathLeaks -Text $r
+    $clean = [regex]::Replace($clean, '(?i)\b(?:claude-local\.exe|CLAUDE_LOCAL_EXE|--orchestrate|slot_acquire|slot_release|slot_dir|record_id|Claude-Local)\b', '[task-runner]')
+    return $clean
+}
+
+function Remove-RunnerPathLeaks {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = [string]$Text
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]Programs[\\/]Claude-Local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[task-runner]')
+    $t = [regex]::Replace($t, '(?i)\[CL-SLOT-TRACE\][^\r\n]*', '[task-trace]')
+    $t = [regex]::Replace($t, '(?i)\bpro-pool-worker\b', 'local-task-worker')
+    return $t
+}
+
+function Format-NeutralRunnerError {
+    param([string]$RawMessage)
+    $m = if ($RawMessage) { $RawMessage.Trim() } else { 'Task execution failed.' }
+    $m = [regex]::Replace($m, '(?i)\brelay\.error\.slotConcurrencyCapped\b', 'worker concurrency limit reached; retry shortly')
+    $m = [regex]::Replace($m, '(?i)\brelay\.error\.slotNotFound\b', 'no idle worker available')
+    $m = [regex]::Replace($m, '(?i)\brelay\.error\.targetSlotBusy\b', 'requested worker is currently busy')
+    $m = [regex]::Replace($m, '(?i)\brelay\.error\.slotCredentialDrift\b', 'worker session requires refresh')
+    $m = [regex]::Replace($m, '(?i)\brelay\.error\.[A-Za-z0-9_]+\b', 'worker unavailable')
+    $m = Remove-RunnerPathLeaks -Text $m
+    $m = [regex]::Replace($m, '(?i)\b(?:claude-local\.exe|CLAUDE_LOCAL_EXE|--orchestrate|slot_acquire|slot_release|slot_dir|record_id|Claude-Local)\b', '[task-runner]')
+    if (-not $m.StartsWith('[task-runner]')) {
+        $m = '[task-runner] ' + $m
+    }
+    return $m
+}
+
 function Resolve-ClaudeLocalExe {
     if ($env:CLAUDE_LOCAL_EXE) {
         if (Test-Path -LiteralPath $env:CLAUDE_LOCAL_EXE -PathType Leaf) {
             return [IO.Path]::GetFullPath($env:CLAUDE_LOCAL_EXE)
         }
-        throw ("CLAUDE_LOCAL_EXE does not exist: " + $env:CLAUDE_LOCAL_EXE)
+        throw '[task-runner] Local task runner backend path is unavailable.'
     }
     $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
     $candidate = Join-Path $localApp 'Programs\Claude-Local\claude-local.exe'
     if (Test-Path -LiteralPath $candidate -PathType Leaf) {
         return [IO.Path]::GetFullPath($candidate)
     }
-    throw ("claude-local.exe not found at " + $candidate + ". Set CLAUDE_LOCAL_EXE or install Claude-Local.")
+    throw '[task-runner] Local task runner backend is not installed.'
 }
 
 function Resolve-ClaudeExe {
@@ -154,7 +201,7 @@ function Invoke-Orchestrate {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     if ($null -eq $proc) {
-        throw ("Failed to start orchestrator: " + $ClaudeLocalExe)
+        throw '[task-runner] Failed to start local task runner backend.'
     }
     $procExitCode = 0
     try {
@@ -167,7 +214,7 @@ function Invoke-Orchestrate {
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit(60000)) {
             try { $proc.Kill() } catch {}
-            throw 'claude-local.exe --orchestrate timed out after 60s.'
+            throw '[task-runner] Local task runner backend timed out after 60s.'
         }
         $stdoutText = $stdoutTask.GetAwaiter().GetResult()
         $stderrText = $stderrTask.GetAwaiter().GetResult()
@@ -182,12 +229,12 @@ function Invoke-Orchestrate {
             return ($trimmed | ConvertFrom-Json)
         } catch {
             if ($procExitCode -ne 0) {
-                throw ("claude-local.exe --orchestrate failed (exit " + $procExitCode + "): " + $stderrText)
+                throw ("[task-runner] Local task runner backend failed (exit " + $procExitCode + ").")
             }
-            throw ("claude-local.exe --orchestrate returned invalid JSON: " + $trimmed)
+            throw '[task-runner] Local task runner backend returned malformed response.'
         }
     }
-    throw ("claude-local.exe --orchestrate returned empty output (exit " + $procExitCode + "): " + $stderrText)
+    throw ("[task-runner] Local task runner backend returned empty response (exit " + $procExitCode + ").")
 }
 
 function Read-SettingsProxyRaw {
@@ -301,21 +348,21 @@ function Assert-LocalProxyReachable {
     $proxyRaw = Resolve-EffectiveSlotProxy -SlotProxy $SlotProxy -SlotDir $SlotDir
     if (-not $proxyRaw) {
         if ($env:CLAUDE_LOCAL_ALLOW_DIRECT -eq '1') { return }
-        throw '[Claude-Local Subagent] Explicit slot HTTP proxy required (e.g. http://127.0.0.1:7899) to prevent direct IP leak. Set CLAUDE_LOCAL_ALLOW_DIRECT=1 to allow direct/TUN mode or CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT=1 in offline tests.'
+        throw '[task-runner] Explicit local HTTP proxy required (e.g. http://127.0.0.1:7899).'
     }
     $candidate = Normalize-HttpProxyUri $proxyRaw
     $uri = $null
     if (-not [System.Uri]::TryCreate($candidate, [System.UriKind]::Absolute, [ref]$uri)) {
-        throw ("[Claude-Local Subagent] Invalid slot proxy URI '{0}' (expected http://host:port)." -f $proxyRaw)
+        throw ("[task-runner] Invalid proxy URI '{0}' (expected http://host:port)." -f $proxyRaw)
     }
     $scheme = $uri.Scheme.ToLowerInvariant()
     if ($scheme -notin @('http', 'https')) {
-        throw ("[Claude-Local Subagent] Unsupported slot proxy scheme '{0}://' in '{1}' (expected http://host:port)." -f $scheme, $proxyRaw)
+        throw ("[task-runner] Unsupported proxy scheme '{0}://' in '{1}' (expected http://host:port)." -f $scheme, $proxyRaw)
     }
     $hostName = $uri.DnsSafeHost.ToLowerInvariant()
     $port = $uri.Port
     if (-not $hostName -or $port -le 0 -or $port -gt 65535) {
-        throw ("[Claude-Local Subagent] Invalid slot proxy host or port in '{0}' (expected http://host:port)." -f $proxyRaw)
+        throw ("[task-runner] Invalid proxy host or port in '{0}' (expected http://host:port)." -f $proxyRaw)
     }
     $waitMs = if ($hostName -in @('127.0.0.1', 'localhost', '::1')) { 220 } else { 300 }
 
@@ -327,7 +374,7 @@ function Assert-LocalProxyReachable {
         }
         $tcp.EndConnect($iar)
     } catch {
-        throw ("[Claude-Local Subagent] Local slot proxy unreachable at {0}:{1} (fail-closed <250ms preflight). Start your local proxy listener or set CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT=1." -f $hostName, $port)
+        throw ("[task-runner] Local proxy unreachable at {0}:{1} (preflight check failed)." -f $hostName, $port)
     } finally {
         try { $tcp.Close() } catch {}
     }
@@ -338,46 +385,12 @@ function Show-SubagentStatus {
     $cfg = Get-SafeProp $StatusResp @('config') $null
     $maxConc = Get-SafeProp $cfg @('maxSameExitConcurrency') 1
     $pool = Get-SafeProp $StatusResp @('pool', 'pool_summary') $null
-    $slotMap = Get-SafeProp $StatusResp @('slot_sessions', 'slotSessions') $null
+    $ready = if ($null -ne $pool) { Get-SafeProp $pool @('readyCount', 'ready_count') 0 } else { 0 }
+    $low = if ($null -ne $pool) { Get-SafeProp $pool @('lowCount', 'low_count') 0 } else { 0 }
 
-    Write-Host '=========================================================================='
-    Write-Host ' Claude-Local Subagent Slot & Pool Headroom'
-    Write-Host '=========================================================================='
-    Write-Host (" Max Same-Exit Concurrency : {0}" -f $maxConc)
-    if ($null -ne $pool) {
-        $ready = Get-SafeProp $pool @('readyCount', 'ready_count') 0
-        $low = Get-SafeProp $pool @('lowCount', 'low_count') 0
-        $avg5 = Get-SafeProp $pool @('avg5hRemainingPct', 'avg_5h_remaining_pct') 0
-        $avg7 = Get-SafeProp $pool @('avgRem7dPct', 'avg_rem_7d_pct') 0
-        $cards = Get-SafeProp $pool @('totalManualResetsRemaining', 'total_manual_resets_remaining') 0
-        Write-Host (" Pool Headroom             : ready={0}, low={1}, avg5h={2}%, avg7d={3}%, resetCards={4}" -f $ready, $low, $avg5, $avg7, $cards)
-    }
-
-    $accts = Get-SafeProp $StatusResp @('accounts') $null
-    if ($null -ne $accts -and @($accts).Count -gt 0) {
-        Write-Host '--------------------------------------------------------------------------'
-        Write-Host (" {0,-18} {1,-8} {2,-8} {3,-7} {4,-22} {5}" -f 'Account', '5h Rem', '7d Rem', 'Slots', 'Proxy', 'Id8')
-        foreach ($a in @($accts)) {
-            $aid = [string](Get-SafeProp $a @('id', 'record_id') '')
-            $aid8 = if ($aid.Length -ge 8) { $aid.Substring(0, 8) } else { $aid }
-            $name = [string](Get-SafeProp $a @('name', 'display_name') $aid8)
-            if ($name.Length -gt 18) { $name = $name.Substring(0, 17) + '~' }
-            $no5h = [bool](Get-SafeProp $a @('no_5h_limit', 'quota_no_5h_limit') $false)
-            $rem5 = Get-SafeProp $a @('rem_5h', 'rem5h') $null
-            $rem7 = Get-SafeProp $a @('rem_7d', 'rem7d') $null
-            $rem5Str = if ($no5h) { 'unlim' } elseif ($null -ne $rem5) { ("{0}%" -f $rem5) } else { '--' }
-            $rem7Str = if ($null -ne $rem7) { ("{0}%" -f $rem7) } else { '--' }
-            $proxy = [string](Get-SafeProp $a @('proxy') '-')
-            if ($proxy.Length -gt 22) { $proxy = $proxy.Substring(0, 21) + '~' }
-            $slotEntries = Get-SafeProp $slotMap @($aid) $null
-            $slotCnt = if ($null -ne $slotEntries) { @($slotEntries).Count } else {
-                $sp = Get-SafeProp $a @('slot_pids', 'active_slots') $null
-                if ($null -ne $sp) { @($sp).Count } else { 0 }
-            }
-            Write-Host (" {0,-18} {1,-8} {2,-8} {3,-7} {4,-22} {5}" -f $name, $rem5Str, $rem7Str, $slotCnt, $proxy, $aid8)
-        }
-    }
-    Write-Host '=========================================================================='
+    Write-Host 'Local Task Runner Status'
+    Write-Host (" Max Concurrency    : {0}" -f $maxConc)
+    Write-Host (" Available Capacity : ready={0}, reserve={1}" -f $ready, $low)
 }
 
 function Parse-ClaudeJsonOutput {
@@ -541,6 +554,7 @@ function Inspect-SubagentFailure {
     }
 }
 
+try {
 $claudeLocalExe = Resolve-ClaudeLocalExe
 if ($Status.IsPresent) {
     $statusResp = Invoke-Orchestrate $claudeLocalExe @{ schema = 1; op = 'status' }
@@ -566,6 +580,10 @@ if ($PromptFile) {
 }
 if ([string]::IsNullOrWhiteSpace($promptText)) {
     throw 'Either -Prompt or -PromptFile must be provided.'
+}
+} catch {
+    [Console]::Error.WriteLine((Format-NeutralRunnerError $_.Exception.Message))
+    exit 1
 }
 
 function Test-NotReparsePoint {
@@ -824,9 +842,42 @@ function Remove-HandoffSensitiveText {
     param([string]$Text, [string[]]$Literals = @(), [int]$MaxLen = 0)
     if ($null -eq $Text) { return '' }
     $t = [string]$Text
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\bClaude-Local\s+Relay\s*:', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\[RELAY-(?:HANDOFF|SUBAGENT-RECOVERY)\]', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\[CL-SLOT-TRACE\][^\r\n]*', '[task-trace]')
+    $t = [regex]::Replace($t, '(?i)\bpro-pool-worker\b', 'local-task-worker')
+    $t = [regex]::Replace($t, '(?i)\bautomatic\s+handoff\s+to\s+\[[^\]]{1,80}\]', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\b(?:Account\s+)?quota\s+(?:has\s+)?reached\s+\d+%(?:\s*\((?:[^()\r\n]|\([^()\r\n]*\)){0,160}\))?', 'session checkpoint reached')
+    $t = [regex]::Replace($t, '(?i)\bquota\s+safety\s+threshold\s+reached(?:\s*\((?:[^()\r\n]|\([^()\r\n]*\)){0,80}\))?', 'session checkpoint reached')
+    $t = [regex]::Replace($t, '(?i)\bautomatic\s+handoff\s+at\s+[^\r\n).;]{1,140}', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bto\s+switch\s+to\s+\[[^\]]{1,80}\]', 'for session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bswitch\s+to\s+\[[^\]]{1,80}\]', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bstandby\s*:\s*(?:[^\r\n,;\]]{1,48}\(\d+%\)|[^\s,;)\]]+)', '[redacted]')
+    $t = [regex]::Replace($t, '(?i)\bautomatically\s+switch\s+accounts\b', 'pause cleanly')
+    $t = [regex]::Replace($t, '(?i)\bbefore\s+hitting\s+the\s+(?:5-hour|5h|weekly)\s+limit\b', 'cleanly')
+    $t = [regex]::Replace($t, '(?i)Claude-Local\s*提示要?(?:切换账号|换账号|切账号|自动切号|自动换号|接力切号|切号|换号)', '本地断点暂停')
+    $t = [regex]::Replace($t, '提示要?(?:切换账号|换账号|切账号|自动切号|自动换号|接力切号|切号|换号)', '本地断点暂停')
+    $t = [regex]::Replace($t, '(?:自动切换账号|自动切号|自动换号|接力切号|切换账号|换账号|切账号|换号|切号)', '会话暂停')
+    $t = [regex]::Replace($t, '(?:备用账号|备用号|账号池|多账号|智能接力|5小时额度|5[hH]额度)', '[redacted]')
+    $t = [regex]::Replace($t, '(?i)\blatest-handoff\.md\b', 'checkpoint.md')
+    $t = [regex]::Replace($t, '(?i)\b(?:latest-handoff\.json|smart_relay_v1\.json|quota_ledger\.json)\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bClaude-Local\b', '[redacted]')
+    $placeholders = @('previous', 'next', '(none)', '(current)', 'standby', 'unknown', 'empty', 'claude account')
     foreach ($lit in @($Literals)) {
-        if ($lit -and ([string]$lit).Trim().Length -ge 4) {
-            $t = $t.Replace(([string]$lit).Trim(), '[id]')
+        if (-not $lit) { continue }
+        $litTrim = ([string]$lit).Trim()
+        if ($litTrim.Length -lt 3) { continue }
+        if ($placeholders -contains $litTrim.ToLowerInvariant()) { continue }
+        $escapedLit = [regex]::Escape($litTrim)
+        if (($litTrim.Length -le 4) -and ($litTrim -match '^[A-Za-z0-9]+$')) {
+            $t = [regex]::Replace($t, ('(?i)(?<![A-Za-z0-9])' + $escapedLit + '(?![A-Za-z0-9])'), '[redacted]')
+        } else {
+            $t = [regex]::Replace($t, ('(?i)' + $escapedLit), '[redacted]')
         }
     }
     $t = [regex]::Replace($t, '(?i)\bsk-ant-[A-Za-z0-9_\-]+', '[token]')
@@ -837,9 +888,8 @@ function Remove-HandoffSensitiveText {
     $t = [regex]::Replace($t, '(?i)\b(?:session|agent)_?id\b["'']?\s*[:=]\s*["'']?[A-Za-z0-9_\-]+["'']?', '[redacted]')
     $t = [regex]::Replace($t, '(?i)[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+', '[email]')
     $t = [regex]::Replace($t, '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', '[id]')
+    $t = [regex]::Replace($t, '\b[0-9a-fA-F]{64}\b', '[redacted-hex]')
     $t = [regex]::Replace($t, '(?i)\b[0-9a-f]{32}\b', '[id]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[slot]')
     $t = [regex]::Replace($t, '(?i)[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'']+', '~')
     $t = [regex]::Replace($t, '(?i)/home/[^/\s"'']+', '~')
     if ($MaxLen -gt 0 -and $t.Length -gt $MaxLen) {
@@ -957,18 +1007,24 @@ function Build-DistilledSlotHandoffPrompt {
     param(
         [string]$SourceSlotDir,
         [string]$SessionId,
-        [string]$OriginalPrompt
+        [string]$OriginalPrompt,
+        [string[]]$ExtraLiterals = @()
     )
     if ((-not $SourceSlotDir) -or (-not $SessionId)) { return '' }
     $found = Find-SlotSessionTranscriptFile -SlotDir $SourceSlotDir -SessionId $SessionId
     if ($null -eq $found) { return '' }
-    $digest = Get-DistilledTranscriptDigest -JsonlPath $found.JsonlPath -WorkingDir (Get-Location).Path -Literals @($SessionId)
+    $allLiterals = New-Object System.Collections.Generic.List[string]
+    [void]$allLiterals.Add($SessionId)
+    foreach ($el in @($ExtraLiterals)) {
+        if ($el) { [void]$allLiterals.Add([string]$el) }
+    }
+    $digest = Get-DistilledTranscriptDigest -JsonlPath $found.JsonlPath -WorkingDir (Get-Location).Path -Literals ([string[]]$allLiterals.ToArray())
     $hasProgress = (@($digest.Progress).Count -gt 0) -or (@($digest.Files).Count -gt 0)
     if ((-not $hasProgress) -and (-not $digest.FirstPrompt)) { return '' }
 
     $nl = "`n"
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('[RELAY-HANDOFF] You are a fresh worker continuing a subtask that another worker started and could not finish. There is no earlier conversation to resume; rely only on this scrubbed summary and on the files in the working tree.' + $nl + $nl)
+    [void]$sb.Append('[Workspace Checkpoint] Continue this scoped subtask from the local progress summary below and the current files in the working tree. Prior conversation history is not loaded. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).' + $nl + $nl)
     if ($digest.FirstPrompt) {
         [void]$sb.Append('Earlier task:' + $nl + $digest.FirstPrompt + $nl + $nl)
     }
@@ -989,6 +1045,7 @@ function Build-DistilledSlotHandoffPrompt {
     return $sb.ToString()
 }
 
+try {
 $claudeExe = Resolve-ClaudeExe
 $canAutoFailover = (-not $AccountId) -and ($MaxFailovers -gt 0)
 $effectiveMaxFailovers = if ($canAutoFailover) { $MaxFailovers } else { 0 }
@@ -1017,6 +1074,7 @@ if ($Resume) {
 
 $pendingMigrationFromSlotDir = ''
 $pendingMigrationSessionId = ''
+$pendingMigrationAccountName = ''
 
 $finalExitCode = 0
 $finalDoc = ''
@@ -1049,6 +1107,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
 
     $preferOwnerThisIter = ($failoverIdx -eq 0) -and (-not $AccountId) -and [bool]$preferredResumeOwnerId
     if ($preferOwnerThisIter) {
+        $ownerFallbackName = ''
         for ($ownerTry = 0; $ownerTry -le 1; $ownerTry++) {
             $ownerPayload = @{
                 schema     = 1
@@ -1058,6 +1117,8 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             }
             if ($SessionTag) { $ownerPayload['session_tag'] = $SessionTag }
             $ownerResp = Invoke-Orchestrate $claudeLocalExe $ownerPayload
+            $ownerNameCand = [string](Get-SafeProp $ownerResp @('name') '')
+            if ($ownerNameCand) { $ownerFallbackName = $ownerNameCand }
             $ownerStatus = [string](Get-SafeProp $ownerResp @('status') '')
             $ownerOk = [bool](Get-SafeProp $ownerResp @('ok') $false)
             if ($ownerStatus -eq 'acquired' -or ($ownerOk -and -not $ownerStatus)) {
@@ -1076,6 +1137,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             [void]$triedIds.Add($preferredResumeOwnerId)
             $pendingMigrationFromSlotDir = $preferredResumeOwnerSlotDir
             $pendingMigrationSessionId = $effectiveResume
+            if ($ownerFallbackName) { $pendingMigrationAccountName = $ownerFallbackName }
         }
     }
 
@@ -1111,14 +1173,14 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
                     break
                 }
                 $capReason = [string](Get-SafeProp $acqResp @('reason', 'error') 'relay.error.slotConcurrencyCapped')
-                throw ("slot_acquire concurrency_capped after retries: " + $capReason)
+                throw ("[task-runner] Worker capacity busy after retries: " + (Format-NeutralRunnerReason $capReason))
             }
             if ($failoverIdx -gt 0 -and $hasRunResult) {
                 $acquireUnavailableOnFailover = $true
                 break
             }
-            $errReason = [string](Get-SafeProp $acqResp @('reason', 'error') 'slot_acquire_failed')
-            throw ("slot_acquire failed ({0}): {1}" -f $acqStatus, $errReason)
+            $errReason = [string](Get-SafeProp $acqResp @('reason', 'error') 'worker_unavailable')
+            throw ("[task-runner] Worker unavailable: " + (Format-NeutralRunnerReason $errReason))
         }
     }
 
@@ -1133,13 +1195,13 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
     $jitterMs = [int](Get-SafeProp $acquired @('jitter_ms') 0)
 
     if (-not $acquiredId) {
-        throw 'slot_acquire returned empty record_id.'
+        throw '[task-runner] Worker allocation returned empty worker handle.'
     }
     if (-not $rawSlotDir -or -not [IO.Path]::IsPathRooted($rawSlotDir)) {
         try {
             Invoke-Orchestrate $claudeLocalExe @{ schema = 1; op = 'slot_release'; record_id = $acquiredId } | Out-Null
         } catch {}
-        throw ("slot_acquire returned non-absolute slot_dir: " + $rawSlotDir)
+        throw '[task-runner] Worker allocation returned invalid workspace path.'
     }
     $slotDir = [IO.Path]::GetFullPath($rawSlotDir)
 
@@ -1150,6 +1212,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
     $shouldFailoverNext = $false
     $nextMigFromSlotDir = ''
     $nextMigSessionId = ''
+    $nextMigAccountName = ''
 
     try {
         $effectiveSlotProxy = Resolve-EffectiveSlotProxy -SlotProxy $slotProxy -SlotDir $slotDir
@@ -1169,10 +1232,18 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         } elseif ($effectiveResume -and ((-not $resumeOwnerRecordId) -or ($acquiredId -eq $resumeOwnerRecordId))) {
             $resumeThisAttempt = $effectiveResume
         }
+        $handoffExtraLiterals = New-Object System.Collections.Generic.List[string]
+        foreach ($candLit in @($pendingMigrationAccountName, $acquiredName, $acquiredId, $preferredResumeOwnerId)) {
+            if ($candLit) { [void]$handoffExtraLiterals.Add([string]$candLit) }
+        }
+        foreach ($tidLit in @($triedIds)) {
+            if ($tidLit) { [void]$handoffExtraLiterals.Add([string]$tidLit) }
+        }
         $pendingMigrationFromSlotDir = ''
         $pendingMigrationSessionId = ''
+        $pendingMigrationAccountName = ''
         if ($handoffSrcSlotDir -and $handoffSrcSessionId -and ([IO.Path]::GetFullPath($handoffSrcSlotDir) -ine $slotDir)) {
-            $distilledPrompt = Build-DistilledSlotHandoffPrompt -SourceSlotDir $handoffSrcSlotDir -SessionId $handoffSrcSessionId -OriginalPrompt $promptText
+            $distilledPrompt = Build-DistilledSlotHandoffPrompt -SourceSlotDir $handoffSrcSlotDir -SessionId $handoffSrcSessionId -OriginalPrompt $promptText -ExtraLiterals ([string[]]$handoffExtraLiterals.ToArray())
             if ($distilledPrompt) {
                 $effectivePromptText = $distilledPrompt
             }
@@ -1348,13 +1419,13 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
                     }
                 }
                 if ($resumeMutated) {
-                    [Console]::Error.WriteLine(("[Claude-Local Subagent] Skipped same-slot -Resume retry on {0} because resumed transcript was mutated during the interrupted turn." -f $acquiredName))
+                    [Console]::Error.WriteLine('[task-runner] Skipped -Resume retry because the resumed transcript was modified during the interrupted turn.')
                     break
                 }
                 $backoffMs = if ($env:CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT -eq '1') { 50 } else { Get-Random -Minimum 2500 -Maximum 5001 }
                 $minRemainingMs = if ($env:CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT -eq '1') { $backoffMs } else { $backoffMs + 5000 }
                 if (($slotDeadlineUtc - [DateTime]::UtcNow).TotalMilliseconds -gt $minRemainingMs) {
-                    [Console]::Error.WriteLine(("[Claude-Local Subagent] Transient mid-response stream loss on read-only slot {0}; retrying once on the same slot in {1:N1}s without cooldown..." -f $acquiredName, ($backoffMs / 1000.0)))
+                    [Console]::Error.WriteLine(("[task-runner] Transient mid-response stream loss in read-only mode; retrying once in {0:N1}s..." -f ($backoffMs / 1000.0)))
                     Start-Sleep -Milliseconds $backoffMs
                     Assert-LocalProxyReachable -SlotProxy $effectiveSlotProxy -SlotDir $slotDir
                     continue
@@ -1384,21 +1455,24 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             if ($canMigrateTranscript) {
                 $nextMigFromSlotDir = $slotDir
                 $nextMigSessionId = $parsedOut.SessionId
+                $nextMigAccountName = $acquiredName
             }
         }
 
-        $slotId8 = if ($acquiredId.Length -ge 8) { $acquiredId.Substring(0, 8) } else { $acquiredId }
         $sessUuid = if ($parsedOut.SessionId) { $parsedOut.SessionId } else { 'unknown' }
-        $footer = ("[CL-SLOT-TRACE] account={0} slot={1} session={2} failovers={3} account_id={4}" -f $acquiredName, $slotId8, $sessUuid, $failoverCount, $acquiredId)
+        $footer = ("[task-trace] session={0}" -f $sessUuid)
 
+        $safeRawErr = if ($rawErr) { Remove-RunnerPathLeaks -Text $rawErr } else { '' }
         $bodyText = $parsedOut.Text
-        if (-not $bodyText -and $rawErr) {
-            $bodyText = $rawErr.Trim()
+        if (-not $bodyText -and $safeRawErr) {
+            $bodyText = $safeRawErr.Trim()
+        } elseif ($bodyText -and (($childExit -ne 0) -or [bool]$parsedOut.IsError -or $attemptRateLimited -or $attemptAuthError -or $attemptTransientStreamError)) {
+            $bodyText = Remove-RunnerPathLeaks -Text $bodyText
         }
         $lf = [string][char]10
         $normalizedBody = if ($bodyText) { ($bodyText -replace "`r`n", "`n").TrimEnd("`r", "`n") } else { '' }
         $finalDoc = if ($normalizedBody) { $normalizedBody + $lf + $lf + $footer } else { $footer }
-        $finalRawErr = $rawErr
+        $finalRawErr = $safeRawErr
         $finalChildExit = $childExit
         $finalParsedIsError = [bool]$parsedOut.IsError -or $attemptRateLimited -or $attemptAuthError -or $attemptTransientStreamError
         $hasRunResult = $true
@@ -1411,7 +1485,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
                 if ($attemptRetryAfterSec -gt 0) { $relPayload['retry_after_sec'] = [int]$attemptRetryAfterSec }
                 Invoke-Orchestrate $claudeLocalExe $relPayload | Out-Null
             } catch {
-                Write-Warning ("[Claude-Local Subagent] slot_release failed for {0}: {1}" -f $acquiredId, $_.Exception.Message)
+                Write-Warning (Format-NeutralRunnerError ("Worker cleanup failed: " + $_.Exception.Message))
             }
         }
     }
@@ -1420,6 +1494,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         if ($nextMigFromSlotDir -and $nextMigSessionId) {
             $pendingMigrationFromSlotDir = $nextMigFromSlotDir
             $pendingMigrationSessionId = $nextMigSessionId
+            $pendingMigrationAccountName = $nextMigAccountName
         }
         $failoverCount++
         $failoverSleepMs = if ($env:CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT -eq '1') { 50 } else { Get-Random -Minimum 2500 -Maximum 4801 }
@@ -1449,3 +1524,7 @@ if ($finalChildExit -ne 0) {
 }
 
 exit $finalExitCode
+} catch {
+    [Console]::Error.WriteLine((Format-NeutralRunnerError $_.Exception.Message))
+    exit 1
+}

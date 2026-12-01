@@ -1,7 +1,7 @@
 /**
  * [INPUT]: node:net、playwright-core、vite、@tauri-apps/api/mocks、browser-runtime/WindowsBrowser/chrome.exe 与 ./sandbox.ts、./mock-network.ts。
  * [OUTPUT]: 导出 resolvePinnedChromeExecutable()、readProductionConnectSrc()、startViteServer()、buildChromeAntiLeakArgs()、launchPinnedChrome()、launchPersistentProfile()、buildMockIpcShellHtml()、openMockedAppPage() 与 IPC/事件辅助函数。
- * [POS]: E2E 浏览器与前端渲染驱动层；强制绑定仓库内置 Chromium（禁止系统 Edge/Chrome 回退），Vite 真实绑定 127.0.0.1:0 OS 临时端口并收敛 keep-alive，Chrome 默认注入防系统代理/后台网络卫生参数、阻断非白名单外网请求并按页/路由清理上下文与 PID。
+ * [POS]: E2E 浏览器与前端渲染驱动层；强制绑定仓库内置 Chromium（禁止系统 Edge/Chrome 回退），Vite 真实绑定 127.0.0.1:0 OS 临时端口并收敛 keep-alive，Chrome 参数严格对齐 config.rs（显式代理保留 AsyncDns/HttpStreamPool、省略 --test-type 并豁免 --set-ipv6-probe-false，TUN 空代理锁定 --no-proxy-server/--set-ipv6-probe-false 与 AsyncDns 禁用，双模式均保留 HappyEyeballsV3）、阻断非白名单外网请求并按页/路由清理上下文与 PID。
  * [PROTOCOL]: 变更时更新此头部，然后检查 scripts/e2e/CLAUDE.md
  */
 
@@ -250,13 +250,26 @@ export function buildChromeAntiLeakArgs(options: ChromeArgsOptions = {}): string
     args.push(`--timezone=${options.timezone}`);
   }
 
+  const rawProxy = options.proxyUrl ? options.proxyUrl.trim() : '';
+  let parsedProxy: URL | null = null;
+  if (rawProxy) {
+    try {
+      parsedProxy = new URL(rawProxy);
+    } catch {
+      parsedProxy = null;
+    }
+  }
+  const hasValidProxy = parsedProxy !== null;
+
   if (options.antiLeakBase !== false) {
     args.push(
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--disable-non-proxied-udp',
       '--enforce-webrtc-ip-permission-check',
       '--disable-quic',
-      '--disable-features=UseDnsHttpsSvcb,AsyncDns,HappyEyeballsV3,DomainReliability',
+      hasValidProxy
+        ? '--disable-features=UseDnsHttpsSvcb,DomainReliability'
+        : '--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability',
       '--disable-component-update',
       '--no-pings',
       '--disable-sync',
@@ -268,7 +281,9 @@ export function buildChromeAntiLeakArgs(options: ChromeArgsOptions = {}): string
     );
   }
 
-  if (options.disableIpv6Probe !== false) {
+  const shouldDisableIpv6Probe =
+    options.disableIpv6Probe !== undefined ? options.disableIpv6Probe : !hasValidProxy;
+  if (shouldDisableIpv6Probe) {
     args.push('--set-ipv6-probe-false');
   }
 
@@ -276,18 +291,15 @@ export function buildChromeAntiLeakArgs(options: ChromeArgsOptions = {}): string
     args.push(`--disable-spoofing=${options.disableSpoofing}`);
   }
 
-  if (options.proxyUrl && options.proxyUrl.trim()) {
-    const rawProxy = options.proxyUrl.trim();
+  if (rawProxy && parsedProxy) {
     const browserProxy = rawProxy.replace(/^socks5h:\/\//i, 'socks5://');
-    const parsed = new URL(rawProxy);
-    const proxyHost = parsed.hostname.replace(/^\[|\]$/g, '');
+    const proxyHost = parsedProxy.hostname.replace(/^\[|\]$/g, '');
     const excludes = new Set<string>([proxyHost, '127.0.0.1', 'localhost', '::1']);
     const excludeRules = [...excludes].map((h) => `EXCLUDE ${h}`).join(', ');
     args.push(
       `--proxy-server=${browserProxy}`,
       '--proxy-bypass-list=127.0.0.1;localhost;[::1]',
       `--host-resolver-rules=MAP * ~NOTFOUND, ${excludeRules}`,
-      '--test-type',
     );
   } else if (options.noProxyServer !== false) {
     args.push('--no-proxy-server', '--disable-background-networking');

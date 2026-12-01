@@ -1087,6 +1087,51 @@ pub fn format_exit_isp_label(exit: &Exit) -> String {
     }
 }
 
+fn same_chromium_branch_version(reported: &str, engine_version: &str) -> bool {
+    let parse_four = |s: &str| -> Option<(u32, u32, u32, u32)> {
+        let parts: Vec<&str> = s.trim().split('.').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        Some((
+            parts[0].parse().ok()?,
+            parts[1].parse().ok()?,
+            parts[2].parse().ok()?,
+            parts[3].parse().ok()?,
+        ))
+    };
+    match (parse_four(reported), parse_four(engine_version)) {
+        (Some((ma, mi, ba, _)), Some((mb, mib, bb, _))) => ma == mb && mi == mib && ba == bb,
+        _ => false,
+    }
+}
+
+pub(crate) fn browser_version_matches_engine(reported: &str, engine_version: &str) -> bool {
+    let rep = reported.trim();
+    let eng = engine_version.trim();
+    !rep.is_empty() && !eng.is_empty() && (rep == eng || same_chromium_branch_version(rep, eng))
+}
+
+pub(crate) fn platform_version_matches_machine(
+    machine: &super::config::Machine,
+    reported_platform_version: &str,
+) -> bool {
+    if machine.platform == "linux" {
+        return true;
+    }
+    if reported_platform_version == machine.version {
+        return true;
+    }
+    if machine.platform.eq_ignore_ascii_case("windows") {
+        if let Some(expected_ua_ver) =
+            super::config::windows_ua_platform_version(&machine.version)
+        {
+            return reported_platform_version.trim() == expected_ua_ver;
+        }
+    }
+    false
+}
+
 pub fn apply_builtin_classification(exit: &mut Exit) {
     if is_hosting_exit(exit) {
         exit.hosting = Some(true);
@@ -1208,7 +1253,7 @@ pub fn checks(
                     "linux" => platform.contains("linux"),
                     _ => platform.contains("mac"),
                 }) && r.cores == machine.cores
-                    && (machine.platform == "linux" || r.platform_version == machine.version)
+                    && platform_version_matches_machine(machine, &r.platform_version)
             }),
             format!(
                 "本机：{} {} · {} 核；网页上报：{} · {} 核",
@@ -1218,7 +1263,7 @@ pub fn checks(
                     "linux" => "Linux",
                     other => other,
                 },
-                machine.version,
+                super::config::ua_platform_version_for_machine(machine),
                 machine.cores,
                 report
                     .map(|x| x.platform_version.as_str())
@@ -1229,7 +1274,7 @@ pub fn checks(
         check(
             "browser.version",
             "浏览器版本",
-            report.map(|r| r.browser_version == version),
+            report.map(|r| browser_version_matches_engine(&r.browser_version, version)),
             format!(
                 "引擎：{version}；实测：{}",
                 report.map(|x| x.browser_version.as_str()).unwrap_or("待测")

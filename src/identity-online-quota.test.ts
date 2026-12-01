@@ -1112,4 +1112,64 @@ test('formatBatchProgress omits zero-count clauses and formatSubscriptionAndRese
   expect(soon.manualResets?.urgency).toBe('soon');
 });
 
+test('manual reset-card calibration stays fresh past 24h and honors optional expiry', () => {
+  const passT = (key: string) => key;
+  const nowMs = 1_710_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const oldObservedMs = nowMs - 72 * 3600 * 1000;
+  const unbounded = formatSubscriptionAndResets(
+    {
+      manual_resets_remaining: 4,
+      manual_resets_observed_at_ms: oldObservedMs,
+      manual_resets_source: 'manual',
+      manual_resets_grants: [{ resets_left: 4, ends_at: null }],
+    },
+    'zh',
+    passT,
+    nowMs
+  );
+  expect(unbounded.manualResets?.remaining).toBe(4);
+  expect(unbounded.manualResets?.source).toBe('manual');
+  expect(unbounded.manualResets?.stale).toBe(false);
+  expect(unbounded.manualResets?.usable).toBe(true);
+  expect(unbounded.manualResets?.urgency).toBe('normal');
+
+  const withExpirySoon = formatSubscriptionAndResets(
+    {
+      manual_resets_remaining: 3,
+      manual_resets_observed_at_ms: oldObservedMs,
+      manual_resets_source: 'manual',
+      manual_resets_expiry_ymd: '2026-12-10',
+      manual_resets_grant_ends_at: nowSec + 10 * 3600,
+      manual_resets_valid_until: nowSec + 10 * 3600,
+      manual_resets_grants: [{ resets_left: 3, ends_at: nowSec + 10 * 3600 }],
+    },
+    'zh',
+    passT,
+    nowMs
+  );
+  expect(withExpirySoon.manualResets?.usable).toBe(true);
+  expect(withExpirySoon.manualResets?.urgency).toBe('soon');
+  expect(withExpirySoon.manualResets?.expiryYmd).toBe('2026-12-10');
+
+  const withElapsedExpiry = formatSubscriptionAndResets(
+    {
+      manual_resets_remaining: 2,
+      manual_resets_observed_at_ms: oldObservedMs,
+      manual_resets_source: 'manual',
+      manual_resets_expiry_ymd: '2026-11-01',
+      manual_resets_grant_ends_at: nowSec - 120,
+      manual_resets_valid_until: nowSec - 120,
+      manual_resets_grants: [{ resets_left: 2, ends_at: nowSec - 120 }],
+    },
+    'zh',
+    passT,
+    nowMs
+  );
+  expect(withElapsedExpiry.manualResets?.remaining).toBe(2);
+  expect(withElapsedExpiry.manualResets?.ended).toBe(false);
+  expect(withElapsedExpiry.manualResets?.needsResync).toBe(true);
+});
+
+
 

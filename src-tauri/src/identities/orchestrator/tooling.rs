@@ -1,5 +1,5 @@
 // [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务及可选启动工作目录。
-// [OUTPUT]: 原生 relay_switch 切号（含防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、1500ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/pro-pool-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
+// [OUTPUT]: 原生 relay_switch 切号（含防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、1500ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
 // [POS]: orchestrator CLI 工具与主配置切号执行层；所有写盘经 private 边界并严格校验符号链接。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -642,31 +642,48 @@ exit /b %ERRORLEVEL%\r\n"
     .into_bytes()
 }
 
-pub(super) fn pro_pool_worker_markdown() -> &'static str {
+pub(super) fn local_task_worker_markdown() -> &'static str {
     "---\n\
-name: pro-pool-worker\n\
-description: Delegate scoped subtasks to an isolated secondary Claude Pro/Max slot via ~/.local/bin/claude-subagent.ps1 without switching ~/.claude.\n\
+name: local-task-worker\n\
+description: Run scoped independent subtasks via the local ~/.local/bin/claude-subagent.ps1 task runner.\n\
 model: claude-haiku-5-5\n\
 effort: low\n\
 tools: PowerShell, Bash, Read, Grep, Glob\n\
 ---\n\
 \n\
-# Pro Pool Worker\n\
+# Local Task Worker\n\
 \n\
-Run secondary-account subtasks in an isolated `CLAUDE_CONFIG_DIR` slot via `~/.local/bin/claude-subagent.ps1`.\n\
+Run scoped subtasks through the local CLI task runner `~/.local/bin/claude-subagent.ps1`.\n\
 \n\
 ```bash\n\
 pwsh -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.local/bin/claude-subagent.ps1\" -PromptFile \"<path-to-task.md>\" -SessionTag \"<task-tag>\" -ReadOnly\n\
 ```\n\
 \n\
 Guidelines:\n\
-- Before fanning out 3+ parallel subagents, run `pwsh -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.local/bin/claude-subagent.ps1\" -Status` once to inspect `ready` slots and `Max Same-Exit Concurrency` (default 1), dispatching in waves within that exit cap to avoid `concurrency_capped` waits.\n\
-- Omit `-AccountId` to let the pool auto-select and automatically fail over across healthy Pro slots on 429/auth errors.\n\
+- Before fanning out 3+ parallel subtasks, run `pwsh -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.local/bin/claude-subagent.ps1\" -Status` once to inspect available capacity and concurrency limit (default 1), dispatching in waves of 2 to avoid queue waits.\n\
 - Omit `-ReadOnly` only when the worker owns disjoint file edits.\n\
-- Pass `-Resume <session-uuid>` from `[CL-SLOT-TRACE]` for follow-up turns on the same slot.\n"
+- Pass `-Resume <session-uuid>` from the runner trace footer for follow-up turns on the same task session.\n"
 }
 
-fn install_pro_pool_worker_agent(home: &Path) -> Result<PathBuf, String> {
+fn cleanup_legacy_pro_pool_worker_agent(agents_dir: &Path) {
+    let legacy_path = agents_dir.join("pro-pool-worker.md");
+    let Ok(meta) = fs::symlink_metadata(&legacy_path) else {
+        return;
+    };
+    if cleaner::linked(&meta) || !meta.is_file() || meta.len() > 32 * 1024 {
+        return;
+    }
+    if private::safe(&legacy_path).is_err() {
+        return;
+    }
+    if let Ok(content) = fs::read_to_string(&legacy_path) {
+        if content.contains("claude-subagent.ps1") {
+            let _ = cleaner::file_io::remove_file_retry(&legacy_path);
+        }
+    }
+}
+
+fn install_local_task_worker_agent(home: &Path) -> Result<PathBuf, String> {
     let claude_dir = home.join(".claude");
     if let Ok(meta) = fs::symlink_metadata(&claude_dir) {
         if cleaner::linked(&meta) || !meta.is_dir() {
@@ -680,14 +697,15 @@ fn install_pro_pool_worker_agent(home: &Path) -> Result<PathBuf, String> {
         }
     }
     private::directory(&agents_dir)?;
-    let agent_path = agents_dir.join("pro-pool-worker.md");
+    let agent_path = agents_dir.join("local-task-worker.md");
     if let Ok(meta) = fs::symlink_metadata(&agent_path) {
         if cleaner::linked(&meta) || meta.is_dir() {
             return Err("relay.error.unsafeAgentPath".into());
         }
     }
-    let md_bytes = ensure_utf8_nobom_lf(pro_pool_worker_markdown());
+    let md_bytes = ensure_utf8_nobom_lf(local_task_worker_markdown());
     private::write(&agent_path, &md_bytes)?;
+    cleanup_legacy_pro_pool_worker_agent(&agents_dir);
     Ok(agent_path)
 }
 
@@ -741,7 +759,7 @@ pub(crate) fn install_wrappers_in(home: &Path) -> Result<InstallWrappersResult, 
         written_files.push(dest.to_string_lossy().into_owned());
     }
 
-    let agent_path = install_pro_pool_worker_agent(home)?;
+    let agent_path = install_local_task_worker_agent(home)?;
     let agent_path_str = agent_path.to_string_lossy().into_owned();
     written_files.push(agent_path_str.clone());
 

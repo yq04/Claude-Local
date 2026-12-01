@@ -1,8 +1,30 @@
-// [INPUT]: Explicit top-frame loopback fragment or single-use `claude-local-quota-claim` session claim and same-origin Claude account/organization API responses (subscription, usage, optional kyc_status).
-// [OUTPUT]: Fingerprint candidates, clean navigation to `https://claude.ai/settings/usage` without URL fragments, allowlisted metadata (including stripped kyc_status) and bounded failure reasons for the local callback.
+// [INPUT]: Explicit top-frame `document_start` loopback fragment or tab-bound `claude-local-quota-claim` session claim on `/settings/usage` or SPA-rewritten `/new#settings/usage`, and same-origin Claude account/organization API responses (`/api/account` with `?parts=identity` + `memberships` fallback, subscription, usage `at_wall=1`/`cedar_ember=1`, optional kyc_status).
+// [OUTPUT]: Fingerprint candidates, clean navigation to `https://claude.ai/settings/usage` without URL fragments, allowlisted metadata (including stripped kyc_status) and bounded failure reasons for the local callback without waiting for page bundle `document_idle`, false-triggering on passive Cloudflare `jsd/main.js`, or burning tickets on real Cloudflare challenge interstitials (`cf-mitigated: challenge` / `#challenge-running`).
 // [POS]: Fixed MV3 page bridge; account identity is selected by the local quota_identity fingerprint.
 "use strict";
 let quotaRequestDeadlineMs = 0;
+
+function isUsageSyncUrl(url) {
+  if (url.origin !== "https://claude.ai") return false;
+  if (url.pathname === "/settings/usage") return true;
+  return url.pathname === "/new" && url.hash.startsWith("#settings/usage");
+}
+
+async function sendBridgeMessage(message) {
+  const retryDelays = [40, 100, 220];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      const response = await chrome.runtime.sendMessage(message);
+      if (response !== undefined) return response;
+    } catch (error) {
+      if (attempt >= retryDelays.length) throw error;
+    }
+    if (attempt < retryDelays.length) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+    }
+  }
+  return undefined;
+}
 
 (async () => {
   if (window !== window.top) return;
@@ -13,23 +35,24 @@ let quotaRequestDeadlineMs = 0;
     const nonce = fragment.get("quota-sync") || "";
     const quotaIdentity = fragment.get("quota_identity") || "";
     if (!/^[a-f0-9]{48}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(quotaIdentity)) return;
-    const response = await chrome.runtime.sendMessage({ kind: "claude-local-quota-pair", nonce, quotaIdentity });
+    const response = await sendBridgeMessage({ kind: "claude-local-quota-pair", nonce, quotaIdentity });
     if (response?.paired) {
       location.assign("https://claude.ai/settings/usage");
     }
     return;
   }
 
-  if (url.origin !== "https://claude.ai" || url.pathname !== "/settings/usage") return;
-  const claim = await chrome.runtime.sendMessage({ kind: "claude-local-quota-claim" });
+  if (!isUsageSyncUrl(url)) return;
+  const claim = await sendBridgeMessage({ kind: "claude-local-quota-claim" });
   const nonce = typeof claim?.nonce === "string" ? claim.nonce : "";
   if (!/^[a-f0-9]{48}$/.test(nonce)) return;
-  quotaRequestDeadlineMs = Date.now() + 20_000;
+  quotaRequestDeadlineMs = Date.now() + 25_000;
   let failure = "identity_unavailable";
+  let stage = "identity";
   try {
-    const identity = await readIdentity();
+    const identity = await readIdentity(true);
     const { accountUuids, emails, organizationUuids } = identity;
-    const match = await chrome.runtime.sendMessage({
+    const match = await sendBridgeMessage({
       kind: "claude-local-quota-candidates", nonce, accountUuids, emails, organizationUuids
     });
     const accountUuid = match?.matched?.account_uuid;
@@ -39,14 +62,27 @@ let quotaRequestDeadlineMs = 0;
     }
 
     const encoded = encodeURIComponent(organizationUuid);
+    stage = "usage";
     failure = "usage_unavailable";
-    const [subscriptionDetails, usage, kycStatus] = await Promise.all([
-      getJsonOptional(`/api/organizations/${encoded}/subscription_details`),
+    const [subscriptionDetails, rawUsage, kycStatus] = await Promise.all([
+      getJsonOptional(`/api/organizations/${encoded}/subscription_details`, 3000),
       getJson(`/api/organizations/${encoded}/usage?at_wall=1&skip_spend=1`),
-      getJsonOptional(`/api/organizations/${encoded}/kyc_status`)
+      getJsonOptional(`/api/organizations/${encoded}/kyc_status`, 3000)
     ]);
+    let usage = rawUsage;
+    if (usage && typeof usage === "object" && !Array.isArray(usage) && !usage.cedar_ember) {
+      const cedarUsage = await getJsonOptional(`/api/organizations/${encoded}/usage?cedar_ember=1&skip_spend=1`, 3000);
+      if (cedarUsage && typeof cedarUsage === "object" && !Array.isArray(cedarUsage)) {
+        usage = {
+          ...cedarUsage,
+          ...usage,
+          ...(cedarUsage.cedar_ember ? { cedar_ember: cedarUsage.cedar_ember } : {})
+        };
+      }
+    }
+    stage = "recheck";
     failure = "identity_unavailable";
-    const identityAfter = await readIdentity();
+    const identityAfter = await readIdentity(identity.profileContributed);
     if (!sameIdentity(identity, identityAfter) ||
         !identityAfter.organizationUuids.includes(organizationUuid)) {
       return await sendFailure(nonce, "identity_changed");
@@ -54,9 +90,9 @@ let quotaRequestDeadlineMs = 0;
     const cedar = usage?.cedar_ember;
     const grants = Array.isArray(cedar?.grants) ? cedar.grants.slice(0, 101).map((grant) => ({
       resets_left: grant?.resets_left,
-      starts_at: grant?.starts_at,
-      ends_at: grant?.ends_at,
-      paused: grant?.paused
+      ...(grant?.starts_at !== undefined ? { starts_at: grant.starts_at } : {}),
+      ...(grant?.ends_at !== undefined ? { ends_at: grant.ends_at } : {}),
+      ...(grant?.paused !== undefined ? { paused: grant.paused } : {})
     })) : undefined;
     const projectedSubscription = projectSubscriptionDetails(subscriptionDetails);
     const projectedKyc = projectKycStatus(kycStatus);
@@ -71,22 +107,57 @@ let quotaRequestDeadlineMs = 0;
         ...(grants ? { grants } : {})
       } } : {}), ...projectWindows(usage) } : undefined
     };
-    await chrome.runtime.sendMessage({
+    await sendBridgeMessage({
       kind: "claude-local-quota-snapshot",
       nonce,
       snapshot
     });
   } catch (error) {
-    await sendFailure(nonce, error?.quotaFailure || failure);
+    const reason = error?.quotaFailure || failure;
+    if (stage === "identity" && (
+        error?.cfMitigated === true ||
+        ((reason === "web_access_denied" || reason === "invalid_response") && await isCloudflareChallengePage())
+    )) {
+      return;
+    }
+    await sendFailure(nonce, reason);
   }
 })();
 
-async function getJson(path) {
+async function isCloudflareChallengePage() {
+  if (typeof document === "undefined") return false;
+  const hasMarkers = () => {
+    try {
+      const title = (document.title || "").trim();
+      if (/^(just a moment|attention required|checking your browser)/i.test(title)) return true;
+      if (document.getElementById?.("challenge-running") || document.getElementById?.("challenge-form")) return true;
+    } catch (_) {}
+    return false;
+  };
+  if (hasMarkers()) return true;
+  if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 1200);
+      document.addEventListener("DOMContentLoaded", done, { once: true });
+    });
+    return hasMarkers();
+  }
+  return false;
+}
+
+async function getJson(path, maxTimeoutMs = 5500) {
   if (typeof path !== "string" || !path.startsWith("/api/") || path.startsWith("//")) {
     throw new Error("Invalid fixed quota endpoint");
   }
   const controller = new AbortController();
-  const remaining = Math.min(5000, quotaRequestDeadlineMs - Date.now());
+  const remaining = Math.min(maxTimeoutMs, quotaRequestDeadlineMs - Date.now());
   if (remaining <= 0) throw bridgeError("request_timeout");
   const timer = setTimeout(() => controller.abort(), remaining);
   try {
@@ -99,9 +170,16 @@ async function getJson(path) {
       headers: { "Accept": "application/json" }
     });
     if (!response.ok) {
+      const isCfChallenge = (response.headers?.get?.("cf-mitigated") || "").toLowerCase() === "challenge";
       if (response.status === 401) throw bridgeError("web_auth_required");
-      if (response.status === 403) throw bridgeError("web_access_denied");
-      throw new Error("Claude endpoint unavailable");
+      if (response.status === 403) {
+        const err = bridgeError("web_access_denied");
+        if (isCfChallenge) err.cfMitigated = true;
+        throw err;
+      }
+      const err = new Error("Claude endpoint unavailable");
+      if (isCfChallenge) err.cfMitigated = true;
+      throw err;
     }
     if (response.url && new URL(response.url).origin !== location.origin) throw bridgeError("invalid_response");
     const contentType = response.headers?.get?.("content-type") || "application/json";
@@ -117,6 +195,21 @@ async function getJson(path) {
     if (error?.name === "AbortError") throw bridgeError("request_timeout");
     throw error;
   } finally { clearTimeout(timer); }
+}
+
+async function readAccountIdentity() {
+  try {
+    return await getJson("/api/account");
+  } catch (error) {
+    if (error?.quotaFailure === "web_auth_required" || error?.cfMitigated === true) {
+      throw error;
+    }
+    try {
+      return await getJson("/api/account?parts=identity");
+    } catch (_) {
+      throw error;
+    }
+  }
 }
 
 async function readTextLimited(response, maximum) {
@@ -140,23 +233,53 @@ async function readTextLimited(response, maximum) {
   return new TextDecoder().decode(bytes);
 }
 
-async function readIdentity() {
-  const [account, profile, organizationsResponse] = await Promise.all([
-    getJson("/api/account"),
-    getJsonOptional("/api/account_profile"),
+async function readIdentity(includeProfile = true) {
+  const [accountRes, profileRes, organizationsRes] = await Promise.allSettled([
+    readAccountIdentity(),
+    includeProfile ? getJsonOptional("/api/account_profile", 3000) : Promise.resolve(null),
     getJson("/api/organizations")
   ]);
+  if (accountRes.status !== "fulfilled") {
+    throw accountRes.reason;
+  }
+  const account = accountRes.value;
+  const profile = profileRes.status === "fulfilled" ? profileRes.value : null;
+  const organizationsResponse = organizationsRes.status === "fulfilled" ? organizationsRes.value : null;
   const organizations = Array.isArray(organizationsResponse)
     ? organizationsResponse : organizationsResponse?.organizations;
+  const membershipOrgs = [
+    ...(Array.isArray(account?.memberships) ? account.memberships : []),
+    ...(Array.isArray(account?.account?.memberships) ? account.account.memberships : [])
+  ].map((item) => item?.organization).filter((item) => item && typeof item === "object");
+  const organizationUuids = uniqueStrings([
+    ...(Array.isArray(organizations) ? organizations.slice(0, 100).flatMap((item) => [item?.uuid, item?.id]) : []),
+    ...membershipOrgs.slice(0, 100).flatMap((item) => [item?.uuid, item?.id])
+  ], 100);
+  if (organizationUuids.length === 0 && organizationsRes.status === "rejected") {
+    throw organizationsRes.reason;
+  }
+  const accountOnlyObjects = [account, account?.account]
+    .filter((item) => item && typeof item === "object" && !Array.isArray(item));
   const accountObjects = [account, account?.account, profile, profile?.account]
     .filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  const accountOnlyUuids = uniqueStrings(accountOnlyObjects.flatMap((item) =>
+    [item.account_uuid, item.accountUuid, item.uuid, item.id]), 8);
+  const accountOnlyEmails = uniqueStrings(accountOnlyObjects.flatMap((item) =>
+    [item.email_address, item.emailAddress]), 8).map((value) => value.toLowerCase());
+  const accountUuids = uniqueStrings(accountObjects.flatMap((item) =>
+    [item.account_uuid, item.accountUuid, item.uuid, item.id]), 8);
+  const emails = uniqueStrings(accountObjects.flatMap((item) =>
+    [item.email_address, item.emailAddress]), 8).map((value) => value.toLowerCase());
+  const profileContributed = includeProfile &&
+    !sameIdentity(
+      { accountUuids: accountOnlyUuids, emails: accountOnlyEmails },
+      { accountUuids, emails }
+    );
   return {
-    accountUuids: uniqueStrings(accountObjects.flatMap((item) =>
-      [item.account_uuid, item.accountUuid, item.uuid, item.id]), 8),
-    emails: uniqueStrings(accountObjects.flatMap((item) =>
-      [item.email_address, item.emailAddress]), 8).map((value) => value.toLowerCase()),
-    organizationUuids: uniqueStrings(Array.isArray(organizations)
-      ? organizations.slice(0, 100).flatMap((item) => [item?.uuid, item?.id]) : [], 100)
+    accountUuids,
+    emails,
+    organizationUuids,
+    profileContributed
   };
 }
 
@@ -237,8 +360,8 @@ function projectWindows(usage) {
   return result;
 }
 
-async function getJsonOptional(path) {
-  try { return await getJson(path); } catch (_) { return null; }
+async function getJsonOptional(path, maxTimeoutMs = 3000) {
+  try { return await getJson(path, maxTimeoutMs); } catch (_) { return null; }
 }
 
 function uniqueStrings(values, limit) {
@@ -253,7 +376,7 @@ function bridgeError(reason) {
 }
 
 async function sendFailure(nonce, failure = "identity_unavailable") {
-  await chrome.runtime.sendMessage({
+  await sendBridgeMessage({
     kind: "claude-local-quota-snapshot",
     nonce,
     snapshot: { nonce, failure }

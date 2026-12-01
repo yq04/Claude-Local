@@ -1,5 +1,5 @@
 // [INPUT]: 临时样本、指纹参数、固定清理边界、托管扩展参数与注入地理/分类 HTTP 样本。
-// [OUTPUT]: 资料/风控修订上下文隔离、同快照有效代理、进程/链接阻断、地区/Host/framing及有界 WebRTC 诊断回归。
+// [OUTPUT]: 资料/风控修订上下文隔离、同快照有效代理、显式代理/TUN/非法代理 fail-closed 启动参数、`Local State`/`Preferences` `ssl.ech_enabled` 污染自愈、旧版 `launch.snapshot.json` 漂移检测、进程/链接阻断、地区/Host/framing及有界 WebRTC 诊断回归。
 // [POS]: 浏览器模块行为验证；不访问用户实际资料。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -139,7 +139,7 @@ fn proxy_and_real_hardware() {
         &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1"
             .into()
     ));
-    assert!(a.contains(&"--test-type".into()));
+    assert!(!a.contains(&"--test-type".into()));
     c.proxy = "socks5://[::1]:7898".into();
     let ipv6_args = config::arguments(
         &c,
@@ -1491,9 +1491,12 @@ fn probe_country_uses_trace_for_explicit_proxy_and_falls_back() {
 }
 
 #[test]
-fn default_config_enables_spoofing_and_requires_persisted_non_zero_seed() {
+fn default_config_enables_native_graphics_and_requires_persisted_non_zero_seed() {
     let cfg = Config::default();
-    assert!(!cfg.native_graphics, "native_graphics must default to false");
+    assert!(
+        cfg.native_graphics,
+        "native_graphics must default to true to avoid deterministic Canvas/ClientRects anti-bot lie triggers"
+    );
     assert_eq!(cfg.seed, 0, "Config::default must not hardcode a static seed");
     assert!(
         cfg.validate(&machine()).is_err(),
@@ -1528,7 +1531,7 @@ fn chromium_148_anti_hang_and_spoofing_flags_are_emitted_by_mode() {
         native_graphics: false,
     };
 
-    // TUN mode + spoofing enabled + extension disabled (BrowseClaudeAi target policy)
+    // TUN mode + Canvas/ClientRects spoofing enabled while preserving real GPU/Audio/Font + extension disabled
     let tun_args = config::arguments_with_options(
         &cfg,
         &m,
@@ -1537,22 +1540,23 @@ fn chromium_148_anti_hang_and_spoofing_flags_are_emitted_by_mode() {
         "148.0.7778.215",
         config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
     );
-    assert!(!tun_args.iter().any(|a| a.starts_with("--disable-spoofing=")));
+    assert!(tun_args.contains(&"--disable-spoofing=gpu,audio,font".into()));
+    assert!(!tun_args.contains(&"--test-type".into()));
     assert!(tun_args.contains(&"--no-proxy-server".into()));
     assert!(tun_args.contains(&"--set-ipv6-probe-false".into()));
     assert!(tun_args.contains(&"--disable-quic".into()));
     assert!(tun_args.contains(
-        &"--disable-features=UseDnsHttpsSvcb,AsyncDns,HappyEyeballsV3,DomainReliability".into()
+        &"--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability".into()
     ));
+    assert!(!tun_args.iter().any(|a| a.contains("HappyEyeballsV3")));
     assert!(tun_args.contains(&"--disable-background-networking".into()));
     assert!(tun_args.contains(&"--disable-component-update".into()));
     assert!(tun_args.contains(&"--no-pings".into()));
     assert!(tun_args.contains(&"--disable-sync".into()));
     assert!(tun_args.contains(&"--disable-default-apps".into()));
     assert!(tun_args.contains(&"--fingerprint-hardware-concurrency=10".into()));
-    assert!(tun_args.iter().any(|a| a.starts_with("--fingerprint-screen-width=")));
-    assert!(tun_args.iter().any(|a| a.starts_with("--fingerprint-screen-height=")));
-    assert!(tun_args.iter().any(|a| a.starts_with("--fingerprint-device-scale-factor=")));
+    assert!(!tun_args.iter().any(|a| a.starts_with("--fingerprint-screen-")));
+    assert!(!tun_args.iter().any(|a| a.starts_with("--fingerprint-device-scale-factor=")));
     assert!(!tun_args.iter().any(|a| a.starts_with("--load-extension=")));
 
     // QuotaSync mode injects --load-extension on Windows when manifest exists
@@ -1574,7 +1578,8 @@ fn chromium_148_anti_hang_and_spoofing_flags_are_emitted_by_mode() {
     #[cfg(not(target_os = "windows"))]
     let _ = sync_args;
 
-    // native_graphics = true disables spoofing & omits virtual screen preset
+    // native_graphics = true disables spoofing & omits virtual screen preset;
+    // valid explicit proxy preserves HttpStreamPool/HappyEyeballsV3 while locking remote DNS.
     cfg.native_graphics = true;
     cfg.proxy = "socks5://127.0.0.1:7899".into();
     let native_args = config::arguments_with_options(
@@ -1588,6 +1593,12 @@ fn chromium_148_anti_hang_and_spoofing_flags_are_emitted_by_mode() {
     assert!(native_args.contains(&"--disable-spoofing=font,audio,gpu,canvas,clientrects".into()));
     assert!(!native_args.iter().any(|a| a.starts_with("--fingerprint-screen-width=")));
     assert!(!native_args.contains(&"--no-proxy-server".into()));
+    assert!(!native_args.contains(&"--set-ipv6-probe-false".into()));
+    assert!(native_args.contains(&"--disable-features=UseDnsHttpsSvcb,DomainReliability".into()));
+    assert!(native_args.contains(
+        &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1"
+            .into()
+    ));
 }
 
 #[test]
@@ -1601,7 +1612,7 @@ fn preferences_and_local_state_hardening_skips_redundant_writes() {
     .unwrap();
     fs::write(
         root.join("Local State"),
-        br#"{"os_crypt":{"encrypted_key":"keep-synthetic"},"variations_seed":"strip-me","variations_compressed_seed":"strip-me","user_experience_metrics":{"client_id":"strip-me"}}"#,
+        br#"{"os_crypt":{"encrypted_key":"keep-synthetic"},"ssl":{"ech_enabled":false},"variations_seed":"strip-me","variations_compressed_seed":"strip-me","user_experience_metrics":{"client_id":"strip-me"}}"#,
     )
     .unwrap();
 
@@ -1629,7 +1640,10 @@ fn preferences_and_local_state_hardening_skips_redundant_writes() {
     assert_eq!(ls["os_crypt"]["encrypted_key"], "keep-synthetic");
     assert_eq!(ls["dns_over_https"]["mode"], "off");
     assert_eq!(ls["ssl"]["rev_checking"]["enabled"], false);
-    assert_eq!(ls["ssl"]["ech_enabled"], false);
+    assert!(
+        ls["ssl"].get("ech_enabled").is_none(),
+        "ssl.ech_enabled must be stripped so Chrome 148 preserves TLS 1.3 ECH GREASE (0xfe0d)"
+    );
     assert_eq!(ls["proxy"]["quick_check_enabled"], false);
     assert!(ls.get("variations_seed").is_none());
     assert!(ls.get("variations_compressed_seed").is_none());
@@ -1657,6 +1671,228 @@ fn preferences_and_local_state_hardening_skips_redundant_writes() {
     profile::preferences(&root, &proxy_cfg, &m).unwrap();
     let prefs2: serde_json::Value = serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
     assert!(prefs2.get("proxy").is_none());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_proxy_duet_mode_preserves_h2_stream_pool_and_heals_poisoned_local_state_ech() {
+    let m = machine();
+    let duet_cfg = Config {
+        seed: 135792468,
+        proxy: "socks5h://127.0.0.1:7899".into(),
+        follow_machine: false,
+        language: "en-US".into(),
+        timezone: "America/New_York".into(),
+        native_graphics: false,
+    };
+    let duet_args = config::arguments_with_options(
+        &duet_cfg,
+        &m,
+        Path::new("/profile"),
+        "https://claude.ai/duet",
+        "148.0.7778.215",
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+    );
+    assert!(duet_args.contains(&"--proxy-server=socks5://127.0.0.1:7899".into()));
+    assert!(duet_args.contains(&"--disable-features=UseDnsHttpsSvcb,DomainReliability".into()));
+    assert!(!duet_args.iter().any(|a| a.contains("HappyEyeballsV3") || a.contains("AsyncDns")));
+    assert!(!duet_args.contains(&"--set-ipv6-probe-false".into()));
+    assert!(!duet_args.contains(&"--no-proxy-server".into()));
+    assert!(duet_args.contains(&"--disable-quic".into()));
+    assert!(duet_args.contains(&"--disable-non-proxied-udp".into()));
+    assert!(!duet_args.iter().any(|a| a.starts_with("--fingerprint-screen-")));
+    assert!(duet_args.contains(
+        &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1"
+            .into()
+    ));
+    assert_eq!(duet_args.last().map(String::as_str), Some("https://claude.ai/duet"));
+
+    // TUN mode (empty proxy) preserves HttpStreamPool (HappyEyeballsV3) while keeping AsyncDns + IPv6 probe suppressed.
+    let mut tun_duet_cfg = duet_cfg.clone();
+    tun_duet_cfg.proxy.clear();
+    let tun_duet_args = config::arguments_with_options(
+        &tun_duet_cfg,
+        &m,
+        Path::new("/profile"),
+        "https://claude.ai/duet",
+        "148.0.7778.215",
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+    );
+    assert!(tun_duet_args.contains(&"--no-proxy-server".into()));
+    assert!(tun_duet_args.contains(&"--set-ipv6-probe-false".into()));
+    assert!(
+        tun_duet_args.contains(&"--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability".into())
+    );
+    assert!(!tun_duet_args.iter().any(|a| a.contains("HappyEyeballsV3")));
+
+    // Malformed non-empty proxy fails closed to dead loopback SOCKS5 + MAP * ~NOTFOUND without echoing raw input.
+    for raw_bad in ["http://invalid-no-port", "socks5://127.0.0.1:7899 --evil-flag"] {
+        let mut malformed_cfg = duet_cfg.clone();
+        malformed_cfg.proxy = raw_bad.into();
+        let fallback_args = config::arguments_with_options(
+            &malformed_cfg,
+            &m,
+            Path::new("/profile"),
+            "about:blank",
+            "148.0.7778.215",
+            config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+        );
+        assert!(fallback_args.contains(&"--proxy-server=socks5://127.0.0.1:1".into()));
+        assert!(fallback_args.contains(
+            &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1"
+                .into()
+        ));
+        assert!(
+            fallback_args.contains(&"--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability".into())
+        );
+        assert!(fallback_args.contains(&"--set-ipv6-probe-false".into()));
+        assert!(!fallback_args.iter().any(|a| a.contains("invalid-no-port") || a.contains("--evil-flag")));
+        assert!(!fallback_args.contains(&"--no-proxy-server".into()));
+    }
+
+    // Legacy v0.4.6 launch.snapshot.json (missing disable_features / ipv6_probe_false / ech_grease_preserved)
+    // must trigger controlled drift restart so running v0.4.6 browsers heal Local State and flags.
+    let v046_snap_json = r#"{
+        "proxy":"socks5h://127.0.0.1:7899",
+        "effective_proxy":"socks5h://127.0.0.1:7899",
+        "region_id":"America/New_York",
+        "language":"en-US",
+        "timezone":"America/New_York",
+        "seed":135792468,
+        "native_graphics":false,
+        "enable_quota_bridge":false
+    }"#;
+    let legacy_snap: LaunchRuntimeSnapshot = serde_json::from_str(v046_snap_json).unwrap();
+    let desired_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &duet_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+    );
+    assert!(!legacy_snap.ech_grease_preserved);
+    assert!(desired_snap.ech_grease_preserved);
+    assert_eq!(desired_snap.disable_features, "UseDnsHttpsSvcb,DomainReliability");
+    assert!(!desired_snap.ipv6_probe_false);
+    assert!(quota_connection::launch_config_drifted(
+        Some(&legacy_snap),
+        &desired_snap
+    ));
+
+    // Old QuotaSync snapshot (enable_quota_bridge=true, missing quota_bridge_doc_start / quota_bridge_spa_compat)
+    // must trigger controlled drift reopen so running browsers reload the updated MV3 extension.
+    let old_qsync_json = r#"{
+        "proxy":"socks5h://127.0.0.1:7899",
+        "effective_proxy":"socks5h://127.0.0.1:7899",
+        "region_id":"America/New_York",
+        "language":"en-US",
+        "timezone":"America/New_York",
+        "seed":135792468,
+        "native_graphics":false,
+        "enable_quota_bridge":true,
+        "quota_bridge_doc_start":true,
+        "disable_features":"UseDnsHttpsSvcb,DomainReliability",
+        "ipv6_probe_false":false,
+        "ech_grease_preserved":true,
+        "login_attestation_compat":true
+    }"#;
+    let old_qsync_snap: LaunchRuntimeSnapshot = serde_json::from_str(old_qsync_json).unwrap();
+    let new_qsync_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &duet_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::QuotaSync),
+    );
+    assert!(!old_qsync_snap.quota_bridge_spa_compat);
+    assert!(new_qsync_snap.quota_bridge_doc_start);
+    assert!(new_qsync_snap.quota_bridge_spa_compat);
+    assert!(quota_connection::launch_config_drifted(
+        Some(&old_qsync_snap),
+        &new_qsync_snap
+    ));
+
+    // Asymmetric bridge drift: QuotaSync -> BrowseClaudeAi/Verification/OAuth must NOT kill-reopen,
+    // while BrowseClaudeAi -> QuotaSync MUST reopen to mount the MV3 extension.
+    let browse_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &duet_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+    );
+    let verify_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &duet_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification),
+    );
+    let oauth_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &duet_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::OAuth),
+    );
+    assert!(quota_connection::launch_config_drifted(
+        Some(&browse_snap),
+        &new_qsync_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&new_qsync_snap),
+        &browse_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&new_qsync_snap),
+        &verify_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&new_qsync_snap),
+        &oauth_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&new_qsync_snap),
+        &new_qsync_snap
+    ));
+    // Core config changes (e.g. proxy or native_graphics) STILL trigger drift reopen from QuotaSync -> BrowseClaudeAi.
+    let mut drifted_browse_cfg = duet_cfg.clone();
+    drifted_browse_cfg.native_graphics = true;
+    let drifted_browse_snap = LaunchRuntimeSnapshot::from_config_with_options(
+        &drifted_browse_cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi),
+    );
+    assert!(quota_connection::launch_config_drifted(
+        Some(&new_qsync_snap),
+        &drifted_browse_snap
+    ));
+
+    // Verify Local State & Default/Preferences self-healing across poisoned ech_enabled=false, ech_enabled=true, ssl=null, and malformed ssl string rejection.
+    let root = sample();
+    fs::create_dir(root.join("Default")).unwrap();
+    fs::write(
+        root.join("Default/Preferences"),
+        br#"{"ssl":{"ech_enabled":false,"keep":true}}"#,
+    )
+    .unwrap();
+    for raw_ls in [
+        r#"{"dns_over_https":{"mode":"off"},"ssl":{"rev_checking":{"enabled":false},"ech_enabled":false},"proxy":{"quick_check_enabled":false}}"#,
+        r#"{"ssl":{"ech_enabled":true}}"#,
+        r#"{"ssl":null}"#,
+    ] {
+        fs::write(root.join("Local State"), raw_ls.as_bytes()).unwrap();
+        profile::preferences(&root, &duet_cfg, &m).unwrap();
+        let ls: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("Local State")).unwrap()).unwrap();
+        assert_eq!(ls["dns_over_https"]["mode"], "off");
+        assert_eq!(ls["ssl"]["rev_checking"]["enabled"], false);
+        assert!(ls["ssl"].get("ech_enabled").is_none());
+        assert_eq!(ls["proxy"]["quick_check_enabled"], false);
+    }
+    let healed_prefs: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("Default/Preferences")).unwrap()).unwrap();
+    assert!(healed_prefs["ssl"].get("ech_enabled").is_none());
+    assert_eq!(healed_prefs["ssl"]["keep"], true);
+
+    fs::write(root.join("Local State"), br#"{"ssl":"corrupted"}"#).unwrap();
+    assert!(profile::preferences(&root, &duet_cfg, &m).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join("Local State")).unwrap(),
+        r#"{"ssl":"corrupted"}"#,
+        "Malformed Local State must not be overwritten"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -2339,4 +2575,56 @@ fn utf8_multibyte_inputs_do_not_panic_in_proxy_mask_or_asn_parsers() {
     }))
     .unwrap();
     assert_eq!(parsed.asn.as_deref(), Some("AS\u{4e2d}"));
+}
+
+#[test]
+fn windows_login_attestation_snapshot_drift_and_version_checks() {
+    let win_m = Machine {
+        platform: "windows".into(),
+        version: "10.0.22631.0".into(),
+        cores: 8,
+        timezone: "America/New_York".into(),
+        languages: vec!["en-US".into()],
+        locale: "en_US".into(),
+        locale_country: "US".into(),
+        location_enabled: Some(false),
+        timezones: vec!["America/New_York".into()],
+        system_proxy: String::new(),
+    };
+    let cfg = Config {
+        seed: 2026,
+        proxy: "socks5://127.0.0.1:7899".into(),
+        follow_machine: false,
+        language: "en-US".into(),
+        timezone: "America/New_York".into(),
+        native_graphics: false,
+    };
+    let opts = config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi);
+    let desired = LaunchRuntimeSnapshot::from_config_with_options(&cfg, &win_m, opts);
+    assert!(desired.login_attestation_compat);
+
+    // Pre-fix snapshot lacking login_attestation_compat deserializes to false and triggers drift reopen.
+    let mut legacy_json = serde_json::to_value(&desired).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("login_attestation_compat");
+    let legacy_snap: LaunchRuntimeSnapshot = serde_json::from_value(legacy_json).unwrap();
+    assert!(!legacy_snap.login_attestation_compat);
+    assert!(quota_connection::launch_config_drifted(
+        Some(&legacy_snap),
+        &desired
+    ));
+
+    let args = config::arguments_with_options(&cfg, &win_m, Path::new("/profile"), "https://claude.ai/login", "148.0.7778.215", opts);
+    assert!(args.contains(&"--fingerprint-platform-version=15.0.0".into()));
+    assert!(args.contains(&"--disable-spoofing=gpu,audio,font".into()));
+    assert!(!args.contains(&"--test-type".into()));
+    assert!(!args.contains(&"--fingerprint-brand-version=148.0.7778.215".into()));
+
+    assert!(network::platform_version_matches_machine(&win_m, "15.0.0"));
+    assert!(network::platform_version_matches_machine(&win_m, "10.0.22631.0"));
+    assert!(!network::platform_version_matches_machine(&win_m, "10.0.0"));
+    assert!(network::browser_version_matches_engine("148.0.7778.179", "148.0.7778.215"));
+    assert!(!network::browser_version_matches_engine("147.0.7778.179", "148.0.7778.215"));
 }

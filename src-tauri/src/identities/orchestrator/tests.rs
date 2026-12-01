@@ -1,5 +1,5 @@
 // [INPUT]: identities::orchestrator、identities::{catalog,database,online,private,profile,store,usage,Policy} 与 cleaner_identity 隔离辅助的合成测试夹具。
-// [OUTPUT]: 覆盖 smart_relay_v1 校验（含 80/85 阈值与默认并发 1、兼容 1..=5）与 128KiB 限制、6 策略 1:1 评估器（Strategy A1 Reset-Card / 阈值感知 awaiting_manual_reset / WeekLow / 10% pace 分带 / 首选滞回返回 / affinity_mode）、Windows FILETIME 防 PID 复用、exclude_record_ids 多路故障转移、settings.local.json + skills/synced 干净物化、单调 expiresAt 回灌与释放后凭据擦除、429 冷却入狱、纯后台守护态自动优雅挂起与跨切号 `adopt.json`/`daemon*` 保护、cr.cmd + pro-pool-worker.md 原子无 BOM LF 安装与 --orchestrate 全分支的纯合成单元测试。
+// [OUTPUT]: 覆盖 smart_relay_v1 校验（含 80/85 阈值与默认并发 1、兼容 1..=5）与 128KiB 限制、6 策略 1:1 评估器（Strategy A1 Reset-Card / 阈值感知 awaiting_manual_reset / WeekLow / 10% pace 分带 / 首选滞回返回 / affinity_mode）、Windows FILETIME 防 PID 复用、exclude_record_ids 多路故障转移、settings.local.json + skills/synced 干净物化、单调 expiresAt 回灌与释放后凭据擦除、429 冷却入狱、纯后台守护态自动优雅挂起与跨切号 `adopt.json`/`daemon*` 保护、cr.cmd + local-task-worker.md 原子无 BOM LF 安装（含旧版 pro-pool-worker.md 安全清理）与 --orchestrate 全分支的纯合成单元测试。
 // [POS]: orchestrator 子包单元测试边界；仅使用临时目录与合成夹具，绝不触碰真实系统进程、全局 ~/.claude 或注册表。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -1415,20 +1415,49 @@ fn install_wrappers_atomic_bom_lf_and_no_settings_touch() {
         assert!(content.contains("exit /b %ERRORLEVEL%"));
     }
 
-    // Verify ~/.claude/agents/pro-pool-worker.md is UTF-8 WITHOUT BOM + pure LF
-    let agent_file = fx.home.join(".claude/agents/pro-pool-worker.md");
+    // Verify ~/.claude/agents/local-task-worker.md is UTF-8 WITHOUT BOM + pure LF and desensitized
+    let agent_file = fx.home.join(".claude/agents/local-task-worker.md");
     let agent_bytes = fs::read(&agent_file).unwrap();
     assert!(
         !agent_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
-        "pro-pool-worker.md must NOT have UTF-8 BOM"
+        "local-task-worker.md must NOT have UTF-8 BOM"
     );
     assert!(
         !agent_bytes.contains(&b'\r'),
-        "pro-pool-worker.md must use pure LF"
+        "local-task-worker.md must use pure LF"
     );
     let agent_str = std::str::from_utf8(&agent_bytes).unwrap();
-    assert!(agent_str.starts_with("---\nname: pro-pool-worker\n"));
+    assert!(agent_str.starts_with("---\nname: local-task-worker\n"));
     assert!(agent_str.contains("claude-subagent.ps1"));
+    for forbidden in [
+        "pro-pool-worker",
+        "Pro Pool",
+        "secondary",
+        "Pro/Max",
+        "Pro slots",
+        "without switching",
+        "CLAUDE_CONFIG_DIR",
+        "Same-Exit",
+        "429",
+        "CL-SLOT-TRACE",
+        "AccountId",
+        "fail over",
+    ] {
+        assert!(
+            !agent_str.contains(forbidden),
+            "local-task-worker.md leaked sensitive term `{forbidden}`: {agent_str}"
+        );
+    }
+
+    // Legacy generated pro-pool-worker.md referencing claude-subagent.ps1 is cleaned up on install,
+    // while an unrelated user file with the same name is preserved.
+    let legacy_agent = fx.home.join(".claude/agents/pro-pool-worker.md");
+    fs::write(&legacy_agent, "---\nname: pro-pool-worker\n---\nclaude-subagent.ps1\n").unwrap();
+    install_wrappers_in(&fx.home).unwrap();
+    assert!(!legacy_agent.exists(), "legacy generated pro-pool-worker.md must be removed");
+    fs::write(&legacy_agent, "---\nname: custom-user-agent\n---\ncustom content\n").unwrap();
+    install_wrappers_in(&fx.home).unwrap();
+    assert!(legacy_agent.exists(), "unrelated user pro-pool-worker.md must not be removed");
 
     // Verify ~/.claude/settings.json was NEVER touched
     assert_eq!(fs::read(&settings_path).unwrap(), sentinel);
@@ -2765,8 +2794,8 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
     let st_inf5 = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
     assert!(!st_inf5.should_relay_now);
 
-    // 2. pro_pool_worker_markdown & launch_relay_cli_in -NoProfile & poll_until_non_slot_stopped
-    let md = super::tooling::pro_pool_worker_markdown();
+    // 2. local_task_worker_markdown & launch_relay_cli_in -NoProfile & poll_until_non_slot_stopped
+    let md = super::tooling::local_task_worker_markdown();
     assert!(md.contains("model: claude-haiku-5-5"));
     assert!(md.contains("effort: low"));
     assert!(md.contains("tools: PowerShell, Bash, Read, Grep, Glob"));
@@ -3423,10 +3452,10 @@ fn loopback_proxy_variants_unify_and_orchestrator_state_exposes_cli_default_prox
 }
 
 #[test]
-fn relay_switch_with_reason_records_explicit_handoff_reason_and_pro_pool_md_uses_default_1() {
+fn relay_switch_with_reason_records_explicit_handoff_reason_and_worker_md_uses_default_1() {
     let fx = TempFixture::new("handoff-reason");
     let now_sec = now_epoch_sec();
-    let md = super::tooling::pro_pool_worker_markdown();
+    let md = super::tooling::local_task_worker_markdown();
     assert!(md.contains("default 1"), "expected default 1 in markdown");
     assert!(!md.contains("default 2"), "stale default 2 must be updated");
 

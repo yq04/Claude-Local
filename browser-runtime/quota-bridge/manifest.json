@@ -13,13 +13,16 @@
     {
       "matches": ["http://127.0.0.1/*/browser.html"],
       "js": ["content.js"],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "all_frames": false
     },
     {
-      "matches": ["https://claude.ai/settings/usage*"],
+      "matches": [
+        "https://claude.ai/settings/usage*",
+        "https://claude.ai/new*"
+      ],
       "js": ["content.js"],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "all_frames": false
     }
   ],

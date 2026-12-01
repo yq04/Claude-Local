@@ -2678,12 +2678,14 @@ export const cases: E2ECase[] = [
         { encoding: 'utf8', windowsHide: true, timeout: 15_000, env },
       );
       assert.notEqual(subRes.status, 0);
-      assert.match(`${subRes.stdout}\n${subRes.stderr}`, /CLAUDE_LOCAL_ALLOW_DIRECT=1/);
+      const subOut = `${subRes.stdout}\n${subRes.stderr}`;
+      assert.match(subOut, /\[task-runner\].*Explicit local HTTP proxy required/i);
+      assert.doesNotMatch(subOut, /CLAUDE_LOCAL/i);
       assert.equal(existsSync(markerPath), false);
 
       return {
         status: 'pass',
-        summary: 'Empty proxy without CLAUDE_LOCAL_ALLOW_DIRECT=1 blocked in both PS1 wrappers',
+        summary: 'Empty proxy without explicit override blocked fail-closed in both PS1 wrappers (neutralized in subagent)',
       };
     },
   },

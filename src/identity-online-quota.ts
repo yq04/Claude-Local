@@ -156,6 +156,8 @@ export interface SubscriptionResetDisplay {
     validUntil?: number | null;
     /** Best known real expiry (seconds): next expiring grant end (null if unbounded), or legacy sub-24h valid_until. */
     realExpiresAt?: number | null;
+    source?: 'browser' | 'manual' | null;
+    expiryYmd?: string | null;
     stale: boolean;
     usable: boolean;
     /** Kept for compatibility; positive synced resets are never silently hidden locally. */
@@ -249,13 +251,16 @@ export function formatSubscriptionAndResets(
     } else {
       realExpiresAt = remaining > 0 ? legacyExpiresAt : null;
     }
-    const baseStale = !observedAtMs || nowMs - observedAtMs > 24 * 60 * 60 * 1000 ||
-      !validUntil || validUntil * 1000 <= nowMs;
+    const isManualSource = meta.manual_resets_source === 'manual';
+    const baseStale = isManualSource
+      ? false
+      : (!observedAtMs || nowMs - observedAtMs > 24 * 60 * 60 * 1000 ||
+        !validUntil || validUntil * 1000 <= nowMs);
     const localExpiryElapsed = remaining > 0 && realExpiresAt !== null && realExpiresAt * 1000 <= nowMs;
     const stale = baseStale || localExpiryElapsed;
     // Never silently hide a previously synced positive reset balance based on local clock passage.
     const ended = false;
-    const usable = !stale && (remaining === 0 || validUntil !== null);
+    const usable = !stale && (isManualSource || remaining === 0 || validUntil !== null);
     const needsResync = stale;
     const expiresInSec =
       usable && remaining > 0 && realExpiresAt !== null && realExpiresAt * 1000 > nowMs
@@ -275,6 +280,8 @@ export function formatSubscriptionAndResets(
       observedAtMs,
       validUntil,
       realExpiresAt,
+      source: meta.manual_resets_source ?? null,
+      expiryYmd: meta.manual_resets_expiry_ymd ?? null,
       stale,
       usable,
       ended,

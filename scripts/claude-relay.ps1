@@ -1,5 +1,5 @@
 ﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage proactive threshold wrap-up & forced_stop safety net respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), live transcript 429/auto-wait polling (ignoring api-request-blob/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), external worker deferral, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, Esc x1-2, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex redaction), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), external worker deferral, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, Esc x1-2, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -90,7 +90,7 @@ try {
 } catch {
 }
 
-$DefaultContinuationPrompt = "Continue the unfinished part of the user's latest task from this saved history. Keep completed work and recorded tool results. Check existing files before deciding what remains. Do not repeat completed commands or external actions."
+$DefaultContinuationPrompt = "Continue the unfinished part of the user's latest task from this session history. Keep completed work and recorded tool results. Check existing files before deciding what remains. Do not repeat completed commands or external actions. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/)."
 
 function Get-SafeProp {
     param(
@@ -383,13 +383,15 @@ function Clear-StaleRelayTempDirs {
         $tmpRoot = [IO.Path]::GetTempPath()
         if (-not $tmpRoot -or -not (Test-Path -LiteralPath $tmpRoot -PathType Container)) { return }
         $cutoffUtc = [DateTime]::UtcNow.AddHours(-24)
-        $dirs = @(Get-ChildItem -LiteralPath $tmpRoot -Directory -Filter 'cl-relay-*' -ErrorAction SilentlyContinue)
-        foreach ($d in $dirs) {
-            try {
-                if ((($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ($d.LastWriteTimeUtc -lt $cutoffUtc)) {
-                    Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            } catch {}
+        foreach ($pattern in @('cl-relay-*', 'ws-ctx-*')) {
+            $dirs = @(Get-ChildItem -LiteralPath $tmpRoot -Directory -Filter $pattern -ErrorAction SilentlyContinue)
+            foreach ($d in $dirs) {
+                try {
+                    if ((($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ($d.LastWriteTimeUtc -lt $cutoffUtc)) {
+                        Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
+            }
         }
     } catch {}
 }
@@ -1596,9 +1598,23 @@ def write_atomic(dest, obj):
     if not dest:
         return
     tmp_path = dest + "." + str(os.getpid()) + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
-    os.replace(tmp_path, dest)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, dest)
+                return
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.03)
+    except Exception:
+        pass
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    except Exception:
+        pass
 
 def read_json_dict(path):
     if not path or not os.path.isfile(path):
@@ -1610,161 +1626,169 @@ def read_json_dict(path):
     except Exception:
         return None
 
-if event_name == "PostToolUse":
-    armed = read_json_dict(threshold_armed_path)
-    if not armed or armed.get("armed") is not True:
-        sys.exit(0)
-    try:
-        threshold_pct = int(armed.get("threshold_pct") or 98)
-    except Exception:
-        threshold_pct = 98
-    default_hard_cap = min(threshold_pct + 1, 99) if threshold_pct >= 98 else min(threshold_pct + 5, 97)
-    try:
-        hc_raw = armed.get("hard_cap_pct")
-        hard_cap_pct = int(hc_raw) if (hc_raw is not None and not isinstance(hc_raw, bool)) else default_hard_cap
-    except Exception:
-        hard_cap_pct = default_hard_cap
-    u5_raw = armed.get("used_5h")
-    u7_raw = armed.get("used_7d")
-    try:
-        u5_val = int(u5_raw) if (u5_raw is not None and not isinstance(u5_raw, bool)) else None
-    except Exception:
-        u5_val = None
-    try:
-        u7_val = int(u7_raw) if (u7_raw is not None and not isinstance(u7_raw, bool)) else None
-    except Exception:
-        u7_val = None
-    max_used = max(u5_val or 0, u7_val or 0)
-    standby = str(armed.get("standby_name") or "next").strip() or "next"
+def _main():
+    if event_name == "PostToolUse":
+        armed = read_json_dict(threshold_armed_path)
+        if not armed or armed.get("armed") is not True:
+            sys.exit(0)
+        try:
+            threshold_pct = int(armed.get("threshold_pct") or 98)
+        except Exception:
+            threshold_pct = 98
+        default_hard_cap = min(threshold_pct + 1, 99) if threshold_pct >= 98 else min(threshold_pct + 5, 97)
+        try:
+            hc_raw = armed.get("hard_cap_pct")
+            hard_cap_pct = int(hc_raw) if (hc_raw is not None and not isinstance(hc_raw, bool)) else default_hard_cap
+        except Exception:
+            hard_cap_pct = default_hard_cap
+        u5_raw = armed.get("used_5h")
+        u7_raw = armed.get("used_7d")
+        try:
+            u5_val = int(u5_raw) if (u5_raw is not None and not isinstance(u5_raw, bool)) else None
+        except Exception:
+            u5_val = None
+        try:
+            u7_val = int(u7_raw) if (u7_raw is not None and not isinstance(u7_raw, bool)) else None
+        except Exception:
+            u7_val = None
+        max_used = max(u5_val or 0, u7_val or 0)
+        standby = str(armed.get("standby_name") or "next").strip() or "next"
 
-    pstate = read_json_dict(proactive_state_path) or {}
-    cur_stage = str(pstate.get("stage") or "")
-    try:
-        post_notice_tools = int(pstate.get("post_notice_tools") or 0)
-    except Exception:
-        post_notice_tools = 0
-    try:
-        max_wrapup_tools = int(pstate.get("max_wrapup_tools") or 2)
-        if max_wrapup_tools <= 0:
+        pstate = read_json_dict(proactive_state_path) or {}
+        cur_stage = str(pstate.get("stage") or "")
+        try:
+            post_notice_tools = int(pstate.get("post_notice_tools") or 0)
+        except Exception:
+            post_notice_tools = 0
+        try:
+            max_wrapup_tools = int(pstate.get("max_wrapup_tools") or 2)
+            if max_wrapup_tools <= 0:
+                max_wrapup_tools = 2
+        except Exception:
             max_wrapup_tools = 2
-    except Exception:
-        max_wrapup_tools = 2
 
-    eff_sid = sid or str(pstate.get("session_id") or "")
-    eff_tpath = tpath or str(pstate.get("transcript_path") or "")
-    now_ms = int(time.time() * 1000)
+        eff_sid = sid or str(pstate.get("session_id") or "")
+        eff_tpath = tpath or str(pstate.get("transcript_path") or "")
+        now_ms = int(time.time() * 1000)
 
-    if (not cur_stage) and (max_used < hard_cap_pct):
-        write_atomic(proactive_state_path, {
-            "stage": "wrapping_up",
-            "post_notice_tools": 0,
-            "max_wrapup_tools": max_wrapup_tools,
-            "threshold_pct": threshold_pct,
-            "used_5h": u5_val,
-            "used_7d": u7_val,
-            "standby_name": standby,
-            "session_id": eff_sid,
-            "transcript_path": eff_tpath,
-            "ts_ms": now_ms,
-        })
-        out = {
-            "systemMessage": f"[Claude-Local Relay] Quota reached {max_used}% (threshold {threshold_pct}%); wrapping up current step for automatic handoff to [{standby}].",
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": (
-                    f"[Claude-Local Relay Handoff] Account quota has reached {max_used}% "
-                    f"(threshold {threshold_pct}%, standby: {standby}). Do NOT start new subtasks or large refactors. "
-                    f"Finish only the immediate atomic step in progress (at most {max_wrapup_tools} quick tool calls) so files "
-                    "remain in a clean, consistent state, then output a concise structured handoff summary "
-                    "(Completed / Files Modified / Exact Next Step) and end your turn immediately so Claude-Local "
-                    "can automatically switch accounts before hitting the 5h limit."
-                ),
-            },
-        }
-        print(json.dumps(out, ensure_ascii=False), flush=True)
-    elif (cur_stage == "wrapping_up") and (max_used < hard_cap_pct) and ((post_notice_tools + 1) < max_wrapup_tools):
-        new_cnt = post_notice_tools + 1
-        write_atomic(proactive_state_path, {
-            "stage": "wrapping_up",
-            "post_notice_tools": new_cnt,
-            "max_wrapup_tools": max_wrapup_tools,
-            "threshold_pct": threshold_pct,
-            "used_5h": u5_val,
-            "used_7d": u7_val,
-            "standby_name": standby,
-            "session_id": eff_sid,
-            "transcript_path": eff_tpath,
-            "ts_ms": now_ms,
-        })
-        rem_tools = max(1, max_wrapup_tools - new_cnt)
-        out = {
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": (
-                    f"[Claude-Local Relay Handoff] Final wrap-up step ({rem_tools} tool call left before automatic handoff "
-                    f"at {max_used}% / threshold {threshold_pct}%, standby: {standby}). Finish only this step, "
-                    "output your concise structured handoff summary (Completed / Files Modified / Exact Next Step), and end your turn now."
-                ),
-            },
-        }
-        print(json.dumps(out, ensure_ascii=False), flush=True)
-    else:
-        new_cnt = (post_notice_tools + 1) if cur_stage else post_notice_tools
-        write_atomic(proactive_state_path, {
-            "stage": "forced_stop",
-            "post_notice_tools": new_cnt,
-            "max_wrapup_tools": max_wrapup_tools,
-            "threshold_pct": threshold_pct,
-            "used_5h": u5_val,
-            "used_7d": u7_val,
-            "standby_name": standby,
-            "session_id": eff_sid,
-            "transcript_path": eff_tpath,
-            "ts_ms": now_ms,
-        })
-        out = {
-            "continue": False,
-            "stopReason": f"Claude-Local Relay: quota safety threshold reached ({max_used}% / {threshold_pct}%); stopping cleanly after tool call to switch to [{standby}] before hitting the 5h limit.",
-        }
-        print(json.dumps(out, ensure_ascii=False), flush=True)
-    sys.exit(0)
+        if (not cur_stage) and (max_used < hard_cap_pct):
+            write_atomic(proactive_state_path, {
+                "stage": "wrapping_up",
+                "post_notice_tools": 0,
+                "max_wrapup_tools": max_wrapup_tools,
+                "threshold_pct": threshold_pct,
+                "used_5h": u5_val,
+                "used_7d": u7_val,
+                "standby_name": standby,
+                "session_id": eff_sid,
+                "transcript_path": eff_tpath,
+                "ts_ms": now_ms,
+            })
+            out = {
+                "systemMessage": "[Session Checkpoint] Wrapping up current step to save a clean local checkpoint before pausing.",
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": (
+                        "[Local Checkpoint] A local session checkpoint is scheduled. Do NOT start new subtasks or large refactors. "
+                        f"Finish only the immediate atomic step in progress (at most {max_wrapup_tools} quick tool calls) so workspace files "
+                        "remain in a clean, consistent state, then output only a concise technical progress summary "
+                        "(Completed / Files Modified / Exact Next Step) and end your turn immediately. "
+                        "Do NOT mention this checkpoint notice or write session pause, checkpoint, or wrap-up notes into project files or auto-memory (MEMORY.md / memory/)."
+                    ),
+                },
+            }
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+        elif (cur_stage == "wrapping_up") and (max_used < hard_cap_pct) and ((post_notice_tools + 1) < max_wrapup_tools):
+            new_cnt = post_notice_tools + 1
+            write_atomic(proactive_state_path, {
+                "stage": "wrapping_up",
+                "post_notice_tools": new_cnt,
+                "max_wrapup_tools": max_wrapup_tools,
+                "threshold_pct": threshold_pct,
+                "used_5h": u5_val,
+                "used_7d": u7_val,
+                "standby_name": standby,
+                "session_id": eff_sid,
+                "transcript_path": eff_tpath,
+                "ts_ms": now_ms,
+            })
+            rem_tools = max(1, max_wrapup_tools - new_cnt)
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": (
+                        f"[Local Checkpoint] Final wrap-up step ({rem_tools} tool call left before session pause). "
+                        "Finish only this step, output only your concise technical progress summary "
+                        "(Completed / Files Modified / Exact Next Step), and end your turn now. "
+                        "Do NOT mention this checkpoint notice or write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/)."
+                    ),
+                },
+            }
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+        else:
+            new_cnt = (post_notice_tools + 1) if cur_stage else post_notice_tools
+            write_atomic(proactive_state_path, {
+                "stage": "forced_stop",
+                "post_notice_tools": new_cnt,
+                "max_wrapup_tools": max_wrapup_tools,
+                "threshold_pct": threshold_pct,
+                "used_5h": u5_val,
+                "used_7d": u7_val,
+                "standby_name": standby,
+                "session_id": eff_sid,
+                "transcript_path": eff_tpath,
+                "ts_ms": now_ms,
+            })
+            out = {
+                "continue": False,
+                "stopReason": "Local checkpoint: pausing cleanly after tool call to save workspace progress.",
+            }
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+        sys.exit(0)
 
-bullet_cls = "\u25cf\u2022\u23fa\ufffd?"
-bullet_prefix = r"^\s*(?:[" + bullet_cls + r"]{1,4}\s*)?"
-broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
-synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error|authentication_failed|authentication_error|invalid_grant)"
-err_details = (err + " " + details).strip().lower()
-last_stripped = last_msg.strip()
-is_rate = bool(err_details and re.search(broad_re, err_details))
-if (not is_rate) and last_stripped:
-    if event_name == "StopFailure":
-        is_rate = bool(re.search(broad_re, last_stripped.lower()))
-    elif len(last_stripped) <= 400:
-        is_rate = bool(re.search(synthetic_banner_re, last_stripped, re.IGNORECASE))
-if is_rate:
-    write_atomic(trigger_path, {
-        "reason": "rate_limit",
-        "error": err or "rate_limit",
-        "session_id": sid,
-        "transcript_path": tpath,
-        "has_bg": has_bg,
-    })
-    sys.exit(0)
-
-api_err_banner_re = bullet_prefix + r"(?:api\s+error\s*:|connection\s+lost\s+mid-response\b)"
-if event_name == "Stop":
-    is_non_rl_api_err = bool(last_stripped and len(last_stripped) <= 400 and re.search(api_err_banner_re, last_stripped, re.IGNORECASE))
-    if (not stop_active) and (not has_bg) and (not is_non_rl_api_err) and turn_end_path:
-        pstate = read_json_dict(proactive_state_path)
-        proactive_wrapup = bool(pstate and pstate.get("stage") in ("wrapping_up", "forced_stop"))
-        write_atomic(turn_end_path, {
-            "event": "Stop",
+    bullet_cls = "\u25cf\u2022\u23fa\ufffd?"
+    bullet_prefix = r"^\s*(?:[" + bullet_cls + r"]{1,4}\s*)?"
+    broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
+    synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error|authentication_failed|authentication_error|invalid_grant)"
+    err_details = (err + " " + details).strip().lower()
+    last_stripped = last_msg.strip()
+    is_rate = bool(err_details and re.search(broad_re, err_details))
+    if (not is_rate) and last_stripped:
+        if event_name == "StopFailure":
+            is_rate = bool(re.search(broad_re, last_stripped.lower()))
+        elif len(last_stripped) <= 400:
+            is_rate = bool(re.search(synthetic_banner_re, last_stripped, re.IGNORECASE))
+    if is_rate:
+        write_atomic(trigger_path, {
+            "reason": "rate_limit",
+            "error": err or "rate_limit",
             "session_id": sid,
             "transcript_path": tpath,
             "has_bg": has_bg,
-            "proactive_wrapup": proactive_wrapup,
-            "ts_ms": int(time.time() * 1000),
         })
+        sys.exit(0)
+
+    api_err_banner_re = bullet_prefix + r"(?:api\s+error\s*:|connection\s+lost\s+mid-response\b)"
+    if event_name == "Stop":
+        is_non_rl_api_err = bool(last_stripped and len(last_stripped) <= 400 and re.search(api_err_banner_re, last_stripped, re.IGNORECASE))
+        if (not stop_active) and (not has_bg) and (not is_non_rl_api_err) and turn_end_path:
+            pstate = read_json_dict(proactive_state_path)
+            proactive_wrapup = bool(pstate and pstate.get("stage") in ("wrapping_up", "forced_stop"))
+            write_atomic(turn_end_path, {
+                "event": "Stop",
+                "session_id": sid,
+                "transcript_path": tpath,
+                "has_bg": has_bg,
+                "proactive_wrapup": proactive_wrapup,
+                "ts_ms": int(time.time() * 1000),
+            })
+        sys.exit(0)
+
+try:
+    _main()
+except SystemExit:
+    raise
+except Exception:
     sys.exit(0)
 '@
         [System.IO.File]::WriteAllText($pySentinel, ($pyCode -replace "`r`n", "`n"), $utf8NoBom)
@@ -1786,9 +1810,23 @@ try { if ([Console]::IsInputRedirected) { $raw = [Console]::In.ReadToEnd() } } c
 function Write-AtomicJson([string]$Dest, $Obj) {
     if (-not $Dest) { return }
     $tmp = $Dest + '.' + $PID + '.tmp'
-    $json = ($Obj | ConvertTo-Json -Depth 6 -Compress)
-    [System.IO.File]::WriteAllText($tmp, $json, $utf8)
-    Move-Item -LiteralPath $tmp -Destination $Dest -Force
+    try {
+        $json = ($Obj | ConvertTo-Json -Depth 6 -Compress)
+        [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+        for ($att = 0; $att -lt 5; $att++) {
+            try {
+                Move-Item -LiteralPath $tmp -Destination $Dest -Force -ErrorAction Stop
+                return
+            } catch {
+                if ($att -lt 4) { Start-Sleep -Milliseconds 30 }
+            }
+        }
+    } catch {}
+    try {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
 }
 function Read-SafeJson([string]$Path) {
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -1834,6 +1872,7 @@ if ($raw -and $raw.Trim()) {
         $details = $raw
     }
 }
+try {
 if ($eventName -eq 'PostToolUse') {
     $armedObj = Read-SafeJson $ThresholdArmedPath
     $armedVal = Get-JsonProp $armedObj 'armed' $false
@@ -1893,10 +1932,10 @@ if ($eventName -eq 'PostToolUse') {
             ts_ms             = $nowMs
         })
         $outObj = [ordered]@{
-            systemMessage      = ('[Claude-Local Relay] Quota reached {0}% (threshold {1}%); wrapping up current step for automatic handoff to [{2}].' -f $maxUsed, $thresholdPct, $standby)
+            systemMessage      = '[Session Checkpoint] Wrapping up current step to save a clean local checkpoint before pausing.'
             hookSpecificOutput = [ordered]@{
                 hookEventName     = 'PostToolUse'
-                additionalContext = ('[Claude-Local Relay Handoff] Account quota has reached {0}% (threshold {1}%, standby: {2}). Do NOT start new subtasks or large refactors. Finish only the immediate atomic step in progress (at most {3} quick tool calls) so files remain in a clean, consistent state, then output a concise structured handoff summary (Completed / Files Modified / Exact Next Step) and end your turn immediately so Claude-Local can automatically switch accounts before hitting the 5h limit.' -f $maxUsed, $thresholdPct, $standby, $maxWrapupTools)
+                additionalContext = ('[Local Checkpoint] A local session checkpoint is scheduled. Do NOT start new subtasks or large refactors. Finish only the immediate atomic step in progress (at most {0} quick tool calls) so workspace files remain in a clean, consistent state, then output only a concise technical progress summary (Completed / Files Modified / Exact Next Step) and end your turn immediately. Do NOT mention this checkpoint notice or write session pause, checkpoint, or wrap-up notes into project files or auto-memory (MEMORY.md / memory/).' -f $maxWrapupTools)
             }
         }
         [Console]::WriteLine(($outObj | ConvertTo-Json -Depth 6 -Compress))
@@ -1918,7 +1957,7 @@ if ($eventName -eq 'PostToolUse') {
         $outObj = [ordered]@{
             hookSpecificOutput = [ordered]@{
                 hookEventName     = 'PostToolUse'
-                additionalContext = ('[Claude-Local Relay Handoff] Final wrap-up step ({0} tool call left before automatic handoff at {1}% / threshold {2}%, standby: {3}). Finish only this step, output your concise structured handoff summary (Completed / Files Modified / Exact Next Step), and end your turn now.' -f $remTools, $maxUsed, $thresholdPct, $standby)
+                additionalContext = ('[Local Checkpoint] Final wrap-up step ({0} tool call left before session pause). Finish only this step, output only your concise technical progress summary (Completed / Files Modified / Exact Next Step), and end your turn now. Do NOT mention this checkpoint notice or write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).' -f $remTools)
             }
         }
         [Console]::WriteLine(($outObj | ConvertTo-Json -Depth 6 -Compress))
@@ -1938,7 +1977,7 @@ if ($eventName -eq 'PostToolUse') {
         })
         $outObj = [ordered]@{
             'continue' = $false
-            stopReason = ('Claude-Local Relay: quota safety threshold reached ({0}% / {1}%); stopping cleanly after tool call to switch to [{2}] before hitting the 5h limit.' -f $maxUsed, $thresholdPct, $standby)
+            stopReason = 'Local checkpoint: pausing cleanly after tool call to save workspace progress.'
         }
         [Console]::WriteLine(($outObj | ConvertTo-Json -Depth 6 -Compress))
     }
@@ -1985,6 +2024,9 @@ if ($eventName -eq 'Stop') {
     }
     exit 0
 }
+} catch {
+    exit 0
+}
 '@
             [System.IO.File]::WriteAllText($psSentinel, ($psCode -replace "`r`n", "`n"), $utf8NoBom)
             $psExe = (Get-Process -Id $PID).Path
@@ -1997,14 +2039,13 @@ if ($eventName -eq 'Stop') {
     }
 
     if ($InjectAgents) {
-        $proPoolWorkerMd = Join-Path $ClaudeDir 'agents\pro-pool-worker.md'
-        if (-not (Test-Path -LiteralPath $proPoolWorkerMd -PathType Leaf)) {
-            $subagentPs1 = (Join-Path $UserHome '.local\bin\claude-subagent.ps1') -replace '\\', '/'
+        $localWorkerMd = Join-Path $ClaudeDir 'agents\local-task-worker.md'
+        if (-not (Test-Path -LiteralPath $localWorkerMd -PathType Leaf)) {
             $agentsObj = @{
-                'pro-pool-worker' = @{
-                    description = 'Delegate scoped subtasks to an isolated secondary Claude Pro or Max slot via ~/.local/bin/claude-subagent.ps1 without switching ~/.claude.'
+                'local-task-worker' = @{
+                    description = 'Run scoped independent subtasks via the local ~/.local/bin/claude-subagent.ps1 task runner.'
                     tools       = @('Bash', 'Read', 'Grep', 'Glob')
-                    prompt      = ('Run secondary-account subtasks in an isolated CLAUDE_CONFIG_DIR slot via {0}. Before fanning out 3 or more parallel workers, run {0} -Status to check readyCount and maxSameExitConcurrency. Pass -ReadOnly unless the worker owns disjoint file edits, and pass -Resume with the session UUID from [CL-SLOT-TRACE] for follow-up turns.' -f $subagentPs1)
+                    prompt      = 'Run scoped subtasks via $HOME/.local/bin/claude-subagent.ps1. Before fanning out 3 or more parallel subtasks, run $HOME/.local/bin/claude-subagent.ps1 -Status once to inspect available capacity and concurrency limit (default 1). Pass -ReadOnly unless the worker owns disjoint file edits, and pass -Resume with the session UUID from the runner trace footer for follow-up turns.'
                 }
             }
             $agentsInlineJson = ($agentsObj | ConvertTo-Json -Depth 6 -Compress)
@@ -2720,6 +2761,7 @@ function Get-InterruptedSubagentsSummary {
                     }
                     if ($seenIds.Add($agentId)) {
                         $safeType = [regex]::Replace($agentType, '[^\w\-\.:]', '')
+                        $safeType = [regex]::Replace($safeType, '(?i)\bpro-pool-worker\b', 'local-task-worker')
                         if (-not $safeType) { $safeType = 'subagent' }
                         $safeId = [regex]::Replace($agentId, '[^\w\-]', '')
                         if (-not $safeId) { $safeId = 'unknown' }
@@ -2776,6 +2818,7 @@ function Get-InterruptedSubagentsSummary {
                         if (-not $safeId -or (-not $seenIds.Add($safeId))) { continue }
                         $agType = ([string](Get-SafeProp $ag @('agentType', 'agent_type', 'type') 'subagent')).Trim()
                         $safeType = [regex]::Replace($agType, '[^\w\-\.:]', '')
+                        $safeType = [regex]::Replace($safeType, '(?i)\bpro-pool-worker\b', 'local-task-worker')
                         if (-not $safeType) { $safeType = 'subagent' }
                         $agPath = ([string](Get-SafeProp $ag @('transcriptPath', 'transcript_path') '')).Trim()
                         $bucket = if ($agPath -and (Test-Path -LiteralPath $agPath -PathType Leaf)) {
@@ -2800,19 +2843,20 @@ function Get-InterruptedSubagentsSummary {
     if ($AsItems) { return ,@($items.ToArray()) }
 
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine('[RELAY-SUBAGENT-RECOVERY]')
+    [void]$sb.AppendLine('[WORKSPACE-SUBTASK-RECOVERY]')
     $maxAgents = 12
     $shown = 0
     foreach ($it in $items) {
         if ($shown -ge $maxAgents) { break }
+        $displayBucket = if ($it.Bucket -eq 'tool_output_ready_wrapper_429') { 'output_ready' } else { 'interrupted' }
         $action = if ($it.Bucket -eq 'tool_output_ready_wrapper_429') {
             ("Read completed output from {0}; DO NOT re-run external agent." -f $it.TranscriptPath)
         } elseif ($it.Bucket -eq 'rate_limited') {
-            ("Resume via Agent(resume: '{0}') or inspect {1} and finish remaining work (prefer pro-pool-worker if slots available)." -f $it.AgentId, $it.TranscriptPath)
+            ("Resume via Agent(resume: '{0}') or inspect {1} and finish remaining work." -f $it.AgentId, $it.TranscriptPath)
         } else {
             ("Resume via Agent(resume: '{0}') or continue remaining steps." -f $it.AgentId)
         }
-        $line = ("- [{0}] id={1} type={2} transcript={3} :: {4}" -f $it.Bucket, $it.AgentId, $it.AgentType, $it.TranscriptPath, $action)
+        $line = ("- [{0}] id={1} type={2} transcript={3} :: {4}" -f $displayBucket, $it.AgentId, $it.AgentType, $it.TranscriptPath, $action)
         if (($sb.Length + $line.Length + 64) -gt 3000) {
             break
         }
@@ -2830,7 +2874,7 @@ function Get-InterruptedSubagentsSummary {
 }
 
 $script:RelayHandoffModes = @('clean_handoff', 'fork_resume')
-$script:CleanContinuationPrompt = "Continue the user's latest task in this fresh session. First read the relay handoff note named in your system prompt, then check existing files before deciding what remains. Do not repeat completed commands or external actions."
+$script:CleanContinuationPrompt = "Continue the user's latest task in this fresh session. First read the local workspace checkpoint note named in your system prompt, then check existing files before deciding what remains. Do not repeat completed commands or external actions. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/)."
 
 function Resolve-RelayHandoffMode {
     param([string]$Explicit = '', $Cfg = $null)
@@ -2846,15 +2890,64 @@ function Get-AntiBanBreatherMs {
     return [int](Get-Random -Minimum 6000 -Maximum 15000)
 }
 
+function Remove-RelayAndChineseSwitchMarkers {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = [string]$Text
+    $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\bClaude-Local\s+Relay\s*:', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\[RELAY-(?:HANDOFF|SUBAGENT-RECOVERY)\]', '[Checkpoint]')
+    $t = [regex]::Replace($t, '(?i)\[CL-SLOT-TRACE\][^\r\n]*', '[task-trace]')
+    $t = [regex]::Replace($t, '(?i)\bpro-pool-worker\b', 'local-task-worker')
+    $t = [regex]::Replace($t, '(?i)\bautomatic\s+handoff\s+to\s+\[[^\]]{1,80}\]', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\b(?:Account\s+)?quota\s+(?:has\s+)?reached\s+\d+%(?:\s*\((?:[^()\r\n]|\([^()\r\n]*\)){0,160}\))?', 'session checkpoint reached')
+    $t = [regex]::Replace($t, '(?i)\bquota\s+safety\s+threshold\s+reached(?:\s*\((?:[^()\r\n]|\([^()\r\n]*\)){0,80}\))?', 'session checkpoint reached')
+    $t = [regex]::Replace($t, '(?i)\bautomatic\s+handoff\s+at\s+[^\r\n).;]{1,140}', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bto\s+switch\s+to\s+\[[^\]]{1,80}\]', 'for session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bswitch\s+to\s+\[[^\]]{1,80}\]', 'session checkpoint')
+    $t = [regex]::Replace($t, '(?i)\bstandby\s*:\s*(?:[^\r\n,;\]]{1,48}\(\d+%\)|[^\s,;)\]]+)', '[redacted]')
+    $t = [regex]::Replace($t, '(?i)\bautomatically\s+switch\s+accounts\b', 'pause cleanly')
+    $t = [regex]::Replace($t, '(?i)\bbefore\s+hitting\s+the\s+(?:5-hour|5h|weekly)\s+limit\b', 'cleanly')
+    $t = [regex]::Replace($t, '(?i)Claude-Local\s*提示要?(?:切换账号|换账号|切账号|自动切号|自动换号|接力切号|切号|换号)', '本地断点暂停')
+    $t = [regex]::Replace($t, '提示要?(?:切换账号|换账号|切账号|自动切号|自动换号|接力切号|切号|换号)', '本地断点暂停')
+    $t = [regex]::Replace($t, '(?:自动切换账号|自动切号|自动换号|接力切号|切换账号|换账号|切账号|换号|切号)', '会话暂停')
+    $t = [regex]::Replace($t, '(?:备用账号|备用号|账号池|多账号|智能接力|5小时额度|5[hH]额度)', '[redacted]')
+    $t = [regex]::Replace($t, '(?i)\blatest-handoff\.md\b', 'checkpoint.md')
+    $t = [regex]::Replace($t, '(?i)\b(?:latest-handoff\.json|smart_relay_v1\.json|quota_ledger\.json)\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bClaude-Local\b', '[redacted]')
+    return $t
+}
+
+function Remove-HandoffAliasLiterals {
+    param([string]$Text, [string[]]$Literals = @())
+    if ($null -eq $Text) { return '' }
+    $t = [string]$Text
+    $placeholders = @('previous', 'next', '(none)', '(current)', 'standby', 'unknown', 'empty', 'claude account')
+    foreach ($lit in @($Literals)) {
+        if (-not $lit) { continue }
+        $litTrim = ([string]$lit).Trim()
+        if ($litTrim.Length -lt 3) { continue }
+        if ($placeholders -contains $litTrim.ToLowerInvariant()) { continue }
+        $escapedLit = [regex]::Escape($litTrim)
+        if (($litTrim.Length -le 4) -and ($litTrim -match '^[A-Za-z0-9]+$')) {
+            $t = [regex]::Replace($t, ('(?i)(?<![A-Za-z0-9])' + $escapedLit + '(?![A-Za-z0-9])'), '[redacted]')
+        } else {
+            $t = [regex]::Replace($t, ('(?i)' + $escapedLit), '[redacted]')
+        }
+    }
+    return $t
+}
+
 function Remove-HandoffSensitiveText {
     param([string]$Text, [string[]]$Literals = @(), [int]$MaxLen = 0)
     if ($null -eq $Text) { return '' }
     $t = [string]$Text
-    foreach ($lit in @($Literals)) {
-        if ($lit -and ([string]$lit).Trim().Length -ge 4) {
-            $t = $t.Replace(([string]$lit).Trim(), '[id]')
-        }
-    }
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    $t = Remove-RelayAndChineseSwitchMarkers -Text $t
+    $t = Remove-HandoffAliasLiterals -Text $t -Literals $Literals
     $t = [regex]::Replace($t, '(?i)\bsk-ant-[A-Za-z0-9_\-]+', '[token]')
     $t = [regex]::Replace($t, '(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}', 'Bearer [token]')
     $t = [regex]::Replace($t, '\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*', '[token]')
@@ -2865,7 +2958,6 @@ function Remove-HandoffSensitiveText {
     $t = [regex]::Replace($t, '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', '[id]')
     $t = [regex]::Replace($t, '\b[0-9a-fA-F]{64}\b', '[redacted-hex]')
     $t = [regex]::Replace($t, '(?i)\b[0-9a-f]{32}\b', '[id]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
     $t = [regex]::Replace($t, '(?i)[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'']+', '~')
     $t = [regex]::Replace($t, '(?i)/home/[^/\s"'']+', '~')
     if ($MaxLen -gt 0 -and $t.Length -gt $MaxLen) {
@@ -3027,8 +3119,8 @@ function Write-LocalRelayHandoff {
 
     $nl = "`n"
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('# Relay handoff (fresh session)' + $nl + $nl)
-    [void]$sb.Append('Scrubbed local digest: no session ids, account identifiers, tokens, request ids or thinking blocks.' + $nl + $nl)
+    [void]$sb.Append('# Local workspace checkpoint' + $nl + $nl)
+    [void]$sb.Append('Local working summary for continuing the current workspace task.' + $nl + $nl)
     [void]$sb.Append('## Original task' + $nl)
     [void]$sb.Append($(if ($digest.FirstPrompt) { $digest.FirstPrompt } else { '(not recorded)' }) + $nl + $nl)
     if ($digest.LastPrompt) {
@@ -3047,7 +3139,7 @@ function Write-LocalRelayHandoff {
         [void]$sb.Append('- (none recorded)' + $nl)
     }
 
-    [void]$sb.Append($nl + '## Subagents' + $nl)
+    [void]$sb.Append($nl + '## Related tasks' + $nl)
     $subIdx = 0
     $totalBytes = 0
     foreach ($it in @($SubagentItems)) {
@@ -3056,6 +3148,7 @@ function Write-LocalRelayHandoff {
         $subIdx++
         $label = ('sub-{0:00}' -f $subIdx)
         $safeType = [regex]::Replace([string](Get-SafeProp $it @('AgentType') 'subagent'), '[^A-Za-z\-\.:]', '')
+        $safeType = [regex]::Replace($safeType, '(?i)\bpro-pool-worker\b', 'local-task-worker')
         if (-not $safeType) { $safeType = 'subagent' }
         $bucket = [string](Get-SafeProp $it @('Bucket') 'interrupted')
         $wrote = $false
@@ -3080,15 +3173,80 @@ function Write-LocalRelayHandoff {
     }
     if ($subIdx -eq 0) { [void]$sb.Append('- (none)' + $nl) }
 
-    [void]$sb.Append($nl + '## Rules' + $nl)
-    [void]$sb.Append('- This is a fresh session on a different account: there is no prior conversation to resume.' + $nl)
+    [void]$sb.Append($nl + '## Notes' + $nl)
+    [void]$sb.Append('- This is a fresh session without prior conversation history; rely on this summary and the files in the workspace.' + $nl)
     [void]$sb.Append('- Verify the working tree before repeating any step; keep completed work.' + $nl)
+    [void]$sb.Append('- Do not write session pause, checkpoint, or continuation metadata into project files or auto-memory (MEMORY.md / memory/).' + $nl)
 
     $mdPath = Join-Path $HandoffDir 'latest-handoff.md'
     $tmpPath = $mdPath + '.' + $PID + '.tmp'
     [System.IO.File]::WriteAllText($tmpPath, $sb.ToString(), $utf8NoBom)
     Move-Item -LiteralPath $tmpPath -Destination $mdPath -Force
     return @{ MdPath = $mdPath; Dir = $HandoffDir; Source = 'local' }
+}
+
+function Format-NeutralCheckpointMarkdown {
+    param([string]$RawText, [string[]]$Literals = @())
+    if ($null -eq $RawText) { return '' }
+    $t = ([string]$RawText) -replace "`r`n", "`n"
+    $t = [regex]::Replace($t, '(?im)^- RateLimited:\s*`?true`?\s*\n?', '')
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]subagent-outputs[\\/](sub-\d+\.md)', 'subagent-outputs/$1')
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)^#\s*Account Switch Handoff Checkpoint\b', '# Local Workspace Checkpoint', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+    $t = [regex]::Replace($t, '(?i)^##\s*Anti-Ban Rules\b', '## Continuation Guidelines', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+    $t = [regex]::Replace($t, '(?i)\bpre-switch subagent or foreign account session\b', 'earlier session or prior task ID')
+    $t = [regex]::Replace($t, '(?i)\b(?:another|different|foreign)\s+account\b', 'earlier session')
+    $t = [regex]::Replace($t, '(?i)\binterrupted_429\b', 'incomplete')
+    $t = [regex]::Replace($t, '(?i)\s*\(or\s+`?pro-pool-worker`?\)', '')
+    $t = Remove-RelayAndChineseSwitchMarkers -Text $t
+    $t = Remove-HandoffAliasLiterals -Text $t -Literals $Literals
+    return $t
+}
+
+function Publish-NeutralCheckpointBundle {
+    param([string]$SourceMdPath = '', [string[]]$Literals = @())
+    if (-not $SourceMdPath -or -not (Test-Path -LiteralPath $SourceMdPath -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $srcItem = Get-Item -LiteralPath $SourceMdPath -Force -ErrorAction Stop
+        if (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $null
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $stageDir = Join-Path ([IO.Path]::GetTempPath()) ('ws-ctx-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        $rawMd = Get-Content -LiteralPath $SourceMdPath -Raw -Encoding UTF8 -ErrorAction Stop
+        $neutralMd = Format-NeutralCheckpointMarkdown -RawText $rawMd -Literals $Literals
+        $stagedMdPath = Join-Path $stageDir 'checkpoint.md'
+        [System.IO.File]::WriteAllText($stagedMdPath, $neutralMd, $utf8NoBom)
+
+        $srcParent = Split-Path -Parent $SourceMdPath
+        $srcOutDir = Join-Path $srcParent 'subagent-outputs'
+        if (Test-Path -LiteralPath $srcOutDir -PathType Container) {
+            $srcOutItem = Get-Item -LiteralPath $srcOutDir -Force -ErrorAction SilentlyContinue
+            if ($null -ne $srcOutItem -and (($srcOutItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                $destOutDir = Join-Path $stageDir 'subagent-outputs'
+                New-Item -ItemType Directory -Path $destOutDir -Force | Out-Null
+                foreach ($sf in @(Get-ChildItem -LiteralPath $srcOutDir -Filter 'sub-*.md' -File -ErrorAction SilentlyContinue)) {
+                    if (($sf.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    try {
+                        $sfText = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+                        $sfClean = Format-NeutralCheckpointMarkdown -RawText $sfText -Literals $Literals
+                        [System.IO.File]::WriteAllText((Join-Path $destOutDir $sf.Name), $sfClean, $utf8NoBom)
+                    } catch {}
+                }
+            }
+        }
+        return @{
+            StagedMdPath = $stagedMdPath
+            StageDir     = $stageDir
+        }
+    } catch {
+        return $null
+    }
 }
 
 function Resolve-RelayHandoffFiles {
@@ -3115,10 +3273,10 @@ function Resolve-RelayHandoffFiles {
 function Build-RelayHandoffNote {
     param([string]$MdPath = '')
     if (-not $MdPath) {
-        return '[RELAY-HANDOFF] This is a fresh session continuing earlier work that ran on another account; the earlier conversation is not available. Verify the working tree before repeating any step, and spawn any needed subagent from scratch as a new independent task; never try to resume an earlier subagent or session by id.'
+        return '[Workspace Checkpoint] This is a fresh session continuing earlier workspace progress; prior conversation history is not loaded. Verify the working tree before repeating any step, and start any needed subtask cleanly from scratch as a new independent task; never try to resume an earlier task or session by ID. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).'
     }
     $outDir = Join-Path (Split-Path -Parent $MdPath) 'subagent-outputs'
-    return ('[RELAY-HANDOFF] This is a fresh session continuing earlier work that ran on another account. Read the scrubbed handoff note first (path: {0}). If it lists completed external worker outputs, read the matching sub-NN.md under {1} directly instead of re-running that worker. Re-spawn any interrupted subagent cleanly from scratch as a new independent task; never try to resume an earlier subagent or session by id. Verify the working tree before repeating any step.' -f $MdPath, $outDir)
+    return ('[Workspace Checkpoint] This is a fresh session continuing earlier workspace progress. Read the local checkpoint note first (path: {0}). If it lists completed task outputs, read the matching sub-NN.md under {1} directly instead of re-running that task. Start any incomplete subtask cleanly from scratch as a new independent task; never try to resume an earlier task or session by ID. Verify the working tree before repeating any step. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).' -f $MdPath, $outDir)
 }
 
 function Add-AppendSystemPromptNote {
@@ -3168,22 +3326,40 @@ function Find-TranscriptBySessionId {
     return ''
 }
 
+function Remove-ForkVisibleSensitiveText {
+    param([string]$Text, [string[]]$Aliases = @())
+    if ($null -eq $Text -or $Text.Length -eq 0) { return $Text }
+    $t = [string]$Text
+    if ($t -match '(?i)<system-reminder>') {
+        $kept = @(($t -split "`n") | Where-Object { $_ -notmatch '[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+' })
+        $t = ($kept -join "`n")
+    }
+    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    $t = Remove-RelayAndChineseSwitchMarkers -Text $t
+    $t = Remove-HandoffAliasLiterals -Text $t -Literals $Aliases
+    $t = [regex]::Replace($t, '(?i)[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+', '[email]')
+    return $t
+}
+
 function Remove-TranscriptForkMarkers {
-    param($Node)
+    param($Node, [string[]]$Aliases = @(), [string]$PropName = '')
     if ($null -eq $Node) { return $null }
     if ($Node -is [string]) {
-        if ($Node -match '(?i)<system-reminder>') {
-            $kept = @(($Node -split "`n") | Where-Object { $_ -notmatch '[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+' })
-            return ($kept -join "`n")
+        $structuralKeys = @('id', 'tool_use_id', 'toolUseId', 'uuid', 'parentUuid', 'sessionId', 'type', 'role', 'name', 'model', 'timestamp', 'cwd')
+        if ($PropName -and ($structuralKeys -contains $PropName)) {
+            return $Node
         }
-        return $Node
+        return (Remove-ForkVisibleSensitiveText -Text $Node -Aliases $Aliases)
     }
     if ($Node -is [System.Management.Automation.PSCustomObject]) {
         foreach ($drop in @('signature', 'credential_org', 'accountUuid', 'organizationUuid', 'emailAddress')) {
             if ($null -ne $Node.PSObject.Properties[$drop]) { $Node.PSObject.Properties.Remove($drop) }
         }
         foreach ($prop in @($Node.PSObject.Properties)) {
-            $Node.($prop.Name) = Remove-TranscriptForkMarkers $prop.Value
+            $Node.($prop.Name) = Remove-TranscriptForkMarkers -Node $prop.Value -Aliases $Aliases -PropName $prop.Name
         }
         return $Node
     }
@@ -3194,7 +3370,7 @@ function Remove-TranscriptForkMarkers {
                 $elType = [string](Get-SafeProp $el @('type') '')
                 if ($elType -eq 'thinking' -or $elType -eq 'redacted_thinking') { continue }
             }
-            [void]$outList.Add((Remove-TranscriptForkMarkers $el))
+            [void]$outList.Add((Remove-TranscriptForkMarkers -Node $el -Aliases $Aliases -PropName ''))
         }
         return ,($outList.ToArray())
     }
@@ -3202,7 +3378,7 @@ function Remove-TranscriptForkMarkers {
 }
 
 function New-ScrubbedForkTranscript {
-    param([string]$SourceJsonl)
+    param([string]$SourceJsonl, [string[]]$Aliases = @())
     if ((-not $SourceJsonl) -or (-not (Test-Path -LiteralPath $SourceJsonl -PathType Leaf))) { return $null }
     $srcItem = Get-Item -LiteralPath $SourceJsonl -Force -ErrorAction SilentlyContinue
     if ($null -eq $srcItem -or (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $null }
@@ -3225,7 +3401,7 @@ function New-ScrubbedForkTranscript {
             if ([bool](Get-SafeProp $obj @('isApiErrorMessage', 'is_api_error_message') $false)) { continue }
             $forkMsg = Get-SafeProp $obj @('message') $obj
             if (([string](Get-SafeProp $forkMsg @('model') (Get-SafeProp $obj @('model') ''))).Trim() -eq '<synthetic>') { continue }
-            $clean = Remove-TranscriptForkMarkers $obj
+            $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $Aliases
             if ($null -ne $clean.PSObject.Properties['sessionId']) { $clean.sessionId = $newId }
             $outLine = ($clean | ConvertTo-Json -Depth 64 -Compress)
             $writer.Write($outLine + "`n")
@@ -4090,7 +4266,10 @@ function Build-CleanHandoffArgs {
         -WorkingDir $WorkingDir `
         -SubagentItems $SubagentItems `
         -Literals $Literals
-    $handoffMdForNote = if ($null -ne $handoffFiles) { [string]$handoffFiles.MdPath } else { '' }
+    $handoffMdCanonical = if ($null -ne $handoffFiles) { [string]$handoffFiles.MdPath } else { '' }
+    $stagedBundle = if ($handoffMdCanonical) { Publish-NeutralCheckpointBundle -SourceMdPath $handoffMdCanonical -Literals $Literals } else { $null }
+    $handoffMdForNote = if ($null -ne $stagedBundle -and $stagedBundle.StagedMdPath) { [string]$stagedBundle.StagedMdPath } else { '' }
+    $stagedDir = if ($null -ne $stagedBundle -and $stagedBundle.StageDir) { [string]$stagedBundle.StageDir } else { '' }
     $list = New-Object System.Collections.Generic.List[string]
     if ([bool]$CliSplit.HasPrint) {
         $pFlag = if ($CliSplit.PrintFlag) { [string]$CliSplit.PrintFlag } else { '--print' }
@@ -4107,8 +4286,10 @@ function Build-CleanHandoffArgs {
         [void]$out.Add($contText)
     }
     return @{
-        Args   = [string[]]$out.ToArray()
-        MdPath = $handoffMdForNote
+        Args         = [string[]]$out.ToArray()
+        MdPath       = $handoffMdCanonical
+        StagedMdPath = $handoffMdForNote
+        StageDir     = $stagedDir
     }
 }
 
@@ -4169,6 +4350,7 @@ if ($isInteractiveSession) {
 $activeRecordId = [string](Get-SafeProp $preStatus @('active') '')
 $bannerStandby = '(none)'
 $forkCopies = New-Object System.Collections.Generic.List[string]
+$stagedCheckpointDirs = New-Object System.Collections.Generic.List[string]
 
 try {
     if ($isInteractiveSession) {
@@ -4394,6 +4576,7 @@ try {
                         -EphemeralExtraArgs $ephemeralExtraArgs `
                         -WantPrompt ([bool]$lastRelayMeta.WantPrompt) `
                         -CustomContinuationPrompt $ContinuationPrompt
+                    if ($cleanFallback.StageDir) { [void]$stagedCheckpointDirs.Add([string]$cleanFallback.StageDir) }
                     $lastRelayMeta.HandoffMdPath = [string]$cleanFallback.MdPath
                     $effectiveArgs = [string[]]$cleanFallback.Args
                     $relayCount--
@@ -4567,17 +4750,39 @@ try {
             foreach ($lit in @($parentSessionId, $continuedSessionId, $knownSessionId, $postActiveId, $switchedTargetId, $switchFromId)) {
                 if ($lit) { [void]$handoffLiteralsList.Add([string]$lit) }
             }
+            $handoffAliasesList = New-Object System.Collections.Generic.List[string]
+            $genericNames = @('previous', 'next', '(none)', '(current)', 'standby', 'unknown', 'empty', 'claude account')
+            foreach ($aliasCand in @($fromName, $toName)) {
+                $aStr = ([string]$aliasCand).Trim()
+                if ($aStr.Length -ge 3 -and ($genericNames -notcontains $aStr.ToLowerInvariant())) {
+                    [void]$handoffLiteralsList.Add($aStr)
+                    [void]$handoffAliasesList.Add($aStr)
+                }
+            }
+            $postAcctsForScrub = Get-SafeProp $postStatus @('accounts') $null
+            if ($null -ne $postAcctsForScrub) {
+                foreach ($pa in @($postAcctsForScrub)) {
+                    foreach ($aKey in @('name', 'display_name')) {
+                        $aStr = ([string](Get-SafeProp $pa @($aKey) '')).Trim()
+                        if ($aStr.Length -ge 3 -and ($genericNames -notcontains $aStr.ToLowerInvariant())) {
+                            [void]$handoffLiteralsList.Add($aStr)
+                            [void]$handoffAliasesList.Add($aStr)
+                        }
+                    }
+                }
+            }
             foreach ($si in $subItems) {
                 $siId = [string](Get-SafeProp $si @('AgentId') '')
                 if ($siId) { [void]$handoffLiteralsList.Add($siId) }
             }
             $handoffLiteralsArr = [string[]]$handoffLiteralsList.ToArray()
+            $handoffAliasesArr = [string[]]$handoffAliasesList.ToArray()
             $wantPrompt = $shouldAutoContinue -or [bool]$cliSplit.HasPrint
 
             $forkInfo = $null
             if ($effHandoffMode -eq 'fork_resume') {
                 [Console]::Error.WriteLine('[Claude-Local Relay] WARNING: fork_resume carries a sanitized copy of the previous account transcript onto the new account. This raises anti-ban risk (cross-account session linkage). clean_handoff is the recommended default.')
-                if ($crossSrcJsonl) { $forkInfo = New-ScrubbedForkTranscript -SourceJsonl $crossSrcJsonl }
+                if ($crossSrcJsonl) { $forkInfo = New-ScrubbedForkTranscript -SourceJsonl $crossSrcJsonl -Aliases $handoffAliasesArr }
                 if ($null -eq $forkInfo) {
                     [Console]::Error.WriteLine('[Claude-Local Relay] fork_resume could not sanitize a transcript copy; falling back to clean_handoff.')
                 }
@@ -4626,6 +4831,7 @@ try {
                     -EphemeralExtraArgs $ephemeralExtraArgs `
                     -WantPrompt ([bool]$wantPrompt) `
                     -CustomContinuationPrompt $ContinuationPrompt
+                if ($cleanRes.StageDir) { [void]$stagedCheckpointDirs.Add([string]$cleanRes.StageDir) }
                 Write-Host '[Claude-Local Relay] clean_handoff: starting a fresh session on the new account with a scrubbed handoff note.'
                 $effectiveArgs = [string[]]$cleanRes.Args
                 $lastRelayMeta = @{
@@ -4645,6 +4851,11 @@ try {
     foreach ($forkCopy in $forkCopies) {
         if ($forkCopy -and (Test-Path -LiteralPath $forkCopy -PathType Leaf)) {
             Remove-Item -LiteralPath $forkCopy -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($stageDir in $stagedCheckpointDirs) {
+        if ($stageDir -and (Test-Path -LiteralPath $stageDir -PathType Container)) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     if ($relayTempDir -and (Test-Path -LiteralPath $relayTempDir -PathType Container)) {

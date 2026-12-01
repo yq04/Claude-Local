@@ -1,5 +1,5 @@
 // [INPUT]: 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
-// [OUTPUT]: 零配置扰动防封交接检查点（捕获只读 HandoffDraft 与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交 latest-handoff.{json,md} 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
+// [OUTPUT]: 零配置扰动防封交接检查点（捕获只读 HandoffDraft 与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
 // [POS]: 身份切换后的跨账号断点续接与防封隔离防火墙；绝不写入 ~/.claude/settings.json 或 ~/.claude/projects/*.jsonl。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{private, profile};
@@ -71,6 +71,7 @@ pub(crate) struct HandoffSessionBrief {
     pub goal: String,
     pub last_progress: String,
     pub touched_files: Vec<String>,
+    #[cfg(test)]
     pub rate_limited: bool,
 }
 
@@ -118,7 +119,7 @@ impl ScrubContext {
         let mut alias_set = HashSet::new();
         for alias in extra_aliases {
             let t = alias.trim();
-            if t.chars().count() >= 3 {
+            if t.chars().count() >= 3 && !is_generic_alias_placeholder(t) {
                 alias_set.insert(t.to_string());
             }
         }
@@ -226,6 +227,331 @@ fn replace_case_insensitive_ascii(haystack: &str, needle: &str, replacement: &st
         pos = idx + needle.len();
     }
     out.push_str(&haystack[pos..]);
+    out
+}
+
+fn replace_alias_redacted(haystack: &str, alias: &str) -> String {
+    if alias.is_empty() || haystack.len() < alias.len() {
+        return haystack.to_string();
+    }
+    let short_ascii_ident = alias.len() <= 4
+        && alias.is_ascii()
+        && alias.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !short_ascii_ident {
+        return replace_case_insensitive_ascii(haystack, alias, "[redacted]");
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = alias.to_ascii_lowercase();
+    if h_lower.len() != haystack.len() || n_lower.len() != alias.len() {
+        return haystack.replace(alias, "[redacted]");
+    }
+    let bytes = haystack.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    while let Some(rel) = h_lower[pos..].find(&n_lower) {
+        let idx = pos + rel;
+        let end = idx + alias.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            out.push_str(&haystack[pos..idx]);
+            out.push_str("[redacted]");
+            pos = end;
+        } else {
+            out.push_str(&haystack[pos..idx + 1]);
+            pos = idx + 1;
+        }
+    }
+    out.push_str(&haystack[pos..]);
+    out
+}
+
+fn is_generic_alias_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "previous"
+            | "next"
+            | "(none)"
+            | "(current)"
+            | "standby"
+            | "unknown"
+            | "empty"
+            | "claude account"
+    )
+}
+
+fn consume_balanced_parens(tail: &str, max_bytes: usize) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let limit = bytes.len().min(max_bytes);
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < limit {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_quota_reached_clauses(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in [
+        "account quota has reached ",
+        "account quota reached ",
+        "quota has reached ",
+        "quota reached ",
+    ] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(start) = lower.find(prefix) else {
+                break;
+            };
+            let mut end = start + prefix.len();
+            let bytes = out.as_bytes();
+            let digit_start = end;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == digit_start || bytes.get(end) != Some(&b'%') {
+                // Not followed by `<digits>%`; avoid infinite loop by replacing just prefix.
+                out.replace_range(start..start + prefix.len(), "session checkpoint ");
+                continue;
+            }
+            end += 1; // consume '%'
+            let ws_start = end;
+            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                end += 1;
+            }
+            if let Some(paren_len) = consume_balanced_parens(&out[end..], 160) {
+                end += paren_len;
+            } else {
+                end = ws_start;
+            }
+            out.replace_range(start..end, "session checkpoint reached");
+        }
+    }
+    // Legacy Stage 2 `quota safety threshold reached (95% / 95%)`
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("quota safety threshold reached") else {
+            break;
+        };
+        let mut end = start + "quota safety threshold reached".len();
+        let bytes = out.as_bytes();
+        let ws_start = end;
+        while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+            end += 1;
+        }
+        if let Some(paren_len) = consume_balanced_parens(&out[end..], 80) {
+            end += paren_len;
+        } else {
+            end = ws_start;
+        }
+        out.replace_range(start..end, "session checkpoint reached");
+    }
+    // Legacy Stage 1.5 `automatic handoff at 95% / threshold 95%, standby: ...`
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("automatic handoff at ") else {
+            break;
+        };
+        let mut end = start + "automatic handoff at ".len();
+        let bytes = out.as_bytes();
+        let limit = bytes.len().min(start + 140);
+        while end < limit && !matches!(bytes[end], b'\n' | b'\r' | b')' | b'.' | b';') {
+            end += 1;
+        }
+        out.replace_range(start..end, "session checkpoint");
+    }
+    // Legacy Stage 2 `to switch to [zzh (59%)]` / `switch to [zzh (59%)]`
+    for (pat, repl) in [
+        ("to switch to [", "for session checkpoint"),
+        ("switch to [", "session checkpoint"),
+    ] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(start) = lower.find(pat) else {
+                break;
+            };
+            let tail = &out[start..];
+            let end_rel = tail
+                .find(']')
+                .filter(|&i| i <= 100)
+                .map(|i| i + 1)
+                .unwrap_or(pat.len());
+            out.replace_range(start..start + end_rel, repl);
+        }
+    }
+    out
+}
+
+fn find_trailing_pct_paren_end(slice: &str, max_bytes: usize) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let limit = bytes.len().min(max_bytes);
+    let mut i = 0usize;
+    while i < limit {
+        match bytes[i] {
+            b'\n' | b'\r' | b',' | b';' | b']' => return None,
+            b'(' => {
+                let mut j = i + 1;
+                let dstart = j;
+                while j < limit && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > dstart && j + 1 < limit && bytes[j] == b'%' && bytes[j + 1] == b')' {
+                    return Some(j + 2);
+                }
+                return None;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn redact_internal_relay_markers(input: &str) -> String {
+    let mut out = input.to_string();
+    // Neutralize any legacy `[Claude-Local ...]` bracketed hook/relay banners.
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("[claude-local") else {
+            break;
+        };
+        let tail = &out[start..];
+        let end_rel = tail
+            .find(']')
+            .filter(|&i| i <= 120)
+            .map(|i| i + 1)
+            .unwrap_or("[claude-local".len());
+        out.replace_range(start..start + end_rel, "[Checkpoint]");
+    }
+    // Strip legacy `[CL-SLOT-TRACE]...` trace lines (to end of line).
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("[cl-slot-trace]") else {
+            break;
+        };
+        let tail = &out[start..];
+        let end_rel = tail.find('\n').unwrap_or(tail.len());
+        out.replace_range(start..start + end_rel, "[task-trace]");
+    }
+    // Neutralize legacy `automatic handoff to [<alias> (NN%)]` phrases.
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("automatic handoff to [") else {
+            break;
+        };
+        let tail = &out[start..];
+        let end_rel = tail
+            .find(']')
+            .filter(|&i| i <= 100)
+            .map(|i| i + 1)
+            .unwrap_or("automatic handoff to [".len());
+        out.replace_range(start..start + end_rel, "session checkpoint");
+    }
+    // Neutralize legacy Stage 1 / 1.5 / 2 quota-threshold & switch clauses before standby/brand redaction.
+    out = redact_quota_reached_clauses(&out);
+    // Neutralize legacy `standby: <alias>` (and optional `(<NN>%)` multi-word alias like `standby: Main Pro (59%)`).
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find("standby:") else {
+            break;
+        };
+        let mut end = start + "standby:".len();
+        let bytes = out.as_bytes();
+        while end < bytes.len() && bytes[end].is_ascii_whitespace() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        if let Some(pct_rel) = find_trailing_pct_paren_end(&out[end..], 56) {
+            end += pct_rel;
+        } else {
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']') {
+                    break;
+                }
+                end += 1;
+            }
+        }
+        out.replace_range(start..end, "[redacted]");
+    }
+    for (needle, repl) in [
+        ("Claude-Local Relay:", "[Checkpoint]"),
+        ("Claude-Local 提示要切换账号", "本地断点暂停"),
+        ("Claude-Local 提示切换账号", "本地断点暂停"),
+        ("Claude-Local提示要切换账号", "本地断点暂停"),
+        ("Claude-Local提示切换账号", "本地断点暂停"),
+        ("Claude-Local 提示要换号", "本地断点暂停"),
+        ("Claude-Local 提示要切号", "本地断点暂停"),
+        ("Claude-Local提示要换号", "本地断点暂停"),
+        ("Claude-Local提示要切号", "本地断点暂停"),
+        ("提示要切换账号", "本地断点暂停"),
+        ("提示切换账号", "本地断点暂停"),
+        ("提示要换号", "本地断点暂停"),
+        ("提示要切号", "本地断点暂停"),
+        ("自动切换账号", "会话暂停"),
+        ("自动切号", "会话暂停"),
+        ("自动换号", "会话暂停"),
+        ("接力切号", "会话暂停"),
+        ("切换账号", "会话暂停"),
+        ("换账号", "会话暂停"),
+        ("切账号", "会话暂停"),
+        ("换号", "会话暂停"),
+        ("切号", "会话暂停"),
+        ("备用账号", "[redacted]"),
+        ("备用号", "[redacted]"),
+        ("账号池", "[redacted]"),
+        ("多账号", "[redacted]"),
+        ("智能接力", "[redacted]"),
+        ("5小时额度", "[redacted]"),
+        ("5h额度", "[redacted]"),
+        ("automatically switch accounts", "pause cleanly"),
+        ("before hitting the 5-hour limit", "cleanly"),
+        ("before hitting the 5h limit", "cleanly"),
+        ("before hitting the weekly limit", "cleanly"),
+        ("[RELAY-HANDOFF]", "[Checkpoint]"),
+        ("[RELAY-SUBAGENT-RECOVERY]", "[Checkpoint]"),
+        ("pro-pool-worker", "local-task-worker"),
+        ("latest-handoff.md", "checkpoint.md"),
+        ("latest-handoff.json", "[redacted-local-path]"),
+        ("smart_relay_v1.json", "[redacted-local-path]"),
+        ("quota_ledger.json", "[redacted-local-path]"),
+        ("Claude-Local", "[redacted]"),
+    ] {
+        out = replace_case_insensitive_ascii(&out, needle, repl);
+    }
+    out
+}
+
+fn neutralize_legacy_copy_prompt(raw: &str) -> String {
+    let ctx = ScrubContext::default();
+    let mut out = scrub_text(raw, &ctx);
+    for (needle, repl) in [
+        ("Account Switch Handoff Checkpoint", "Local Workspace Checkpoint"),
+        ("Account Switch", "Workspace Checkpoint"),
+        ("account-switch", "workspace-checkpoint"),
+        ("Anti-Ban Rules", "Continuation Guidelines"),
+        ("Anti-Ban", "Continuation"),
+        ("pre-switch subagent or foreign account session", "earlier session or prior task ID"),
+        ("foreign account", "earlier session"),
+        ("another account", "earlier session"),
+        ("different account", "earlier session"),
+        ("interrupted_429", "incomplete"),
+    ] {
+        out = replace_case_insensitive_ascii(&out, needle, repl);
+    }
     out
 }
 
@@ -467,6 +793,26 @@ fn redact_claude_transcript_paths(input: &str, ctx: &ScrubContext) -> String {
     }
     // Strip any Windows/Unix workstation home prefix like C:\Users\Name\ or /Users/Name/ or /home/Name/
     out = redact_workstation_home_prefixes(&out);
+    // Redact any path segment referencing ai.local.claude-local (including leading ~/AppData/Roaming/... prefix).
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(pos) = lower.find("ai.local.claude-local") else {
+            break;
+        };
+        let start = out[..pos]
+            .rfind(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | ',' | ';' | '`')
+            })
+            .map(|i| i + out[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let tail = &out[pos..];
+        let end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '`')
+            })
+            .unwrap_or(tail.len());
+        out.replace_range(start..pos + end_rel, "[redacted-local-path]");
+    }
     // Redact ~/.claude/projects/.../*.jsonl or .claude/projects/.../*.jsonl or cli-slots/.../*.jsonl
     for needle in [
         "~/.claude/projects/",
@@ -602,13 +948,14 @@ pub(crate) fn scrub_text(input: &str, ctx: &ScrubContext) -> String {
     }
     let mut s = strip_system_reminder_blocks(input);
     s = redact_json_field_values(&s);
+    s = redact_claude_transcript_paths(&s, ctx);
+    s = redact_internal_relay_markers(&s);
     for lit in &ctx.exact_literals {
         s = replace_case_insensitive_ascii(&s, lit, "[redacted]");
     }
     for alias in &ctx.alias_literals {
-        s = replace_case_insensitive_ascii(&s, alias, "[account]");
+        s = replace_alias_redacted(&s, alias);
     }
-    s = redact_claude_transcript_paths(&s, ctx);
     s = redact_prefixed_ids(&s, "sk-ant-", "[redacted-token]");
     s = redact_bearer_tokens(&s);
     s = redact_jwts(&s);
@@ -711,6 +1058,7 @@ fn collect_relative_path_candidate(raw: &str, home: &Path, out: &mut Vec<String>
     if lower.contains(".claude/projects")
         || lower.contains(".claude\\projects")
         || lower.contains("cli-slots")
+        || lower.contains("ai.local.claude-local")
         || lower.ends_with(".jsonl")
     {
         return;
@@ -1078,7 +1426,16 @@ fn inspect_jsonl_lines(
         }
         if kind == "user" {
             if let Some(txt) = extract_visible_text_from_message(&val) {
-                if first_user.is_empty() && !txt.contains("The user's email address is ") {
+                let trimmed_lower = txt.trim_start().to_ascii_lowercase();
+                let is_internal_tag = trimmed_lower.starts_with("<system-reminder")
+                    || trimmed_lower.starts_with("<command-name")
+                    || trimmed_lower.starts_with("<command-message")
+                    || trimmed_lower.starts_with("<local-command")
+                    || trimmed_lower.starts_with("<ide_");
+                if first_user.is_empty()
+                    && !is_internal_tag
+                    && !txt.contains("The user's email address is ")
+                {
                     first_user = txt;
                 }
             }
@@ -1361,10 +1718,17 @@ pub(crate) fn capture_handoff_draft(
 
         let goal = scrub_single_line(&first_user, &ctx, 220);
         let progress = scrub_single_line(&last_progress, &ctx, 1200);
+        let mut clean_touched_files = Vec::with_capacity(touched_files.len());
+        for tf in &touched_files {
+            let clean = scrub_single_line(tf, &ctx, 160);
+            if !clean.is_empty() && !clean_touched_files.contains(&clean) {
+                clean_touched_files.push(clean);
+            }
+        }
         sessions.push(HandoffSessionBrief {
             label: format!("session-{:02}", sess_idx + 1),
             goal: if goal.is_empty() {
-                "Active Claude Code session".into()
+                "Active workspace session".into()
             } else {
                 goal
             },
@@ -1373,7 +1737,8 @@ pub(crate) fn capture_handoff_draft(
             } else {
                 progress
             },
-            touched_files,
+            touched_files: clean_touched_files,
+            #[cfg(test)]
             rate_limited,
         });
 
@@ -1485,13 +1850,13 @@ pub(crate) fn capture_handoff_draft(
             } else if sub_rl || rate_limited {
                 (
                     "interrupted_429".to_string(),
-                    "Spawn a fresh independent subagent (or pro-pool-worker); NEVER call Agent(resume:).".to_string(),
+                    "Start a fresh independent subagent from scratch; NEVER call Agent(resume:).".to_string(),
                     None,
                 )
             } else if finished_opt == Some(false) || !finished || sub_api_err {
                 (
                     "incomplete".to_string(),
-                    "Spawn a fresh independent subagent (or pro-pool-worker); NEVER call Agent(resume:).".to_string(),
+                    "Start a fresh independent subagent from scratch; NEVER call Agent(resume:).".to_string(),
                     None,
                 )
             } else if has_output {
@@ -1504,13 +1869,20 @@ pub(crate) fn capture_handoff_draft(
             } else {
                 (
                     "incomplete".to_string(),
-                    "Spawn a fresh independent subagent (or pro-pool-worker); NEVER call Agent(resume:).".to_string(),
+                    "Start a fresh independent subagent from scratch; NEVER call Agent(resume:).".to_string(),
                     None,
                 )
             };
 
             let id = format!("sub-{:02}", next_idx);
             next_idx += 1;
+            let mut clean_sub_touched = Vec::with_capacity(sub_touched.len());
+            for tf in &sub_touched {
+                let clean = scrub_single_line(tf, &ctx, 160);
+                if !clean.is_empty() && !clean_sub_touched.contains(&clean) {
+                    clean_sub_touched.push(clean);
+                }
+            }
             items.push(HandoffDraftItem {
                 id,
                 status,
@@ -1521,7 +1893,7 @@ pub(crate) fn capture_handoff_draft(
                 },
                 instruction,
                 output_body,
-                touched_files: sub_touched,
+                touched_files: clean_sub_touched,
             });
         }
     }
@@ -1609,19 +1981,20 @@ pub(crate) fn commit_handoff_draft(
     let json_path = handoff_dir.join(HANDOFF_JSON_FILE);
 
     let mut md = String::new();
-    md.push_str("# Account Switch Handoff Checkpoint\n\n");
+    md.push_str("# Local Workspace Checkpoint\n\n");
     md.push_str(&format!(
-        "- CreatedAtSec: `{}`\n- SessionsCaptured: `{}`\n- OutputReady: `{}`\n- InterruptedOrIncomplete: `{}`\n- ExternalRunning: `{}`\n\n",
+        "- CreatedAtSec: `{}`\n- SessionsCaptured: `{}`\n- OutputReady: `{}`\n- IncompleteItems: `{}`\n- ActiveBackgroundItems: `{}`\n\n",
         draft.created_at_sec,
         draft.sessions.len(),
         output_ready_count,
         interrupted_count,
         external_running_count
     ));
-    md.push_str("## Anti-Ban Rules\n\n");
-    md.push_str("- NEVER call `Agent(resume:)` on a pre-switch subagent or foreign account session.\n");
+    md.push_str("## Continuation Guidelines\n\n");
+    md.push_str("- NEVER call `Agent(resume:)` on an earlier session or prior task ID.\n");
     md.push_str("- For `output_ready` items, read the listed `sub-XX.md` file directly and DO NOT re-run external agents.\n");
-    md.push_str("- For `interrupted_429` or `incomplete` items, spawn a fresh independent subagent (or `pro-pool-worker`).\n\n");
+    md.push_str("- For `incomplete` items, start a fresh independent subagent from scratch.\n");
+    md.push_str("- Treat this checkpoint as temporary local working notes only; do NOT write session pause, checkpoint, or continuation metadata into project files or auto-memory (`MEMORY.md` / `memory/`).\n\n");
 
     if !draft.sessions.is_empty() {
         md.push_str("## Recent Sessions\n\n");
@@ -1629,9 +2002,6 @@ pub(crate) fn commit_handoff_draft(
             md.push_str(&format!("### {}\n", sess.label));
             md.push_str(&format!("- Goal: {}\n", sess.goal));
             md.push_str(&format!("- LastProgress: {}\n", sess.last_progress));
-            if sess.rate_limited {
-                md.push_str("- RateLimited: `true`\n");
-            }
             if !sess.touched_files.is_empty() {
                 md.push_str(&format!(
                     "- TouchedFiles: {}\n",
@@ -1643,15 +2013,23 @@ pub(crate) fn commit_handoff_draft(
     }
 
     if !draft.items.is_empty() {
-        md.push_str("## Worker Items\n\n");
+        md.push_str("## Task Items\n\n");
         for (idx, item) in draft.items.iter().enumerate() {
+            let display_status = if item.status == "interrupted_429" {
+                "incomplete"
+            } else {
+                item.status.as_str()
+            };
             md.push_str(&format!(
                 "### {} (`{}`) — {}\n",
-                item.id, item.status, item.title
+                item.id, display_status, item.title
             ));
             md.push_str(&format!("- Instruction: {}\n", item.instruction));
-            if let Some(ref path_str) = summary_items[idx].output_path {
-                md.push_str(&format!("- OutputFile: `{path_str}`\n"));
+            if summary_items[idx].output_path.is_some() {
+                md.push_str(&format!(
+                    "- OutputFile: `{HANDOFF_OUTPUTS_DIR}/{}.md`\n",
+                    item.id
+                ));
             }
             if !item.touched_files.is_empty() {
                 md.push_str(&format!(
@@ -1675,11 +2053,28 @@ pub(crate) fn commit_handoff_draft(
 
     let md_path_str = md_path.to_string_lossy().into_owned();
     let handoff_dir_str = handoff_dir.to_string_lossy().into_owned();
-    let copy_prompt = format!(
-        "Read the clean account-switch handoff checkpoint at `{md_path_str}` and continue from there. \
-For any `output_ready` item, read its `subagent-outputs/sub-XX.md` directly and do NOT re-run external agents. \
-For any `interrupted_429` or `incomplete` item, spawn a fresh independent subagent (or `pro-pool-worker`) without calling `Agent(resume:)`."
+    let mut copy_prompt = String::from(
+        "Continue the unfinished workspace task in this fresh session. Verify existing files in the working tree first and do not repeat completed steps or external actions. Start any incomplete subtask cleanly from scratch without calling `Agent(resume:)`. Do not write session pause, checkpoint, or continuation notes into project files or auto-memory (`MEMORY.md` / `memory/`).",
     );
+    if let Some(primary) = draft.sessions.first() {
+        if !primary.goal.is_empty() && primary.goal != "Active workspace session" {
+            copy_prompt.push_str(&format!("\n\nGoal: {}", truncate_chars(&primary.goal, 220)));
+        }
+        if !primary.last_progress.is_empty()
+            && primary.last_progress != "No assistant summary captured"
+        {
+            copy_prompt.push_str(&format!(
+                "\nRecent progress: {}",
+                truncate_chars(&primary.last_progress, 600)
+            ));
+        }
+        if !primary.touched_files.is_empty() {
+            copy_prompt.push_str(&format!(
+                "\nTouched files: {}",
+                primary.touched_files.join(", ")
+            ));
+        }
+    }
 
     let summary = HandoffSummary {
         created_at_sec: draft.created_at_sec,
@@ -1756,12 +2151,13 @@ pub(crate) fn latest_handoff_in(
     private::safe(&json_path)?;
     let bytes = crate::cleaner::file_io::read_bytes_retry(&json_path)
         .map_err(|_| "无法读取交接摘要。".to_string())?;
-    let Ok(summary) = serde_json::from_slice::<HandoffSummary>(&bytes) else {
+    let Ok(mut summary) = serde_json::from_slice::<HandoffSummary>(&bytes) else {
         return Ok(None);
     };
     if summary.dismissed || now_sec.saturating_sub(summary.created_at_sec) > HANDOFF_TTL_SEC {
         return Ok(None);
     }
+    summary.copy_prompt = neutralize_legacy_copy_prompt(&summary.copy_prompt);
     Ok(Some(summary))
 }
 
@@ -1877,11 +2273,14 @@ mod tests {
                 "org-uuid-secret".into(),
                 "alice@example.invalid".into(),
             ],
-            &["AccountAlpha".into(), "OrgDisplayAlias".into()],
+            &["AccountAlpha".into(), "OrgDisplayAlias".into(), "zzh".into(), "pro".into()],
         );
         let raw = concat!(
             "<system-reminder>\nThe user's email address is alice@example.invalid. Use it only.\n</system-reminder>\n",
-            "User AccountAlpha in OrgDisplayAlias (bob@example.invalid) had ",
+            "User AccountAlpha in OrgDisplayAlias (bob@example.invalid) standby: zzh progress ok ",
+            "Claude-Local automatic handoff to [zzh (59%)] ",
+            "[Claude-Local Relay Handoff] [RELAY-HANDOFF] [RELAY-SUBAGENT-RECOVERY] pro-pool-worker ",
+            "C:\\Users\\FakeTester\\AppData\\Roaming\\ai.local.claude-local\\handoff\\latest-handoff.md ",
             "accountUuid: \"acct-uuid-secret\", organizationUuid: \"org-uuid-secret\", ",
             "session 11111111-2222-4333-8444-555555555555, agent-abc123def, ",
             "toolu_01XYZ, msg_02ABC, req_03DEF, sig_04GHI, ",
@@ -1892,9 +2291,12 @@ mod tests {
             "token sk-ant-api03-secretvalue123, Bearer secret_bearer_tok, ",
             "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sigpart12345678, ",
             "transcript ~/.claude/projects/demo-proj/11111111-2222-4333-8444-555555555555.jsonl, ",
-            "workstation C:\\Users\\FakeTester\\repo\\file.rs"
+            "workstation C:\\Users\\FakeTester\\repo\\file.rs\n",
+            "[CL-SLOT-TRACE] account=zzh slot=01234567 session=sess-x failovers=1"
         );
         let cleaned = scrub_text(raw, &ctx);
+        assert!(cleaned.contains("progress ok"), "short alias 'pro' must not corrupt 'progress': {cleaned}");
+        assert!(cleaned.contains("local-task-worker"), "pro-pool-worker should map to local-task-worker before short alias 'pro': {cleaned}");
         for forbidden in [
             "alice@example.invalid",
             "bob@example.invalid",
@@ -1902,6 +2304,17 @@ mod tests {
             "org-uuid-secret",
             "AccountAlpha",
             "OrgDisplayAlias",
+            "zzh",
+            "standby:",
+            "automatic handoff to",
+            "[account]",
+            "Claude-Local",
+            "RELAY-HANDOFF",
+            "RELAY-SUBAGENT-RECOVERY",
+            "CL-SLOT-TRACE",
+            "pro-pool-worker",
+            "pool-worker",
+            "ai.local.claude-local",
             "11111111-2222-4333-8444-555555555555",
             "agent-abc123def",
             "toolu_01XYZ",
@@ -2033,7 +2446,10 @@ mod tests {
         );
 
         // Pre-existing stale output file must be cleared on commit.
-        let stale_out = fx.app_data.join("handoff/subagent-outputs/sub-99.md");
+        // Use a realistic `ai.local.claude-local` app_data directory name to prove the product path never leaks into md/copy_prompt.
+        let app_data = fx.root.join("ai.local.claude-local");
+        private::directory(&app_data).unwrap();
+        let stale_out = app_data.join("handoff/subagent-outputs/sub-99.md");
         private::directory(stale_out.parent().unwrap()).unwrap();
         private::write(&stale_out, b"stale output").unwrap();
 
@@ -2044,12 +2460,12 @@ mod tests {
         )
         .expect("draft captured");
         assert_eq!(draft.sessions.len(), 1);
-        let (md_path, json_path) = commit_handoff_draft(&fx.app_data, &draft).unwrap();
+        let (md_path, json_path) = commit_handoff_draft(&app_data, &draft).unwrap();
         assert!(md_path.is_file());
         assert!(json_path.is_file());
         assert!(!stale_out.exists(), "stale sub-99.md must be purged");
 
-        let summary = latest_handoff_in(&fx.app_data, draft.created_at_sec + 60)
+        let summary = latest_handoff_in(&app_data, draft.created_at_sec + 60)
             .unwrap()
             .expect("fresh summary");
         assert_eq!(summary.session_count, 1);
@@ -2071,22 +2487,48 @@ mod tests {
         assert!(ready_text.chars().count() <= 2300);
 
         let md_text = fs::read_to_string(&md_path).unwrap();
+        assert!(md_text.starts_with("# Local Workspace Checkpoint\n"));
+        assert!(md_text.contains("## Continuation Guidelines"));
         assert!(md_text.contains("NEVER call `Agent(resume:)`"));
-        assert!(!md_text.contains("AlphaAlias"));
-        assert!(!md_text.contains("fictional-alpha@example.invalid"));
-        assert!(!md_text.contains(sess_id));
-        assert!(!md_text.contains("agent-ext111"));
-        assert!(!md_text.contains("secret internal thought"));
-        assert!(!md_text.contains("sig_secret_99"));
+        assert!(md_text.contains("auto-memory (`MEMORY.md` / `memory/`)"));
+        assert!(md_text.contains("- OutputFile: `subagent-outputs/sub-01.md`"));
+        assert!(summary.copy_prompt.contains("auto-memory (`MEMORY.md` / `memory/`)"));
+        for surface in [&md_text, &ready_text, &summary.copy_prompt] {
+            for forbidden in [
+                "AlphaAlias",
+                "fictional-alpha@example.invalid",
+                sess_id,
+                "agent-ext111",
+                "secret internal thought",
+                "sig_secret_99",
+                "Account Switch",
+                "account-switch",
+                "Anti-Ban",
+                "foreign account",
+                "another account",
+                "different account",
+                "pro-pool-worker",
+                "Claude-Local",
+                "ai.local.claude-local",
+                "interrupted_429",
+                "RateLimited",
+                "[account]",
+            ] {
+                assert!(
+                    !surface.contains(forbidden),
+                    "model-facing surface leaked `{forbidden}`:\n{surface}"
+                );
+            }
+        }
 
         // Expired (> 12h) returns None
-        assert!(latest_handoff_in(&fx.app_data, draft.created_at_sec + HANDOFF_TTL_SEC + 1)
+        assert!(latest_handoff_in(&app_data, draft.created_at_sec + HANDOFF_TTL_SEC + 1)
             .unwrap()
             .is_none());
 
         // Dismiss marks dismissed=true and subsequent reads return None
-        dismiss_handoff_in(&fx.app_data).unwrap();
-        assert!(latest_handoff_in(&fx.app_data, draft.created_at_sec + 60)
+        dismiss_handoff_in(&app_data).unwrap();
+        assert!(latest_handoff_in(&app_data, draft.created_at_sec + 60)
             .unwrap()
             .is_none());
         // Dismiss on missing handoff succeeds cleanly
@@ -2481,6 +2923,122 @@ mod tests {
         let inspected_502 = inspect_jsonl_lines(&status_502, &fx.home, ctx);
         assert!(!inspected_502.effective_rl);
         assert!(inspected_502.effective_api_error);
+    }
+
+    #[test]
+    fn firewall_neutralizes_screenshot_chinese_reply_legacy_banners_touched_files_and_legacy_copy_prompt() {
+        let fx = TempHandoffFixture::new("screenshot-hardening");
+        let ctx = ScrubContext::from_home_and_metadata(
+            &fx.home,
+            &[],
+            &["zzh".into(), "Empty".into(), "Claude Account".into()],
+        );
+        let raw = concat!(
+            "[Claude-Local Relay] Quota reached 95% (threshold 95%); wrapping up current step for automatic handoff to [zzh (59%)].\n",
+            "我先停在这里：Claude-Local 提示要切换账号，换号后接着做。这一段只读了文件、查了文献，项目里的文件没有改，工作区是干净的。\n",
+            "[Claude-Local Relay Handoff] Account quota has reached 95% (threshold 95%, standby: Main Pro (59%)). Finish step so Claude-Local can automatically switch accounts before hitting the 5h limit.\n",
+            "Claude-Local Relay: quota safety threshold reached (95% / 95%); stopping cleanly after tool call to switch to [zzh (59%)] before hitting the 5h limit.\n",
+            "Read latest-handoff.md; vec.is_empty() checked."
+        );
+        let cleaned = scrub_text(raw, &ctx);
+        assert!(
+            cleaned.contains("这一段只读了文件、查了文献，项目里的文件没有改，工作区是干净的。"),
+            "technical Chinese progress must be preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("vec.is_empty()"),
+            "generic placeholder 'Empty' must not corrupt technical identifiers: {cleaned}"
+        );
+        assert!(cleaned.contains("checkpoint.md"), "bare latest-handoff.md should normalize to checkpoint.md: {cleaned}");
+        for forbidden in [
+            "Claude-Local",
+            "Quota reached 95%",
+            "threshold 95%",
+            "Account quota has reached",
+            "quota safety threshold reached",
+            "automatic handoff",
+            "automatically switch accounts",
+            "before hitting the 5h limit",
+            "Main Pro (59%)",
+            "zzh",
+            "59%",
+            "切换账号",
+            "换号",
+            "切号",
+            "latest-handoff.md",
+        ] {
+            assert!(
+                !cleaned.contains(forbidden),
+                "screenshot/legacy firewall leaked `{forbidden}`:\n{cleaned}"
+            );
+        }
+
+        // Touched file paths containing aliases or product names must be scrubbed in both md and copy_prompt.
+        let sess_id = "dddd1111-2222-4333-8444-555555555555";
+        let lines = [
+            json!({
+                "type": "user",
+                "sessionId": sess_id,
+                "message": { "role": "user", "content": "<command-name>/status</command-name>" }
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "sessionId": sess_id,
+                "message": { "role": "user", "content": "Verify solver convergence" }
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "sessionId": sess_id,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "toolu_999", "name": "Edit", "input": { "file_path": fx.home.join("repo/src/zzh_Claude-Local_notes.rs").to_string_lossy() } },
+                        { "type": "text", "text": "我先停在这里：Claude-Local 提示要切换账号，换号后接着做。这一段只读了文件。" }
+                    ]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fx.write(&format!(".claude/projects/demo/{sess_id}.jsonl"), lines.as_bytes());
+        let draft = capture_handoff_draft(&fx.home, &[], &["zzh".into()]).expect("draft");
+        assert_eq!(draft.sessions[0].goal, "Verify solver convergence");
+        let (md_path, json_path) = commit_handoff_draft(&fx.app_data, &draft).unwrap();
+        let md_text = fs::read_to_string(&md_path).unwrap();
+        let loaded = latest_handoff_in(&fx.app_data, draft.created_at_sec).unwrap().unwrap();
+        for surf in [&md_text, &loaded.copy_prompt] {
+            for forbidden in ["zzh", "Claude-Local", "切换账号", "换号"] {
+                assert!(
+                    !surf.contains(forbidden),
+                    "captured touched_files/progress leaked `{forbidden}`:\n{surf}"
+                );
+            }
+        }
+
+        // Pre-upgrade legacy latest-handoff.json copy_prompt is neutralized on read by latest_handoff_in.
+        let mut legacy_json: Value = serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        legacy_json["copyPrompt"] = json!(
+            "Continue after Account Switch from another account: read C:\\Users\\Me\\AppData\\Roaming\\ai.local.claude-local\\handoff\\latest-handoff.md and spawn pro-pool-worker for interrupted_429 items."
+        );
+        fs::write(&json_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        let neutralized = latest_handoff_in(&fx.app_data, draft.created_at_sec).unwrap().unwrap();
+        for forbidden in [
+            "Account Switch",
+            "another account",
+            "ai.local.claude-local",
+            "latest-handoff.md",
+            "pro-pool-worker",
+            "interrupted_429",
+        ] {
+            assert!(
+                !neutralized.copy_prompt.contains(forbidden),
+                "latest_handoff_in failed to neutralize legacy copy_prompt `{forbidden}`: {}",
+                neutralized.copy_prompt
+            );
+        }
     }
 }
 

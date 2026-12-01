@@ -1933,6 +1933,11 @@ export function IdentityPanel({
     const badge = formatSubscriptionExpiryBadge(meta);
     const isManualDate = meta?.subscription_date_source === 'manual';
     const initialManualPlan = meta?.manual_plan?.trim() || '';
+    const isManualResets = meta?.manual_resets_source === 'manual' && typeof meta?.manual_resets_remaining === 'number';
+    const initialManualResets = isManualResets ? String(meta!.manual_resets_remaining) : '';
+    const initialManualResetsExpiryYmd = isManualResets ? (meta?.manual_resets_expiry_ymd?.trim() || '') : '';
+    const browserSyncedResets =
+      !isManualResets && typeof meta?.manual_resets_remaining === 'number' ? meta.manual_resets_remaining : null;
     const initialRechargeYmd = isManualDate ? (meta?.subscription_recharge_ymd?.trim() || badge?.rechargeYmd || '') : '';
     const initialExpiryYmd = isManualDate ? (meta?.subscription_expiry_ymd?.trim() || badge?.fullYmd || '') : '';
     if (quotaDetails !== null) {
@@ -1947,13 +1952,18 @@ export function IdentityPanel({
       plan: meta?.plan ?? null,
       manualPlan: initialManualPlan,
       initialManualPlan,
+      manualResets: initialManualResets,
+      initialManualResets,
+      manualResetsExpiryYmd: initialManualResetsExpiryYmd,
+      initialManualResetsExpiryYmd,
+      browserSyncedResets,
       rechargeYmd: initialRechargeYmd,
       expiryYmd: initialExpiryYmd,
       initialRechargeYmd,
       initialExpiryYmd,
       browserSyncedShortMd: !isManualDate && badge ? badge.shortMd : null,
       browserSyncedFullYmd: !isManualDate && badge ? badge.fullYmd : null,
-      hasManual: isManualDate || Boolean(initialManualPlan),
+      hasManual: isManualDate || Boolean(initialManualPlan) || isManualResets,
       error: '',
     });
     setError('');
@@ -1962,13 +1972,35 @@ export function IdentityPanel({
     if (!expiryEditor || busy) return;
     const rechargeTrimmed = clear ? '' : expiryEditor.rechargeYmd.trim();
     const expiryTrimmed = clear ? '' : expiryEditor.expiryYmd.trim();
+    const manualResetsTrimmed = clear ? '' : expiryEditor.manualResets.trim();
+    const manualResetsExpiryTrimmed = clear ? '' : expiryEditor.manualResetsExpiryYmd.trim();
     const planChanged = expiryEditor.manualPlan !== expiryEditor.initialManualPlan;
     const dateChanged =
       expiryTrimmed !== expiryEditor.initialExpiryYmd ||
       rechargeTrimmed !== expiryEditor.initialRechargeYmd;
+    const resetsChanged =
+      manualResetsTrimmed !== expiryEditor.initialManualResets ||
+      manualResetsExpiryTrimmed !== expiryEditor.initialManualResetsExpiryYmd;
     const hasDateInput = Boolean(rechargeTrimmed || expiryTrimmed);
     let effectiveExpiry = expiryTrimmed;
+    let parsedResetsCount: number | null = null;
     if (!clear) {
+      if (manualResetsTrimmed !== '') {
+        if (!/^\d+$/.test(manualResetsTrimmed)) {
+          setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidManualResets'} : prev));
+          return;
+        }
+        const n = Number(manualResetsTrimmed);
+        if (!Number.isInteger(n) || n < 0 || n > 100) {
+          setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidManualResets'} : prev));
+          return;
+        }
+        parsedResetsCount = n;
+        if (n > 0 && manualResetsExpiryTrimmed && !isValidCalendarYmd(manualResetsExpiryTrimmed)) {
+          setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidSubscriptionDate'} : prev));
+          return;
+        }
+      }
       if (rechargeTrimmed && !isValidCalendarYmd(rechargeTrimmed)) {
         setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidSubscriptionDate'} : prev));
         return;
@@ -1979,7 +2011,7 @@ export function IdentityPanel({
           setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidSubscriptionDate'} : prev));
           return;
         }
-      } else if (!planChanged && !dateChanged) {
+      } else if (!planChanged && !dateChanged && !resetsChanged) {
         setExpiryEditor(prev => (prev ? {...prev, error: 'identityCard.invalidSubscriptionDate'} : prev));
         return;
       }
@@ -1993,12 +2025,27 @@ export function IdentityPanel({
         : planChanged || expiryEditor.manualPlan
           ? expiryEditor.manualPlan || 'auto'
           : undefined;
+      const manualResetsRemainingArg = clear
+        ? expiryEditor.initialManualResets !== ''
+          ? -1
+          : undefined
+        : resetsChanged
+          ? parsedResetsCount === null
+            ? -1
+            : parsedResetsCount
+          : undefined;
+      const manualResetsExpiryArg =
+        !clear && resetsChanged && parsedResetsCount !== null && parsedResetsCount > 0
+          ? manualResetsExpiryTrimmed || null
+          : undefined;
       const next = await invoke<IdentityState>('identities_set_subscription_expiry', {
         accountId: expiryEditor.accountId,
         expectedIdentity: expiryEditor.expectedIdentity,
         expiryYmd: clear ? null : (hasDateInput ? effectiveExpiry || null : null),
         rechargeYmd: clear ? null : rechargeTrimmed || null,
         ...(manualPlanArg !== undefined ? {manualPlan: manualPlanArg} : {}),
+        ...(manualResetsRemainingArg !== undefined ? {manualResetsRemaining: manualResetsRemainingArg} : {}),
+        ...(manualResetsExpiryArg !== undefined ? {manualResetsExpiryYmd: manualResetsExpiryArg} : {}),
       });
       if (mountedRef.current) {
         commitAuthoritativeState(next);

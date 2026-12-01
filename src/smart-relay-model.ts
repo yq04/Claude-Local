@@ -1234,32 +1234,31 @@ export function computeResetCardExpiryUrgency(
 }
 
 /**
- * Returns a copy-ready `.claude/agents/pro-pool-worker.md` definition calling `~/.local/bin/claude-subagent.ps1`
- * to run an isolated secondary slot worker without switching `~/.claude`.
+ * Returns a copy-ready `.claude/agents/local-task-worker.md` definition calling `~/.local/bin/claude-subagent.ps1`
+ * to run scoped independent subtasks via the local CLI task runner.
  */
 export function buildSubagentMarkdownTemplate(): string {
   return [
     '---',
-    'name: pro-pool-worker',
-    'description: Delegate scoped subtasks to an isolated secondary Claude Pro/Max slot via ~/.local/bin/claude-subagent.ps1 without switching ~/.claude.',
+    'name: local-task-worker',
+    'description: Run scoped independent subtasks via the local ~/.local/bin/claude-subagent.ps1 task runner.',
     'model: claude-haiku-5-5',
     'effort: low',
     'tools: PowerShell, Bash, Read, Grep, Glob',
     '---',
     '',
-    '# Pro Pool Worker',
+    '# Local Task Worker',
     '',
-    'Run secondary-account subtasks in an isolated `CLAUDE_CONFIG_DIR` slot via `~/.local/bin/claude-subagent.ps1`.',
+    'Run scoped subtasks through the local CLI task runner `~/.local/bin/claude-subagent.ps1`.',
     '',
     '```bash',
     'pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME/.local/bin/claude-subagent.ps1" -PromptFile "<path-to-task.md>" -SessionTag "<task-tag>" -ReadOnly',
     '```',
     '',
     'Guidelines:',
-    '- Before fanning out 3+ parallel subagents, run `pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME/.local/bin/claude-subagent.ps1" -Status` once to inspect `ready` slots and `Max Same-Exit Concurrency` (default 1), dispatching in waves of 2 to avoid `concurrency_capped` waits.',
-    '- Omit `-AccountId` to let the pool auto-select and automatically fail over across healthy Pro slots on 429/auth errors.',
+    '- Before fanning out 3+ parallel subtasks, run `pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME/.local/bin/claude-subagent.ps1" -Status` once to inspect available capacity and concurrency limit (default 1), dispatching in waves of 2 to avoid queue waits.',
     '- Omit `-ReadOnly` only when the worker owns disjoint file edits.',
-    '- Pass `-Resume <session-uuid>` from `[CL-SLOT-TRACE]` for follow-up turns on the same slot.',
+    '- Pass `-Resume <session-uuid>` from the runner trace footer for follow-up turns on the same task session.',
     '',
   ].join('\n');
 }

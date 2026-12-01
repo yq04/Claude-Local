@@ -1,5 +1,5 @@
 // [INPUT]: 本机指纹引擎（优先 /Applications/Claude-Local Browser.app，回退 ~/Applications）、本地版浏览器包标识、配置/资料边界、真实浏览器观测、宿主界面语言与共享操作日志。
-// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
+// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
 // [POS]: 独立浏览器模块的唯一编排入口；改变资料前必须退出浏览器；不自行改系统默认浏览器，只发起系统确认。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
@@ -155,6 +155,18 @@ pub(crate) struct LaunchRuntimeSnapshot {
     pub native_graphics: bool,
     #[serde(default)]
     pub enable_quota_bridge: bool,
+    #[serde(default)]
+    pub quota_bridge_doc_start: bool,
+    #[serde(default)]
+    pub quota_bridge_spa_compat: bool,
+    #[serde(default)]
+    pub disable_features: String,
+    #[serde(default)]
+    pub ipv6_probe_false: bool,
+    #[serde(default)]
+    pub ech_grease_preserved: bool,
+    #[serde(default)]
+    pub login_attestation_compat: bool,
 }
 
 impl LaunchRuntimeSnapshot {
@@ -177,6 +189,7 @@ impl LaunchRuntimeSnapshot {
             .region(machine)
             .map(|r| r.id.to_string())
             .unwrap_or_default();
+        let (disable_features, ipv6_probe_false) = config::effective_network_flags(config);
         Self {
             proxy: config.proxy.trim().to_string(),
             effective_proxy,
@@ -186,6 +199,47 @@ impl LaunchRuntimeSnapshot {
             seed: config.seed,
             native_graphics: config.native_graphics,
             enable_quota_bridge: options.enable_quota_bridge,
+            quota_bridge_doc_start: options.enable_quota_bridge,
+            quota_bridge_spa_compat: options.enable_quota_bridge,
+            disable_features: disable_features.to_string(),
+            ipv6_probe_false,
+            ech_grease_preserved: true,
+            login_attestation_compat: true,
+        }
+    }
+
+    /// Returns true when a running browser launched with `previous` must be closed and
+    /// relaunched to satisfy `self`.
+    ///
+    /// Asymmetric MV3 bridge rule:
+    /// - Core proxy, region, locale, seed, fingerprint, and network flags must match strictly.
+    /// - `QuotaSync` (`self.enable_quota_bridge == true`) requires the running process to carry
+    ///   the current MV3 bridge (`enable_quota_bridge`, `quota_bridge_doc_start`,
+    ///   `quota_bridge_spa_compat` all true).
+    /// - Ordinary browsing / verification / OAuth (`self.enable_quota_bridge == false`) still
+    ///   cold-starts with 0 extensions, but reuses an already-running browser that mounted the
+    ///   idle bridge instead of killing active tabs in a Browse <-> QuotaSync ping-pong loop.
+    pub(crate) fn drifted_from(&self, previous: &Self) -> bool {
+        let core_changed = previous.proxy != self.proxy
+            || previous.effective_proxy != self.effective_proxy
+            || previous.region_id != self.region_id
+            || previous.language != self.language
+            || previous.timezone != self.timezone
+            || previous.seed != self.seed
+            || previous.native_graphics != self.native_graphics
+            || previous.disable_features != self.disable_features
+            || previous.ipv6_probe_false != self.ipv6_probe_false
+            || previous.ech_grease_preserved != self.ech_grease_preserved
+            || previous.login_attestation_compat != self.login_attestation_compat;
+        if core_changed {
+            return true;
+        }
+        if self.enable_quota_bridge {
+            !previous.enable_quota_bridge
+                || previous.quota_bridge_doc_start != self.quota_bridge_doc_start
+                || previous.quota_bridge_spa_compat != self.quota_bridge_spa_compat
+        } else {
+            false
         }
     }
 }
@@ -345,15 +399,19 @@ impl Browser {
 }
 
 pub(crate) fn slot_name_for_scope(scope: &Path) -> String {
-    let name = scope
-        .file_name()
+    if scope
+        .parent()
+        .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    if name == "browser" || name.is_empty() {
-        "legacy".to_string()
-    } else {
-        name.to_string()
+        == Some("contexts")
+    {
+        if let Some(name) = scope.file_name().and_then(|s| s.to_str()) {
+            if !name.is_empty() && name != "legacy" {
+                return name.to_string();
+            }
+        }
     }
+    "legacy".to_string()
 }
 
 pub(crate) fn load_config_ensured_seed(

@@ -1,5 +1,5 @@
 // [INPUT]: 原生机器快照、独立浏览器配置、LaunchPurpose/LaunchOptions 与实际引擎版本。
-// [OUTPUT]: 含有效国家的机器快照、持久化非零种子补全、默认开启指纹伪装与派生屏幕档案、Chromium 148 防卡死/防泄露启动参数（含大小写与尾部 `/` 规范化 `--proxy-server`、`socks5h`->`socks5` 重写及 UTF-8 安全前缀匹配）、复用连接池与 Tokio 运行时的出口国家门禁（受限主机强绑定代理 fail-closed）及阻塞探针桥接。
+// [OUTPUT]: 含有效国家的机器快照、Windows NT 版本至标准三段式 UA-CH `UniversalApiContract` 映射（`windows_ua_platform_version`）、Windows 官方 Chrome 148 Stable 构建号映射（`effective_brand_version`）、持久化非零种子补全、默认真实设备指纹兼容（`native_graphics: true`，`--disable-spoofing=font,audio,gpu,canvas,clientrects` 避免反爬测谎陷阱；显式关闭时保留 `GPU/Audio/Font` 兼容并按槽位种子隔离 `Canvas/ClientRects`）、移除无效 `--fingerprint-screen-*` 死开关与 `--test-type`、按显式代理/TUN 分域的 Chromium 148 启动参数与 `effective_network_flags` 快照源、适配双跳代理握手的出口国家门禁（连接 `3000ms` / 单源 `4000ms` / 总预算 `6500ms`，受限主机强绑定代理 fail-closed）及阻塞探针桥接。
 // [POS]: 浏览器配置真相源；路径来自宿主，输入不能变成额外命令参数。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #[cfg(target_os = "linux")]
@@ -56,7 +56,7 @@ impl Default for Config {
             follow_machine: true,
             language: "en-US".into(),
             timezone: "America/New_York".into(),
-            native_graphics: false,
+            native_graphics: true,
         }
     }
 }
@@ -120,24 +120,104 @@ pub(crate) fn ensure_persisted_seed(
     save(scope, config)
 }
 
-fn virtual_screen_preset(seed: u32, platform: &str) -> (u32, u32, u32) {
-    if platform.eq_ignore_ascii_case("macos") {
-        const MAC_PRESETS: [(u32, u32, u32); 4] = [
-            (1440, 900, 2),
-            (1680, 1050, 2),
-            (1920, 1080, 2),
-            (2560, 1600, 2),
-        ];
-        MAC_PRESETS[(seed as usize) % MAC_PRESETS.len()]
-    } else {
-        const DESKTOP_PRESETS: [(u32, u32, u32); 4] = [
-            (1920, 1080, 1),
-            (2560, 1440, 1),
-            (1920, 1200, 1),
-            (1680, 1050, 1),
-        ];
-        DESKTOP_PRESETS[(seed as usize) % DESKTOP_PRESETS.len()]
+/// Maps a Windows NT kernel version string (`10.0.<build>[.<rev>]` or `10.0`)
+/// to Chromium's official 3-part `Windows.Foundation.UniversalApiContract`
+/// `Sec-CH-UA-Platform-Version` string (`embedder_support/user_agent_utils.cc`).
+pub(crate) fn windows_ua_platform_version(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if !(2..=4).contains(&parts.len()) {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts[1].parse().ok()?;
+    if parts.len() == 2 {
+        return (major >= 10 && minor == 0).then_some("10.0.0");
+    }
+    let build: u32 = parts[2].parse().ok()?;
+    if parts.len() == 4 && parts[3].parse::<u32>().is_err() {
+        return None;
+    }
+    if parts.len() == 3 && minor == 0 && build == 0 {
+        return match major {
+            19 => Some("19.0.0"),
+            15 => Some("15.0.0"),
+            14 => Some("14.0.0"),
+            13 => Some("13.0.0"),
+            10 => Some("10.0.0"),
+            8 => Some("8.0.0"),
+            7 => Some("7.0.0"),
+            6 => Some("6.0.0"),
+            5 => Some("5.0.0"),
+            4 => Some("4.0.0"),
+            3 => Some("3.0.0"),
+            2 => Some("2.0.0"),
+            1 => Some("1.0.0"),
+            _ => None,
+        };
+    }
+    if major < 10 || minor != 0 {
+        return None;
+    }
+    Some(if build >= 26100 {
+        "19.0.0"
+    } else if build >= 22621 {
+        "15.0.0"
+    } else if build >= 22000 {
+        "13.0.0"
+    } else if build >= 19041 {
+        "10.0.0"
+    } else if build >= 18362 {
+        "8.0.0"
+    } else if build >= 17763 {
+        "7.0.0"
+    } else if build >= 17134 {
+        "6.0.0"
+    } else if build >= 16299 {
+        "5.0.0"
+    } else if build >= 15063 {
+        "4.0.0"
+    } else if build >= 14393 {
+        "3.0.0"
+    } else if build >= 10586 {
+        "2.0.0"
+    } else {
+        "1.0.0"
+    })
+}
+
+pub(crate) fn ua_platform_version_for_machine(machine: &Machine) -> String {
+    if machine.platform.eq_ignore_ascii_case("windows") {
+        if let Some(mapped) = windows_ua_platform_version(&machine.version) {
+            return mapped.to_string();
+        }
+    }
+    machine.version.trim().to_string()
+}
+
+pub(crate) fn effective_brand_version(
+    config: &Config,
+    machine: &Machine,
+    engine_version: &str,
+) -> String {
+    let trimmed = engine_version.trim();
+    if machine.platform.eq_ignore_ascii_case("windows") && trimmed == "148.0.7778.215" {
+        const WIN_CHROME_148_STABLE: [&str; 4] = [
+            "148.0.7778.97",
+            "148.0.7778.168",
+            "148.0.7778.179",
+            "148.0.7778.218",
+        ];
+        if config.native_graphics || config.seed == 0 {
+            return "148.0.7778.218".to_string();
+        }
+        return WIN_CHROME_148_STABLE[(config.seed as usize) % WIN_CHROME_148_STABLE.len()]
+            .to_string();
+    }
+    trimmed.to_string()
 }
 impl Config {
     pub fn region(&self, machine: &Machine) -> Option<&'static crate::regions::Region> {
@@ -258,7 +338,17 @@ pub(super) fn accept_languages(language: &str) -> String {
         _ => language.to_string(),
     }
 }
-#[cfg(test)]
+pub(crate) fn effective_network_flags(config: &Config) -> (&'static str, bool) {
+    let allow_ipv6 = std::env::var("CLAUDE_LOCAL_ALLOW_IPV6").ok().as_deref() == Some("1");
+    let valid_proxy = proxy(&config.proxy).ok().flatten();
+    if valid_proxy.is_some() {
+        ("UseDnsHttpsSvcb,DomainReliability", false)
+    } else {
+        ("UseDnsHttpsSvcb,AsyncDns,DomainReliability", !allow_ipv6)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
 pub fn arguments(
     config: &Config,
     machine: &Machine,
@@ -285,15 +375,23 @@ pub fn arguments_with_options(
     options: LaunchOptions,
 ) -> Vec<String> {
     let language = config.language(machine);
-    let allow_ipv6 = std::env::var("CLAUDE_LOCAL_ALLOW_IPV6").ok().as_deref() == Some("1");
+    let valid_proxy = proxy(&config.proxy).ok().flatten();
+    let (_, ipv6_probe_false) = effective_network_flags(config);
+    let disable_features = if valid_proxy.is_some() {
+        "--disable-features=UseDnsHttpsSvcb,DomainReliability"
+    } else {
+        "--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability"
+    };
+    let ua_platform_ver = ua_platform_version_for_machine(machine);
+    let brand_ver = effective_brand_version(config, machine, version);
     let mut args = vec![
         format!("--user-data-dir={}", profile.display()),
         "--profile-directory=Default".into(),
         format!("--fingerprint={}", config.seed),
         format!("--fingerprint-platform={}", machine.platform),
-        format!("--fingerprint-platform-version={}", machine.version),
+        format!("--fingerprint-platform-version={ua_platform_ver}"),
         "--fingerprint-brand=Chrome".into(),
-        format!("--fingerprint-brand-version={version}"),
+        format!("--fingerprint-brand-version={brand_ver}"),
         format!("--fingerprint-hardware-concurrency={}", machine.cores),
         format!("--lang={language}"),
         format!("--accept-lang={}", accept_languages(&language)),
@@ -302,7 +400,7 @@ pub fn arguments_with_options(
         "--disable-non-proxied-udp".into(),
         "--enforce-webrtc-ip-permission-check".into(),
         "--disable-quic".into(),
-        "--disable-features=UseDnsHttpsSvcb,AsyncDns,HappyEyeballsV3,DomainReliability".into(),
+        disable_features.into(),
         "--disable-background-networking".into(),
         "--disable-component-update".into(),
         "--no-pings".into(),
@@ -311,39 +409,44 @@ pub fn arguments_with_options(
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
     ];
-    if !allow_ipv6 {
+    if ipv6_probe_false {
         args.push("--set-ipv6-probe-false".into());
     }
     if config.native_graphics {
         args.push("--disable-spoofing=font,audio,gpu,canvas,clientrects".into());
-    } else if config.seed > 0 {
-        let (width, height, scale) = virtual_screen_preset(config.seed, &machine.platform);
-        args.push(format!("--fingerprint-screen-width={width}"));
-        args.push(format!("--fingerprint-screen-height={height}"));
-        args.push(format!("--fingerprint-device-scale-factor={scale}"));
+    } else {
+        // 显式关闭真实设备指纹时，仅按槽位种子差异化 Canvas 与 ClientRects，
+        // 保留真实 GPU/Audio/Font 以降低隐式 hCaptcha/Turnstile 着色器与音频指纹冲突。
+        // 注：已通过 chrome.dll PE 审计确认 --fingerprint-screen-* 在 Chromium 148 中为零引用死开关，不再传出。
+        args.push("--disable-spoofing=gpu,audio,font".into());
     }
-    if !config.proxy.trim().is_empty() {
+    if let Some(url) = valid_proxy {
         args.push(format!(
             "--proxy-server={}",
             normalize_chromium_proxy_arg(&config.proxy)
         ));
         // 不使用 <-loopback>：它会减去隐式回环豁免，不能把带令牌的本地页面交给代理。
         args.push("--proxy-bypass-list=127.0.0.1;localhost;[::1]".into());
-        if let Ok(Some(url)) = proxy(&config.proxy) {
-            let host = url.host_str().unwrap().trim_matches(['[', ']']);
-            let mut excludes = Vec::with_capacity(4);
-            excludes.push(format!("EXCLUDE {host}"));
-            for loopback in ["127.0.0.1", "localhost", "::1"] {
-                if !host.eq_ignore_ascii_case(loopback) {
-                    excludes.push(format!("EXCLUDE {loopback}"));
-                }
+        let host = url.host_str().unwrap().trim_matches(['[', ']']);
+        let mut excludes = Vec::with_capacity(4);
+        excludes.push(format!("EXCLUDE {host}"));
+        for loopback in ["127.0.0.1", "localhost", "::1"] {
+            if !host.eq_ignore_ascii_case(loopback) {
+                excludes.push(format!("EXCLUDE {loopback}"));
             }
-            args.push(format!(
-                "--host-resolver-rules=MAP * ~NOTFOUND, {}",
-                excludes.join(", ")
-            ));
-            args.push("--test-type".into());
         }
+        args.push(format!(
+            "--host-resolver-rules=MAP * ~NOTFOUND, {}",
+            excludes.join(", ")
+        ));
+    } else if !config.proxy.trim().is_empty() {
+        // 非法非空代理：绝不把未验原串拼入命令行，亦不静默退回直连，fail-closed 锁定本地死端口与远程解析阻断。
+        args.push("--proxy-server=socks5://127.0.0.1:1".into());
+        args.push("--proxy-bypass-list=127.0.0.1;localhost;[::1]".into());
+        args.push(
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1"
+                .into(),
+        );
     } else {
         args.push("--no-proxy-server".into());
     }
@@ -462,9 +565,11 @@ const EXIT_TRACE_URLS: [&str; 2] = [
 const EXIT_COUNTRY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const EXIT_CLIENT_POOL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const EXIT_CLIENT_POOL_MAX: usize = 16;
-const EXIT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
-const EXIT_URL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
-const EXIT_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3200);
+// 双跳住宅代理冷建连（TCP + SOCKS5 + TLS）实测约 1.3–1.9s，需留足握手与首源/备援余量，
+// 避免在受限宿主机上 100% 误拦截启动或在非受限宿主机每次冷启白耗双重超时。
+const EXIT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+const EXIT_URL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(4000);
+const EXIT_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(6500);
 
 static EXIT_COUNTRY_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
@@ -824,19 +929,72 @@ mod unit_tests {
         assert!(lan_args.contains(
             &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 192.168.1.10, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1".into()
         ));
-        assert!(lan_args.contains(&"--test-type".into()));
+        assert!(!lan_args.contains(&"--test-type".into()));
+        assert!(lan_args.contains(&"--fingerprint-platform-version=10.0.0".into()));
+        assert!(lan_args.contains(&"--disable-spoofing=font,audio,gpu,canvas,clientrects".into()));
+        assert!(!lan_args.iter().any(|arg| arg.starts_with("--fingerprint-screen-")));
+
+        cfg.native_graphics = false;
+        let seeded_args = arguments(&cfg, &m, Path::new("/profile"), "about:blank", "148.0.0.0");
+        assert!(seeded_args.contains(&"--disable-spoofing=gpu,audio,font".into()));
+        assert!(!seeded_args.iter().any(|arg| arg.starts_with("--fingerprint-screen-")));
+        cfg.native_graphics = true;
 
         cfg.proxy = "https://proxy.example.com:443".into();
         let https_args = arguments(&cfg, &m, Path::new("/profile"), "about:blank", "148.0.0.0");
         assert!(https_args.contains(
             &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE proxy.example.com, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1".into()
         ));
-        assert!(https_args.contains(&"--test-type".into()));
+        assert!(!https_args.contains(&"--test-type".into()));
 
         cfg.proxy.clear();
         let direct_args = arguments(&cfg, &m, Path::new("/profile"), "about:blank", "148.0.0.0");
         assert!(!direct_args.iter().any(|arg| arg.starts_with("--host-resolver-rules=")));
         assert!(!direct_args.contains(&"--test-type".into()));
+    }
+
+    #[test]
+    fn windows_ua_platform_and_chrome_stable_brand_version_mapping() {
+        assert_eq!(windows_ua_platform_version("10.0.26100.0"), Some("19.0.0"));
+        assert_eq!(windows_ua_platform_version("10.0.22631.0"), Some("15.0.0"));
+        assert_eq!(windows_ua_platform_version("10.0.22000.0"), Some("13.0.0"));
+        assert_eq!(windows_ua_platform_version("10.0.19045.0"), Some("10.0.0"));
+        assert_eq!(windows_ua_platform_version("15.0.0"), Some("15.0.0"));
+        let win_m = Machine {
+            platform: "windows".into(),
+            version: "10.0.22631.0".into(),
+            cores: 24,
+            timezone: "America/New_York".into(),
+            languages: vec!["en-US".into()],
+            locale: "en_US".into(),
+            locale_country: "US".into(),
+            location_enabled: Some(false),
+            timezones: vec!["America/New_York".into()],
+            system_proxy: String::new(),
+        };
+        let mut cfg = Config {
+            seed: 201,
+            native_graphics: false,
+            ..Config::default()
+        };
+        let b1 = effective_brand_version(&cfg, &win_m, "148.0.7778.215");
+        assert_ne!(b1, "148.0.7778.215");
+        assert!(b1.starts_with("148.0.7778."));
+        cfg.native_graphics = true;
+        assert_eq!(
+            effective_brand_version(&cfg, &win_m, "148.0.7778.215"),
+            "148.0.7778.218"
+        );
+    }
+
+    #[test]
+    fn exit_preflight_timeouts_cover_dual_hop_residential_tls_handshake() {
+        assert!(
+            EXIT_CONNECT_TIMEOUT >= std::time::Duration::from_millis(2500),
+            "EXIT_CONNECT_TIMEOUT must accommodate dual-hop TLS handshakes (~1.3-1.9s)"
+        );
+        assert!(EXIT_URL_TIMEOUT > EXIT_CONNECT_TIMEOUT);
+        assert!(EXIT_TOTAL_BUDGET > EXIT_URL_TIMEOUT);
     }
 }
 

@@ -521,11 +521,12 @@ export const cases: E2ECase[] = [
 
       const hasDriftRestart =
         hasSnapshot &&
+        modRs.includes('fn drifted_from') &&
         qcBody.includes('launch_config_drifted') &&
         qcBody.includes('profile::quit(&profile)') &&
         qcBody.includes('clear_launched_config') &&
         launchBody.includes('LaunchRuntimeSnapshot::from_config_with_options') &&
-        launchBody.includes('prev != &desired') &&
+        launchBody.includes('launch_config_drifted') &&
         launchBody.includes('profile::quit(&profile)');
 
       if (!hasDriftRestart) {

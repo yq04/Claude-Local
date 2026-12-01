@@ -767,11 +767,30 @@ export const cases: E2ECase[] = [
           Boolean(document.activeElement?.closest('.identity-card.current')?.querySelector('.identity-quota-open') === document.activeElement),
         );
 
+        // 3. Open again -> click inline [data-open-resets-calibration] -> set 4 resets + optional expiry -> save -> verify IPC & card update
+        await opener.click();
+        await dialog.waitFor();
+        await dialog.locator('[data-open-resets-calibration]').click();
+        await dialog.waitFor({ state: 'detached' });
+        await expiryDialog.waitFor();
+        await ui.clearIpc();
+        await expiryDialog.locator('[data-manual-resets="4"]').click();
+        await expiryDialog.locator('[data-manual-resets-expiry]').fill('2026-12-10');
+        await expiryDialog.getByRole('button', { name: '保存', exact: true }).click();
+        await expiryDialog.waitFor({ state: 'detached' });
+        const saveCmd = (await ui.getIpcCommands()).find((c) => c.command === 'identities_set_subscription_expiry');
+        assert.ok(saveCmd, 'saving manual resets must invoke identities_set_subscription_expiry');
+        assert.equal((saveCmd.args as Record<string, unknown>)?.manualResetsRemaining, 4);
+        assert.equal((saveCmd.args as Record<string, unknown>)?.manualResetsExpiryYmd, '2026-12-10');
+        await ui.page.waitForFunction(() =>
+          Boolean(document.querySelector('.identity-card.current')?.textContent?.includes('4 次可用')),
+        );
+
         assert.equal(ui.pageErrors.length, 0, ui.pageErrors.join('\n'));
         assert.deepEqual(await ui.getUnhandledCommands(), []);
         return {
           status: 'pass',
-          summary: 'QuotaDetailsModal restoreFocus and expiryEditor fallbackFocusRef handoff verified',
+          summary: 'QuotaDetailsModal restoreFocus, expiryEditor fallbackFocusRef handoff, and manual resets calibration verified',
         };
       } finally {
         await ui.close();

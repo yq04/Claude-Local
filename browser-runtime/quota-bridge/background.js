@@ -1,5 +1,5 @@
 // [INPUT]: Explicit local pairing ticket, sender.frameId === 0 tab messages, bounded Claude account/org candidates, and projected metadata (subscription, usage, optional kyc_status).
-// [OUTPUT]: One nonce/tab-bound single-use claim (`tab:{id}` in `chrome.storage.session`) and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
+// [OUTPUT]: Nonce/tab-bound pairing (`tab:{id}` in `chrome.storage.session`, consumed atomically on delivery/expiry so Cloudflare challenge reloads and `/settings/usage` -> `/new#settings/usage` SPA rewrites keep syncing) and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
 // [POS]: Fixed MV3 bridge service worker; fingerprint stays in session storage and never reaches claude.ai.
 "use strict";
 
@@ -7,6 +7,12 @@ const consumed = new Set();
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FAILURES = new Set(["identity_unavailable", "identity_changed", "usage_unavailable",
   "web_auth_required", "web_access_denied", "request_timeout", "invalid_response"]);
+
+function isUsageSyncUrl(tab) {
+  if (tab.origin !== "https://claude.ai") return false;
+  if (tab.pathname === "/settings/usage") return true;
+  return tab.pathname === "/new" && tab.hash.startsWith("#settings/usage");
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || !sender.tab?.id || !sender.tab?.url || sender.frameId !== 0) return;
@@ -47,8 +53,7 @@ async function pair(message, sender) {
     callbackUrl: callbackUrl.href,
     tabId: sender.tab.id,
     expectedHash: quotaIdentity,
-    expiresAt,
-    claimed: false
+    expiresAt
   };
   const existing = await chrome.storage.session.get(nonce);
   if (existing[nonce]) return { paired: false };
@@ -65,24 +70,24 @@ async function claimTabTask(_message, sender) {
     return { nonce: null };
   }
   const tab = new URL(sender.tab.url);
-  if (tab.origin !== "https://claude.ai" || tab.pathname !== "/settings/usage") {
+  if (!isUsageSyncUrl(tab)) {
     return { nonce: null };
   }
   const tabKey = `tab:${sender.tab.id}`;
   const tabStored = await chrome.storage.session.get(tabKey);
   const ticket = tabStored[tabKey];
-  await chrome.storage.session.remove(tabKey);
   const nonce = ticket?.nonce;
   if (typeof nonce !== "string" || !/^[a-f0-9]{48}$/.test(nonce) ||
       !ticket.expiresAt || ticket.expiresAt <= Date.now() || consumed.has(nonce)) {
+    if (ticket) await chrome.storage.session.remove(tabKey);
     return { nonce: null };
   }
   const stored = await chrome.storage.session.get(nonce);
   const paired = stored[nonce];
-  if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now() || paired.claimed) {
+  if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) {
+    await chrome.storage.session.remove(tabKey);
     return { nonce: null };
   }
-  await chrome.storage.session.set({ [nonce]: { ...paired, claimed: true } });
   return { nonce };
 }
 
@@ -90,11 +95,11 @@ async function matchCandidates(message, sender) {
   const nonce = message.nonce;
   const tab = new URL(sender.tab.url);
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
-      tab.origin !== "https://claude.ai" || tab.pathname !== "/settings/usage" ||
-      !/^[a-f0-9]{48}$/.test(nonce)) return { matched: null };
+      tab.origin !== "https://claude.ai" ||
+      !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce)) return { matched: null };
   const stored = await chrome.storage.session.get(nonce);
   const paired = stored[nonce];
-  if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now() || paired.selected) return { matched: null };
+  if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) return { matched: null };
   const accountUuids = [...new Set((Array.isArray(message.accountUuids) ? message.accountUuids : [])
     .filter((value) => typeof value === "string" && UUID.test(value)).slice(0, 8))];
   const emails = [...new Set((Array.isArray(message.emails) ? message.emails : [])
@@ -118,6 +123,10 @@ async function matchCandidates(message, sender) {
   }
   if (matches.size !== 1) return { matched: null };
   const [selected] = matches.values();
+  if (paired.selected && (paired.selected.account_uuid !== selected.account_uuid ||
+      paired.selected.organization_uuid !== selected.organization_uuid)) {
+    return { matched: null };
+  }
   await chrome.storage.session.set({ [nonce]: { ...paired, selected } });
   return { matched: selected };
 }
@@ -126,7 +135,7 @@ async function deliver(message, sender) {
   const nonce = message.nonce;
   const tab = new URL(sender.tab.url);
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
-      tab.origin !== "https://claude.ai" || tab.pathname !== "/settings/usage" ||
+      tab.origin !== "https://claude.ai" ||
       !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce)) return { ok: false };
   const stored = await chrome.storage.session.get(nonce);
   const paired = stored[nonce];

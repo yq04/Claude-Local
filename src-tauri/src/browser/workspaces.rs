@@ -1,5 +1,5 @@
 // [INPUT]: 身份 SQLite 绑定、smart_relay_v1.json 槽位代理、独立浏览器根目录、受限配置和用户确认后的切换事务。
-// [OUTPUT]: 强制 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认 `"legacy"` 且保留既有老资料不回写）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`（取消启动前过早清除 Kill-Switch 告警）、按需具化并自愈槽位、只读槽位代理快照与同步，以及单/双重故障恢复阻断。
+// [OUTPUT]: 强制新分配 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认新建 `"legacy"`，同时 `ensure_identity_slot` 兼容既有已绑定历史 `"legacy"` 资料不回写不报错）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`（取消启动前过早清除 Kill-Switch 告警）、按需具化并自愈槽位、只读槽位代理快照与同步，以及单/双重故障恢复阻断。
 // [POS]: 身份与浏览器的协调边界；资料不压缩、不复制、不合并 Cookie，失败状态如实返回。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -592,8 +592,13 @@ pub(crate) fn ensure_identity_slot(root: &Path, owner_id: &str) -> Result<PathBu
     if !db.browser_link()?.enabled {
         return Err("quotaOnline.unavailable".into());
     }
+    let had_historical_legacy = db.browser_for(owner_id)?.as_deref() == Some("legacy");
     let (slot, _) = db.ensure_identity_binding(owner_id)?;
-    isolated_slot_path(root, &slot)?;
+    if had_historical_legacy && slot == "legacy" {
+        slot_path(root, &slot)?;
+    } else {
+        isolated_slot_path(root, &slot)?;
+    }
     ensure_slot(root, &db, &slot)
 }
 pub(super) fn block(app: &tauri::AppHandle, root: &Path) -> Result<(), String> {

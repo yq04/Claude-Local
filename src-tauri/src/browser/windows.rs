@@ -1,5 +1,5 @@
 // [INPUT]: Windows Chromium 引擎、资源目录、共用资料/随机令牌会话与独立 Claude-Local-Browser 注册名称空间。
-// [OUTPUT]: 本地引擎发现/启动（经 `Cleaner < SlotGate < Browser::gate`、`load_config_ensured_seed`、`LaunchPurpose::Verification`、`SingletonLock` 校验与 `notify_browser_activity` 协调）、严格授权链接的独立CLI资料分流与可见失败提示、用户主动默认浏览器注册。
+// [OUTPUT]: 本地引擎发现/启动（经 `Cleaner < SlotGate < Browser::gate`、`load_config_ensured_seed`、`LaunchPurpose::Verification`、热态 `LaunchRuntimeSnapshot` 漂移重启、`SingletonLock` 校验与 `notify_browser_activity` 协调）、严格授权链接的独立CLI资料分流与可见失败提示、用户主动默认浏览器注册。
 // [POS]: browser 编排的 Windows 平台实现；只接收 URL/文件入口，不执行用户提供的 shell。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use std::os::windows::process::CommandExt;
@@ -166,9 +166,21 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
             config.validate(&machine)?;
             let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification);
             let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
-            let running = profile::running(&profile)?;
+            let mut running = profile::running(&profile)?;
             kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(slot), &config, &machine)?;
-            config::preflight_browser_launch_policy(&config, &machine, !running)?;
+            if running
+                && quota_connection::launch_config_drifted(
+                    state.read_launched_config(&settings, slot).as_ref(),
+                    &desired,
+                )
+            {
+                config::preflight_browser_launch_policy(&config, &machine, true)?;
+                profile::quit(&profile)?;
+                state.clear_launched_config(&settings, slot);
+                running = false;
+            } else {
+                config::preflight_browser_launch_policy(&config, &machine, !running)?;
+            }
             if !running {
                 launch::prepare_slot_singleton_for_launch(&root, &profile)?;
                 profile::preferences(&profile, &config, &machine)?;

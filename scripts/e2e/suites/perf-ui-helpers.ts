@@ -624,6 +624,29 @@ function buildUiMockSetupScript(): string {
           if (args?.manualPlan !== undefined) {
             target.manual_plan = args.manualPlan || null;
           }
+          if (args?.manualResetsRemaining !== undefined) {
+            const rawCount = Number(args.manualResetsRemaining);
+            if (rawCount === -1) {
+              target.manual_resets_source = null;
+              target.manual_resets_expiry_ymd = null;
+            } else if (Number.isInteger(rawCount) && rawCount >= 0 && rawCount <= 100) {
+              let expSec = null;
+              const expYmd = rawCount > 0 && args?.manualResetsExpiryYmd ? String(args.manualResetsExpiryYmd) : null;
+              if (expYmd) {
+                const [ry, rm, rd] = expYmd.split('-').map(Number);
+                expSec = Math.floor(Date.UTC(ry, rm - 1, rd, 12, 0, 0) / 1000);
+              }
+              Object.assign(target, {
+                manual_resets_remaining: rawCount,
+                manual_resets_observed_at_ms: Date.now(),
+                manual_resets_source: 'manual',
+                manual_resets_expiry_ymd: expYmd,
+                manual_resets_grant_ends_at: expSec,
+                manual_resets_valid_until: expSec,
+                manual_resets_grants: rawCount > 0 ? [{ resets_left: rawCount, ends_at: expSec }] : null,
+              });
+            }
+          }
           if (args?.expiryYmd || args?.rechargeYmd) {
             const exp = args.expiryYmd || args.rechargeYmd;
             const [yy, mm, dd] = String(exp).split('-').map(Number);

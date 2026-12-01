@@ -209,8 +209,55 @@ export function effectiveBrowserTarget({config, machine}: Pick<BrowserContext, '
     };
 }
 
+export function windowsUaPlatformVersion(raw: string): string | null {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return null;
+    const parts = trimmed.split('.');
+    if (parts.length < 2 || parts.length > 4) return null;
+    if (!parts.every(p => /^\d+$/.test(p))) return null;
+    const major = Number(parts[0]);
+    const minor = Number(parts[1]);
+    if (parts.length === 2) {
+        return major >= 10 && minor === 0 ? '10.0.0' : null;
+    }
+    const build = Number(parts[2]);
+    if (parts.length === 3 && minor === 0 && build === 0) {
+        return [1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 19].includes(major) ? `${major}.0.0` : null;
+    }
+    if (major < 10 || minor !== 0) return null;
+    if (build >= 26100) return '19.0.0';
+    if (build >= 22621) return '15.0.0';
+    if (build >= 22000) return '13.0.0';
+    if (build >= 19041) return '10.0.0';
+    if (build >= 18362) return '8.0.0';
+    if (build >= 17763) return '7.0.0';
+    if (build >= 17134) return '6.0.0';
+    if (build >= 16299) return '5.0.0';
+    if (build >= 15063) return '4.0.0';
+    if (build >= 14393) return '3.0.0';
+    if (build >= 10586) return '2.0.0';
+    return '1.0.0';
+}
+
+export function matchesBrowserEngineVersion(reported: string, engineVersion: string): boolean {
+    const rep = (reported || '').trim();
+    const eng = (engineVersion || '').trim();
+    if (!rep || !eng) return false;
+    if (rep === eng) return true;
+    const repParts = rep.split('.');
+    const engParts = eng.split('.');
+    if (repParts.length === 4 && engParts.length === 4 && repParts.every(p => /^\d+$/.test(p)) && engParts.every(p => /^\d+$/.test(p))) {
+        return repParts[0] === engParts[0] && repParts[1] === engParts[1] && repParts[2] === engParts[2];
+    }
+    return false;
+}
+
 export function matchesDevice(machine: Pick<Machine, 'platform'|'version'|'cores'>, report: Pick<Report, 'platform'|'platform_version'|'cores'>) {
     const platform=report.platform.toLowerCase();
     const matched=machine.platform==='windows' ? platform==='win32' : platform.includes(machine.platform==='linux'?'linux':'mac');
-    return matched && report.cores===machine.cores && (machine.platform==='linux'||report.platform_version===machine.version);
+    const verOk =
+        machine.platform === 'linux' ||
+        report.platform_version === machine.version ||
+        (machine.platform === 'windows' && windowsUaPlatformVersion(machine.version) === report.platform_version);
+    return matched && report.cores===machine.cores && verOk;
 }

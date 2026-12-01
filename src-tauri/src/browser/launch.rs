@@ -269,10 +269,10 @@ pub(super) fn spawn_with_urls_locked(
     let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
     super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
     if running
-        && state
-            .read_launched_config(&settings, &slot)
-            .as_ref()
-            .is_some_and(|prev| prev != &desired)
+        && super::quota_connection::launch_config_drifted(
+            state.read_launched_config(&settings, &slot).as_ref(),
+            &desired,
+        )
     {
         config::preflight_browser_launch_policy(&config, &machine, true)?;
         profile::quit(&profile)?;
@@ -416,8 +416,14 @@ mod tests {
             language: "en-US".into(),
             timezone: "America/New_York".into(),
             seed: 42,
-            native_graphics: false,
+            native_graphics: true,
             enable_quota_bridge: false,
+            quota_bridge_doc_start: false,
+            quota_bridge_spa_compat: false,
+            disable_features: "UseDnsHttpsSvcb,AsyncDns,DomainReliability".into(),
+            ipv6_probe_false: true,
+            ech_grease_preserved: true,
+            login_attestation_compat: true,
         };
         state.record_launched_config(&scope, "slot_a", &snap);
         assert!(scope.join("launch.snapshot.json").is_file());

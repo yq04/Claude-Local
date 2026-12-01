@@ -276,7 +276,7 @@ pub(crate) fn launch_config_drifted(
     previous: Option<&super::LaunchRuntimeSnapshot>,
     desired: &super::LaunchRuntimeSnapshot,
 ) -> bool {
-    previous.is_some_and(|prev| prev != desired)
+    previous.is_some_and(|prev| desired.drifted_from(prev))
 }
 
 #[allow(dead_code)]
@@ -813,6 +813,62 @@ mod tests {
         assert!(cfg_a.seed > 0 && cfg_b.seed > 0 && cfg_c.seed > 0);
         assert_ne!(cfg_a.seed, cfg_b.seed);
         assert_ne!(cfg_b.seed, cfg_c.seed);
+    }
+
+    #[test]
+    fn ensure_identity_slot_preserves_historical_legacy_binding_while_isolating_unbound_cards() {
+        let f = Fixture::new();
+        let root = f.0.join("browser-custom-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy_card = crate::identities::new_id().unwrap();
+        let fresh_card = crate::identities::new_id().unwrap();
+        let fp_legacy = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fp_fresh = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        {
+            let mut db = f.db();
+            db.remember(&record(&legacy_card)).unwrap();
+            db.remember(&record(&fresh_card)).unwrap();
+            db.configure_browser(true, false, None).unwrap();
+        }
+        {
+            let conn =
+                rusqlite::Connection::open(f.0.join("identity-vault/identities.sqlite")).unwrap();
+            conn.execute(
+                "INSERT INTO browser_bindings(identity, slot, seed) VALUES(?1, 'legacy', 424242)",
+                [&legacy_card],
+            )
+            .unwrap();
+        }
+
+        let scope_legacy =
+            super::super::workspaces::ensure_identity_slot(&root, &legacy_card).unwrap();
+        let scope_fresh =
+            super::super::workspaces::ensure_identity_slot(&root, &fresh_card).unwrap();
+        assert_eq!(scope_legacy, root);
+        assert_eq!(super::super::slot_name_for_scope(&scope_legacy), "legacy");
+        assert!(scope_fresh.starts_with(root.join("contexts")));
+        assert_ne!(super::super::slot_name_for_scope(&scope_fresh), "legacy");
+        assert_ne!(scope_legacy, scope_fresh);
+
+        let db = f.db();
+        let saved_records = [
+            (legacy_card.as_str(), Some(fp_legacy)),
+            (fresh_card.as_str(), Some(fp_fresh)),
+        ];
+        let t_legacy = resolve_bound_profile_target_pure(
+            &root,
+            &db,
+            false,
+            &legacy_card,
+            fp_legacy,
+            None,
+            &saved_records,
+        )
+        .unwrap();
+        assert_eq!(t_legacy.slot, "legacy");
+        assert_eq!(t_legacy.scope, root);
+        assert_eq!(t_legacy.profile, root.join("profile"));
     }
 
     #[test]

@@ -722,7 +722,10 @@ pub async fn identities_warming_delete(
             let cards = read_cards(&vault)?;
             let old_subs = subscription::read_store_checked(&vault)?;
             let mut subs = old_subs.clone();
-            if subs.by_record.remove(&id).is_some() {
+            let removed_sub = subs.by_record.remove(&id).is_some()
+                | subs.plan_by_record.remove(&id).is_some()
+                | subs.resets_by_record.remove(&id).is_some();
+            if removed_sub {
                 subscription::write_store(&vault, &subs)?;
             }
             if let Err(error) = remove_card(&vault, &id) {

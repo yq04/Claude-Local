@@ -331,6 +331,10 @@ pub struct WebMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manual_resets_observed_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_resets_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_resets_expiry_ymd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_expiry_ymd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_recharge_ymd: Option<String>,
@@ -1792,6 +1796,8 @@ fn metadata_entry(root: &Value, identity: &str, now_ms: u64) -> Option<WebMetada
         .billing_observed_at_ms
         .max(data.manual_resets_observed_at_ms)
         .max(data.kyc_observed_at_ms);
+    data.manual_resets_source = data.manual_resets_remaining.map(|_| "browser".into());
+    data.manual_resets_expiry_ymd = None;
     data.subscription_expiry_ymd = None;
     data.subscription_recharge_ymd = None;
     data.subscription_date_source = data.billing_date.map(|_| "browser".into());

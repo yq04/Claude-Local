@@ -86,15 +86,20 @@ test('分类故障仅留下受控原因，保留地理成功且不更换服务�
 });
 
 // ----- Windows 原生网页回报不能落入 Mac 分支或以错误版本通过 -----
-test('Windows 设备核验接受真实 Win32，拒绝其他平台、CPU 与版本', async () => {
-    const {matchesDevice}=await import('./browser-model');
+test('Windows 设备核验接受真实 Win32 与标准 UA-CH UniversalApiContract 版本，拒绝其他平台、CPU 与不匹配版本', async () => {
+    const {matchesDevice, matchesBrowserEngineVersion}=await import('./browser-model');
     const machine={platform:'windows',version:'10.0.26100',cores:4};
     const report={platform:'Win32',platform_version:'10.0.26100',cores:4};
     expect(matchesDevice(machine,report)).toBe(true);
+    expect(matchesDevice(machine,{...report,platform_version:'19.0.0'})).toBe(true);
+    expect(matchesDevice({platform:'windows',version:'10.0.22631.0',cores:4},{...report,platform_version:'15.0.0'})).toBe(true);
     expect(matchesDevice(machine,{...report,platform:'MacIntel'})).toBe(false);
     expect(matchesDevice(machine,{...report,platform:'Darwin'})).toBe(false);
     expect(matchesDevice(machine,{...report,cores:8})).toBe(false);
     expect(matchesDevice(machine,{...report,platform_version:'15.0.0'})).toBe(false);
+    expect(matchesBrowserEngineVersion('148.0.7778.179','148.0.7778.215')).toBe(true);
+    expect(matchesBrowserEngineVersion('148.0.7778.218','148.0.7778.215')).toBe(true);
+    expect(matchesBrowserEngineVersion('147.0.7778.179','148.0.7778.215')).toBe(false);
 });
 
 test('多源地理响应（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io）准确解析并拒绝错误载荷',()=>{

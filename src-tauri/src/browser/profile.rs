@@ -1,5 +1,5 @@
 // [INPUT]: 宿主独立资料目录、原生进程核验、本人目录继承权限补齐、Unix 所有权/权限元数据与已验证配置。
-// [OUTPUT]: 单次事务复用的浏览资料占用保护（RunningMemoGuard 与渐进退避 quit）、脏写跳过的窄范围 Preferences/Local State 安全加固（禁网络预测/DoH/ECH/吊销检查与 TUN 直连模式）、Chromium 148 站点/Privacy Sandbox 清理及全资料重置。
+// [OUTPUT]: 单次事务复用的浏览资料占用保护（RunningMemoGuard 与渐进退避 quit）、脏写跳过的窄范围 Preferences/Local State 安全加固（禁网络预测/内置 DoH/吊销检查、自愈清理 `ssl.ech_enabled` 保留 TLS 1.3 ECH GREASE 防 Cloudflare JA4 403 误拦与 TUN 直连模式）、Chromium 148 站点/Privacy Sandbox 清理及全资料重置。
 // [POS]: 文件边界；常规清理遍历固定位置，全清理枚举并清空独立资料目录，拒绝链接，不生成备份。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #[cfg(target_os = "linux")]
@@ -238,6 +238,9 @@ pub fn preferences(
     } else if let Some(obj) = data.as_object_mut() {
         obj.remove("proxy");
     }
+    if let Some(ssl_obj) = data.get_mut("ssl").and_then(Value::as_object_mut) {
+        ssl_obj.remove("ech_enabled");
+    }
     data["webrtc"]["ip_handling_policy"] = json!("disable_non_proxied_udp");
     data["webrtc"]["multiple_routes_enabled"] = json!(false);
     data["webrtc"]["nonproxied_udp_enabled"] = json!(false);
@@ -280,7 +283,11 @@ fn disable_local_state_doh(profile: &Path) -> Result<(), String> {
     let before = data.clone();
     data["dns_over_https"]["mode"] = json!("off");
     data["ssl"]["rev_checking"]["enabled"] = json!(false);
-    data["ssl"]["ech_enabled"] = json!(false);
+    if let Some(ssl_obj) = data.get_mut("ssl").and_then(Value::as_object_mut) {
+        // 保留 BoringSSL 默认 TLS 1.3 ECH GREASE (0xfe0d) 以维持 Chrome 148 真实 JA4 指纹，避免 claude.ai/duet 触发 Cloudflare 403；
+        // 真实 DNS ECH (HTTPS/SVCB 记录) 已由 dns_over_https.mode="off"、UseDnsHttpsSvcb 禁用与显式代理远程解析锁阻断。
+        ssl_obj.remove("ech_enabled");
+    }
     data["proxy"]["quick_check_enabled"] = json!(false);
     if let Some(obj) = data.as_object_mut() {
         obj.remove("variations_seed");

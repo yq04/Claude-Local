@@ -486,7 +486,7 @@ pub(crate) fn query_existing_profile(
         let desired =
             super::LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
         let prev = browser.read_launched_config(&scope, &slot);
-        let needs_reopen = prev.as_ref().is_none_or(|p| p != &desired);
+        let needs_reopen = prev.as_ref().is_none_or(|p| desired.drifted_from(p));
         let ks_triggered = super::kill_switch::is_triggered(app);
         if ks_triggered {
             super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;

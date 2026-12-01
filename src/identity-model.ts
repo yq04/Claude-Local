@@ -28,6 +28,8 @@ export type IdentitySubscriptionMetadata={
   metadata_observed_at_ms?:number|null;
   billing_observed_at_ms?:number|null;
   manual_resets_observed_at_ms?:number|null;
+  manual_resets_source?:'browser'|'manual'|null;
+  manual_resets_expiry_ymd?:string|null;
   subscription_expiry_ymd?:string|null;
   subscription_recharge_ymd?:string|null;
   subscription_date_source?:'browser'|'manual'|null;

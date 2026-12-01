@@ -869,15 +869,31 @@ test('smart and pace break ties and 72h expiring grants in favor of manualResets
   ).toBe('expiring-grant-60h');
 });
 
-test('buildSubagentMarkdownTemplate returns a copy-ready pro-pool-worker definition calling claude-subagent.ps1', () => {
+test('buildSubagentMarkdownTemplate returns a copy-ready desensitized local-task-worker definition calling claude-subagent.ps1', () => {
   const tpl = buildSubagentMarkdownTemplate();
-  expect(tpl).toContain('name: pro-pool-worker');
+  expect(tpl).toContain('name: local-task-worker');
   expect(tpl).toContain('~/.local/bin/claude-subagent.ps1');
   expect(tpl).toContain('-PromptFile');
   expect(tpl).toContain('-ReadOnly');
   expect(tpl).toContain('-Status');
   expect(tpl).toContain('(default 1)');
   expect(tpl).toContain('waves of 2');
+  for (const forbidden of [
+    'pro-pool-worker',
+    'Pro Pool',
+    'secondary',
+    'Pro/Max',
+    'Pro slots',
+    'without switching',
+    'CLAUDE_CONFIG_DIR',
+    'Same-Exit',
+    '429',
+    'CL-SLOT-TRACE',
+    'AccountId',
+    'fail over',
+  ]) {
+    expect(tpl).not.toContain(forbidden);
+  }
 });
 
 test('awaitingManualReset honors Math.min(spentThresholdPct, 98) without triggering on 5h-only exhaustion', () => {

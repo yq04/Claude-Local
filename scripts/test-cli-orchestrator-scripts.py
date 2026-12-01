@@ -20,14 +20,40 @@ RELAY_PS1 = SCRIPTS_DIR / "claude-relay.ps1"
 SUBAGENT_PS1 = SCRIPTS_DIR / "claude-subagent.ps1"
 
 DEFAULT_CONT_PROMPT = (
-    "Continue the unfinished part of the user's latest task from this saved history. "
+    "Continue the unfinished part of the user's latest task from this session history. "
     "Keep completed work and recorded tool results. Check existing files before deciding "
-    "what remains. Do not repeat completed commands or external actions."
+    "what remains. Do not repeat completed commands or external actions. "
+    "Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/)."
 )
 CLEAN_CONT_PROMPT = (
-    "Continue the user's latest task in this fresh session. First read the relay handoff note named in your "
-    "system prompt, then check existing files before deciding what remains. Do not repeat completed commands "
-    "or external actions."
+    "Continue the user's latest task in this fresh session. First read the local workspace checkpoint note "
+    "named in your system prompt, then check existing files before deciding what remains. Do not repeat "
+    "completed commands or external actions. Do not write session pause or checkpoint notes into project "
+    "files or auto-memory (MEMORY.md / memory/)."
+)
+SENSITIVE_MODEL_MARKERS = (
+    "Claude-Local",
+    "claude-local",
+    "ai.local.claude-local",
+    "pro-pool-worker",
+    "Pro Pool",
+    "Account Switch",
+    "account-switch",
+    "Anti-Ban",
+    "another account",
+    "different account",
+    "foreign account",
+    "switch accounts",
+    "automatic handoff",
+    "5h limit",
+    "RELAY-HANDOFF",
+    "RELAY-SUBAGENT-RECOVERY",
+    "CL-SLOT-TRACE",
+    "standby:",
+    "secondary-account",
+    "secondary Claude",
+    "Same-Exit",
+    "latest-handoff.md",
 )
 # Synthetic UUID assembled at runtime so no UUID literal is tracked in the repository.
 FAKE_UUID = "-".join(["123e4567", "e89b", "12d3", "a456", "426614174000"])
@@ -159,6 +185,32 @@ elif mode == "claude":
             "CLAUDE_CODE_ENTRYPOINT",
         )
     }
+    staged_checkpoint_path = None
+    staged_checkpoint_text = None
+    staged_subagent_outputs = {}
+    if "--append-system-prompt" in args:
+        asp_idx = args.index("--append-system-prompt")
+        if asp_idx + 1 < len(args):
+            asp_text = args[asp_idx + 1]
+            import re as _re
+            m_path = _re.search(r"\(path:\s*([^)]+)\)", asp_text)
+            if m_path:
+                cp = Path(m_path.group(1).strip())
+                staged_checkpoint_path = str(cp)
+                if cp.is_file():
+                    try:
+                        staged_checkpoint_text = cp.read_text(encoding="utf-8")
+                    except Exception:
+                        staged_checkpoint_text = None
+                sub_dir = cp.parent / "subagent-outputs"
+                if sub_dir.is_dir():
+                    for sf in sorted(sub_dir.glob("sub-*.md")):
+                        if sf.is_file():
+                            try:
+                                staged_subagent_outputs[sf.name] = sf.read_text(encoding="utf-8")
+                            except Exception:
+                                pass
+
     with trace_lock():
         trace = read_trace()
         run_idx = len(trace["claude_calls"])
@@ -167,6 +219,9 @@ elif mode == "claude":
             "stdin": stdin_text,
             "env": env_snap,
             "ephemeral_settings": settings_snapshot,
+            "staged_checkpoint_path": staged_checkpoint_path,
+            "staged_checkpoint_text": staged_checkpoint_text,
+            "staged_subagent_outputs": staged_subagent_outputs,
         })
         write_trace(trace)
 
@@ -545,7 +600,11 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertIn("StopFailure", call0["ephemeral_settings"]["hooks"])
             self.assertIn("--agents", argv0)
             agents_parsed = json.loads(argv0[argv0.index("--agents") + 1])
-            self.assertIn("pro-pool-worker", agents_parsed)
+            self.assertIn("local-task-worker", agents_parsed)
+            self.assertNotIn("pro-pool-worker", agents_parsed)
+            agents_blob = json.dumps(agents_parsed)
+            for forbidden in SENSITIVE_MODEL_MARKERS:
+                self.assertNotIn(forbidden, agents_blob, f"--agents leaked {forbidden!r}: {agents_blob}")
             self.assertEqual(call0["env"]["CLAUDE_LOCAL_RELAY_ACTIVE"], "1")
             self.assertEqual(call0["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"], "98")
             self.assertFalse(any(c.get("op") == "relay_switch" for c in trace["orchestrate_calls"]))
@@ -614,10 +673,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             work = root / "work-flags"
             home.mkdir()
             work.mkdir()
-            # Pre-create pro-pool-worker.md so --agents injection is skipped when already installed
+            # Pre-create local-task-worker.md so --agents injection is skipped when already installed
             agents_dir = home / ".claude" / "agents"
             agents_dir.mkdir(parents=True)
-            (agents_dir / "pro-pool-worker.md").write_text("---\nname: pro-pool-worker\n---\n", encoding="utf-8")
+            (agents_dir / "local-task-worker.md").write_text("---\nname: local-task-worker\n---\n", encoding="utf-8")
 
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             rate_jsonl = json.dumps({
@@ -744,7 +803,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             case_b.mkdir()
             home_b = root / "home_b"
             (home_b / ".claude" / "agents").mkdir(parents=True)
-            (home_b / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_b / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             local_b, claude_b, trace_b, _ = _write_mock_shims(case_b, {
                 "orchestrate": {
                     "status": [
@@ -797,7 +856,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             case_c.mkdir()
             home_c = root / "home_c"
             (home_c / ".claude" / "agents").mkdir(parents=True)
-            (home_c / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_c / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             local_c, claude_c, trace_c, _ = _write_mock_shims(case_c, {
                 "orchestrate": {
                     "status": {"ok": True, "cli_running": False, "should_relay_now": True, "relay_trigger_kind": "threshold_reached", "config": {"autoContinueOnRelay": True}},
@@ -833,7 +892,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             case_d.mkdir()
             home_d = root / "home_d"
             (home_d / ".claude" / "agents").mkdir(parents=True)
-            (home_d / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_d / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             local_d, claude_d, trace_d, _ = _write_mock_shims(case_d, {
                 "orchestrate": {
                     "status": {"ok": True, "cli_running": False, "should_relay_now": False, "config": {"autoContinueOnRelay": False}},
@@ -886,7 +945,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             case_e.mkdir()
             home_e = root / "home_e"
             (home_e / ".claude" / "agents").mkdir(parents=True)
-            (home_e / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_e / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             local_e, claude_e, trace_e, _ = _write_mock_shims(case_e, {
                 "orchestrate": {
                     "status": [
@@ -1050,8 +1109,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 )
                 res_st = _run_ps(ps_exe, SUBAGENT_PS1, ["-Status"], env, work)
                 self.assertEqual(res_st.returncode, 0, res_st.stderr)
-                self.assertIn("Pro-Slot-2", res_st.stdout)
-                self.assertIn("Max Same-Exit Concurrency : 2", res_st.stdout)
+                self.assertIn("Max Concurrency    : 2", res_st.stdout)
+                self.assertIn("ready=1, reserve=1", res_st.stdout)
+                for forbidden in ("Pro-Slot-2", "Claude-Local", "Same-Exit", "resetCards", "7899", "01234567"):
+                    self.assertNotIn(forbidden, res_st.stdout, f"subagent -Status leaked {forbidden!r}: {res_st.stdout}")
                 trace_file.write_text(json.dumps({"orchestrate_calls": [], "claude_calls": []}), encoding="utf-8")
 
                 res = _run_ps(
@@ -1071,7 +1132,9 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
                 self.assertIn("Verified slot output", res.stdout)
-                self.assertIn("[CL-SLOT-TRACE] account=Pro-Slot-2 slot=01234567 session=uuid-slot-session-42 failovers=0", res.stdout)
+                self.assertIn("[task-trace] session=uuid-slot-session-42", res.stdout)
+                for forbidden in ("CL-SLOT-TRACE", "Pro-Slot-2", "account=", "account_id=", "failovers=", "01234567"):
+                    self.assertNotIn(forbidden, res.stdout, f"subagent stdout leaked {forbidden!r}: {res.stdout}")
                 self.assertTrue(out_file.is_file())
                 out_raw = out_file.read_bytes()
                 self.assertNotIn(b"\r", out_raw)
@@ -1176,7 +1239,9 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             res = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "Analyze architecture"], env, work)
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
             self.assertIn("Failover succeeded on Slot-Three", res.stdout)
-            self.assertIn("[CL-SLOT-TRACE] account=Slot-Three slot=33333333 session=sess-ok-c failovers=2", res.stdout)
+            self.assertIn("[task-trace] session=sess-ok-c", res.stdout)
+            for forbidden in ("CL-SLOT-TRACE", "account=", "account_id=", "failovers=", "33333333"):
+                self.assertNotIn(forbidden, res.stdout)
 
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
             acquires = [c for c in tr["orchestrate_calls"] if c.get("op") == "slot_acquire"]
@@ -1221,7 +1286,8 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             env_se = _mock_env(home, local_se, claude_se)
             res_se = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "Edit files"], env_se, work)
             self.assertNotEqual(res_se.returncode, 0)
-            self.assertIn("failovers=0", res_se.stdout)
+            self.assertIn("[task-trace] session=sess-partial-write", res_se.stdout)
+            self.assertNotIn("CL-SLOT-TRACE", res_se.stdout)
             tr_se = json.loads(trace_se.read_text(encoding="utf-8"))
             self.assertEqual([c.get("op") for c in tr_se["orchestrate_calls"]], ["slot_acquire", "slot_release"])
             self.assertTrue(tr_se["orchestrate_calls"][1]["rate_limited"])
@@ -1305,7 +1371,9 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             # 2. Multiline -PromptFile + -Resume
             res = _run_ps(ps_exe, SUBAGENT_PS1, ["-PromptFile", str(prompt_file), "-Resume", "sess-prev-77"], env, work)
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
-            self.assertIn("[CL-SLOT-TRACE] account=MultiSlot slot=11223344 session=sess-prev-77 failovers=0", res.stdout)
+            self.assertIn("[task-trace] session=sess-prev-77", res.stdout)
+            self.assertNotIn("CL-SLOT-TRACE", res.stdout)
+            self.assertNotIn("MultiSlot", res.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
             self.assertEqual(tr["claude_calls"][0]["argv"], ["-p", "--output-format", "json", "--resume", "sess-prev-77"])
             self.assertEqual(tr["claude_calls"][0]["stdin"], "Line one\nLine two")
@@ -1385,7 +1453,8 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             trace_file.write_text(json.dumps({"orchestrate_calls": [], "claude_calls": []}), encoding="utf-8")
             res_sub_fail = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "hi"], env_live_preflight, work)
             self.assertNotEqual(res_sub_fail.returncode, 0)
-            self.assertIn("Local slot proxy unreachable", res_sub_fail.stderr + res_sub_fail.stdout)
+            self.assertIn("Local proxy unreachable", res_sub_fail.stderr + res_sub_fail.stdout)
+            self.assertNotIn("Claude-Local Subagent", res_sub_fail.stderr + res_sub_fail.stdout)
             tr2 = json.loads(trace_file.read_text(encoding="utf-8"))
             self.assertEqual(len(tr2["claude_calls"]), 0)
             self.assertEqual([c.get("op") for c in tr2["orchestrate_calls"]], ["slot_acquire", "slot_release"])
@@ -1641,7 +1710,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 work.mkdir()
                 home = root / "home"
                 (home / ".claude" / "agents").mkdir(parents=True)
-                (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                 # Both uppercase and lowercase proxy keys in "env" previously caused ConvertFrom-Json duplicate-key failure!
                 (home / ".claude" / "settings.json").write_text(
                     '{\n'
@@ -1678,7 +1747,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             work.mkdir()
             home = root / "home"
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
 
             ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
             self.assertIsNotNone(ps_exe)
@@ -1813,7 +1882,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             work.mkdir()
             home = root / "home"
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
 
             git_bash = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
             if not git_bash or not Path(git_bash).is_file():
@@ -1882,7 +1951,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             appdata = root / "appdata"
             appdata.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
 
             # 1. Explicit -AutoContinue:$false overrides config.autoContinueOnRelay=True
@@ -1970,7 +2039,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             appdata = root / "appdata"
             appdata.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
 
             # 1. Stop hook with has_bg=True AND rate-limit in last_assistant_message writes trigger.json (not turn_end.json)
@@ -2049,7 +2118,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             appdata = root / "appdata"
             appdata.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
 
@@ -2120,7 +2189,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             appdata = root / "appdata"
             appdata.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
 
@@ -2218,10 +2287,25 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertEqual(run2_argv[-2:], ["--", CLEAN_CONT_PROMPT])
             self.assertNotIn("Agent(resume", " ".join(run2_argv))
             self.assertNotIn("[RELAY-SUBAGENT-RECOVERY]", " ".join(run2_argv))
+            self.assertNotIn("[WORKSPACE-SUBTASK-RECOVERY]", " ".join(run2_argv))
             note = run2_argv[run2_argv.index("--append-system-prompt") + 1]
+            self.assertIn("[Workspace Checkpoint]", note)
+            self.assertIn("auto-memory (MEMORY.md / memory/)", note)
+            for forbidden in SENSITIVE_MODEL_MARKERS:
+                self.assertNotIn(forbidden, note, f"--append-system-prompt leaked {forbidden!r}: {note}")
             handoff_md = appdata / "ai.local.claude-local" / "handoff" / "latest-handoff.md"
-            self.assertIn(str(handoff_md), note)
+            self.assertTrue(handoff_md.is_file())
+            staged_cp = tr["claude_calls"][1].get("staged_checkpoint_path") or ""
+            self.assertTrue(staged_cp.endswith("checkpoint.md"), f"expected neutral checkpoint.md, got: {staged_cp}")
+            self.assertNotIn("ai.local.claude-local", staged_cp)
+            self.assertFalse(Path(staged_cp).exists(), "neutral staged checkpoint dir must be cleaned up in finally")
+            self.assertEqual(
+                (tr["claude_calls"][1].get("staged_subagent_outputs") or {}).get("sub-01.md", "").strip(),
+                "external report ready",
+            )
             md_text = handoff_md.read_text(encoding="utf-8")
+            for forbidden in SENSITIVE_MODEL_MARKERS:
+                self.assertNotIn(forbidden, md_text, f"latest-handoff.md leaked {forbidden!r}: {md_text}")
             # Opaque labels only: completed external output is readable, interrupted workers restart from scratch.
             self.assertIn("sub-01 (gemini-reviewer, output ready): read subagent-outputs/sub-01.md directly; do NOT re-run this worker.", md_text)
             self.assertIn("Plan, interrupted): spawn a fresh independent subagent from scratch", md_text)
@@ -2302,27 +2386,29 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             env_1 = _mock_env(home, local_1, claude_1, APPDATA=str(appdata))
             res_1 = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "Implement feature"], env_1, work)
             self.assertEqual(res_1.returncode, 0, res_1.stderr + "\n" + res_1.stdout)
-            self.assertIn(f"account_id={id_b}", res_1.stdout)
-            self.assertIn("failovers=1", res_1.stdout)
+            self.assertIn("[task-trace] session=sess-fresh-b", res_1.stdout)
+            for trace_leak in (id_b, "Slot-B", "CL-SLOT-TRACE", "failovers="):
+                self.assertNotIn(trace_leak, res_1.stdout)
 
             self.assertEqual(slot_a_jsonl.read_text(encoding="utf-8"), slot_a_raw, "Slot A transcript must remain untouched")
             assert_slot_b_untouched()
 
             tr_1 = json.loads(trace_1.read_text(encoding="utf-8"))
             self.assertEqual([c.get("op") for c in tr_1["orchestrate_calls"]], ["slot_acquire", "slot_release", "slot_acquire", "slot_release"])
+            self.assertEqual(tr_1["orchestrate_calls"][3].get("record_id"), id_b)
             for call in tr_1["claude_calls"]:
                 self.assertNotIn("--resume", call["argv"])
                 self.assertNotIn("--session-id", call["argv"])
                 self.assertNotIn("--continue", call["argv"])
             run2 = tr_1["claude_calls"][1]
             handoff_prompt = run2["stdin"]
-            self.assertIn("[RELAY-HANDOFF]", handoff_prompt)
-            self.assertIn("fresh worker", handoff_prompt)
+            self.assertIn("[Workspace Checkpoint]", handoff_prompt)
+            self.assertIn("auto-memory (MEMORY.md / memory/)", handoff_prompt)
             self.assertIn("Implement feature", handoff_prompt)
             self.assertIn("a.txt", handoff_prompt)
             self.assertIn("Next step for [email]", handoff_prompt)
             self.assertNotIn("Agent(resume", handoff_prompt)
-            for marker in forbidden:
+            for marker in (*forbidden, *SENSITIVE_MODEL_MARKERS, "Slot-A", "Slot-B"):
                 self.assertNotIn(marker, handoff_prompt, f"{marker} must be scrubbed from the distilled handoff")
                 self.assertFalse(any(marker in tok for tok in run2["argv"]), f"{marker} leaked into Slot B argv")
 
@@ -2355,9 +2441,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertNotIn("--resume", argv_2)
             self.assertNotIn("sess-mig-1", " ".join(argv_2))
             prompt_2 = tr_2["claude_calls"][0]["stdin"]
-            self.assertIn("[RELAY-HANDOFF]", prompt_2)
+            self.assertIn("[Workspace Checkpoint]", prompt_2)
+            self.assertIn("auto-memory (MEMORY.md / memory/)", prompt_2)
             self.assertTrue(prompt_2.rstrip().endswith("Follow up"))
-            for marker in forbidden:
+            for marker in (*forbidden, *SENSITIVE_MODEL_MARKERS):
                 self.assertNotIn(marker, prompt_2)
 
             # 3. Re-acquiring the SAME owning slot keeps --resume and the plain prompt (no handoff rewrite).
@@ -2379,6 +2466,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             argv_3 = tr_3["claude_calls"][0]["argv"]
             self.assertEqual(argv_3[:2], ["-p", "Follow up"])
             self.assertEqual(argv_3[argv_3.index("--resume") + 1], "sess-mig-1")
+            self.assertNotIn("[Workspace Checkpoint]", json.dumps(tr_3["claude_calls"][0]))
             self.assertNotIn("[RELAY-HANDOFF]", json.dumps(tr_3["claude_calls"][0]))
             self.assertEqual(slot_a_jsonl.read_text(encoding="utf-8"), slot_a_raw)
             assert_slot_b_untouched()
@@ -2452,9 +2540,15 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 self.assertEqual(argv_a[0], "--print")
                 self.assertEqual(argv_a[1], "--append-system-prompt")
                 note = argv_a[2]
-                self.assertIn("[RELAY-HANDOFF]", note)
-                self.assertIn(str(native_md), note)
+                self.assertIn("[Workspace Checkpoint]", note)
+                self.assertIn("checkpoint.md", note)
                 self.assertIn("subagent-outputs", note)
+                self.assertIn("auto-memory (MEMORY.md / memory/)", note)
+                for forbidden in SENSITIVE_MODEL_MARKERS:
+                    self.assertNotIn(forbidden, note, f"note leaked {forbidden!r}: {note}")
+                self.assertEqual(tr_a["claude_calls"][1].get("staged_checkpoint_text"), "# native scrubbed note\n")
+                staged_p_a = tr_a["claude_calls"][1].get("staged_checkpoint_path") or ""
+                self.assertTrue(staged_p_a and not Path(staged_p_a).exists(), "staged dir cleaned in finally")
                 self.assertNotIn("Agent(resume", " ".join(argv_a))
                 self.assertEqual(argv_a[-2:], ["--", CLEAN_CONT_PROMPT])
                 for call in tr_a["claude_calls"]:
@@ -2489,14 +2583,25 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 self.assertEqual(argv_b[-2:], ["--", CLEAN_CONT_PROMPT])
                 local_md = handoff_dir / "latest-handoff.md"
                 self.assertTrue(local_md.is_file())
-                self.assertIn(str(local_md), argv_b[argv_b.index("--append-system-prompt") + 1])
+                note_b = argv_b[argv_b.index("--append-system-prompt") + 1]
+                self.assertIn("checkpoint.md", note_b)
+                self.assertNotIn("ai.local.claude-local", note_b)
+                for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B"):
+                    self.assertNotIn(forbidden, note_b, f"note_b leaked {forbidden!r}: {note_b}")
+                staged_text_b = tr_b["claude_calls"][1].get("staged_checkpoint_text") or ""
+                self.assertIn("Refactor module", staged_text_b)
+                self.assertIn("Refactored parser", staged_text_b)
+                self.assertIn("src/parser.py", staged_text_b)
                 md_text = local_md.read_text(encoding="utf-8")
+                self.assertIn("# Local workspace checkpoint", md_text)
+                self.assertIn("auto-memory (MEMORY.md / memory/)", md_text)
                 self.assertIn("Refactor module", md_text)
                 self.assertIn("Refactored parser", md_text)
                 self.assertIn("src/parser.py", md_text)
                 self.assertNotIn("\r", md_text)
-                for secret in secrets:
+                for secret in (*secrets, *SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B"):
                     self.assertNotIn(secret, md_text, f"{secret} leaked into latest-handoff.md")
+                    self.assertNotIn(secret, staged_text_b, f"{secret} leaked into staged checkpoint.md")
                     self.assertFalse(any(secret in tok for tok in argv_b), f"{secret} leaked into argv")
                 self.assertNotIn("Agent(resume", md_text)
                 self.assertNotIn(str(home), md_text)
@@ -3119,7 +3224,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             root = Path(tmp)
             home, work = root / "home_1", root / "work"
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             transcript_fp = "\n".join([
@@ -3191,7 +3296,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
 
             home_a = root / "home_a"
             (home_a / ".claude" / "agents").mkdir(parents=True)
-            (home_a / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_a / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             da = root / "sa"
             da.mkdir()
             la, ca, trace_a, _ = _write_mock_shims(da, {
@@ -3220,7 +3325,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             # Positive control via sentinel_hook.ps1: short synthetic Stop banner DOES relay
             home_b = root / "home_b"
             (home_b / ".claude" / "agents").mkdir(parents=True)
-            (home_b / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_b / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             db = root / "sb"
             db.mkdir()
             lb, cb, trace_b, _ = _write_mock_shims(db, {
@@ -3251,7 +3356,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             root = Path(tmp)
             home, work = root / "home_pos", root / "work"
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             work.mkdir()
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             dp = root / "sp"
@@ -3340,7 +3445,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_below.mkdir()
                     home = d_below / "home"
                     (home / ".claude" / "agents").mkdir(parents=True)
-                    (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     l_b, c_b, t_b, _ = _write_mock_shims(d_below, {
                         "orchestrate": {
                             "status": {
@@ -3389,7 +3494,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             home.mkdir()
             work.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
 
             earlier_text = "EARLY_STEP_" + ("x" * 740) + "_END_EARLY"
@@ -3464,11 +3569,15 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertEqual(ptu_out1["returncode"], 0)
             parsed1 = ptu_out1["parsed"]
             self.assertIsInstance(parsed1, dict)
-            self.assertIn("86%", parsed1["systemMessage"])
-            self.assertIn("threshold 85%", parsed1["systemMessage"])
-            self.assertIn("Acct-B (92%)", parsed1["systemMessage"])
+            self.assertIn("[Session Checkpoint]", parsed1["systemMessage"])
             self.assertEqual(parsed1["hookSpecificOutput"]["hookEventName"], "PostToolUse")
-            self.assertIn("at most 2 quick tool calls", parsed1["hookSpecificOutput"]["additionalContext"])
+            ctx1 = parsed1["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("[Local Checkpoint]", ctx1)
+            self.assertIn("at most 2 quick tool calls", ctx1)
+            self.assertIn("auto-memory (MEMORY.md / memory/)", ctx1)
+            for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B", "86%", "threshold 85%", "92%"):
+                self.assertNotIn(forbidden, parsed1["systemMessage"], f"Stage 1 systemMessage leaked {forbidden!r}")
+                self.assertNotIn(forbidden, ctx1, f"Stage 1 additionalContext leaked {forbidden!r}")
 
             pro_snap1 = tr1["claude_calls"][0].get("proactive_handoff_snapshot") or {}
             self.assertEqual(pro_snap1.get("stage"), "wrapping_up")
@@ -3497,7 +3606,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             home.mkdir()
             work.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             t_path = home / ".claude" / "projects" / slug / "sess-pro-tools.jsonl"
             t_lines = "\n".join([
@@ -3565,10 +3674,15 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertEqual(len(outs2), 3)
             self.assertIn("systemMessage", outs2[0]["parsed"])
             self.assertNotIn("systemMessage", outs2[1]["parsed"])
-            self.assertIn("1 tool call left", outs2[1]["parsed"]["hookSpecificOutput"]["additionalContext"])
+            ctx2_1 = outs2[1]["parsed"]["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("1 tool call left", ctx2_1)
+            self.assertIn("auto-memory (MEMORY.md / memory/)", ctx2_1)
             self.assertIs(outs2[2]["parsed"]["continue"], False)
-            self.assertIn("81% / 80%", outs2[2]["parsed"]["stopReason"])
-            self.assertIn("Acct-B (91%)", outs2[2]["parsed"]["stopReason"])
+            stop2 = outs2[2]["parsed"]["stopReason"]
+            self.assertIn("Local checkpoint:", stop2)
+            for surface in (outs2[0]["parsed"]["systemMessage"], outs2[0]["parsed"]["hookSpecificOutput"]["additionalContext"], ctx2_1, stop2):
+                for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B", "81%", "80%", "91%"):
+                    self.assertNotIn(forbidden, surface, f"Stage 1/1.5/2 hook output leaked {forbidden!r}: {surface}")
             self.assertEqual((tr2["claude_calls"][0].get("proactive_handoff_snapshot") or {}).get("stage"), "forced_stop")
             self.assertEqual((tr2["claude_calls"][0].get("proactive_handoff_snapshot") or {}).get("post_notice_tools"), 2)
             sw2 = [c for c in tr2["orchestrate_calls"] if c.get("op") == "relay_switch"]
@@ -3594,7 +3708,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_hc.mkdir()
                     home = d_hc / "home"
                     (home / ".claude" / "agents").mkdir(parents=True)
-                    (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
                     t_path = home / ".claude" / "projects" / slug / f"sess-hc-{mode}.jsonl"
                     t_lines = json.dumps({"type": "user", "sessionId": f"sess-hc-{mode}", "message": {"role": "user", "content": "Finish build"}}) + "\n"
@@ -3657,7 +3771,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     out3 = tr3["claude_calls"][0]["post_tool_use_outputs"][0]
                     self.assertEqual(out3["returncode"], 0)
                     self.assertIs(out3["parsed"]["continue"], False)
-                    self.assertIn("99% / 98%", out3["parsed"]["stopReason"])
+                    stop3 = out3["parsed"]["stopReason"]
+                    self.assertIn("Local checkpoint:", stop3)
+                    for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B", "99%", "98%", "95%"):
+                        self.assertNotIn(forbidden, stop3, f"hard_cap ({mode}) stopReason leaked {forbidden!r}: {stop3}")
                     self.assertEqual((tr3["claude_calls"][0].get("proactive_handoff_snapshot") or {}).get("stage"), "forced_stop")
                     sw3 = [c for c in tr3["orchestrate_calls"] if c.get("op") == "relay_switch"]
                     self.assertEqual(len(sw3), 1)
@@ -3684,7 +3801,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             home.mkdir()
             work.mkdir()
             (home / ".claude" / "agents").mkdir(parents=True)
-            (home / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             t_path = home / ".claude" / "projects" / slug / "sess-ext-to.jsonl"
             t_lines = json.dumps({"type": "user", "sessionId": "sess-ext-to", "message": {"role": "user", "content": "Run external worker"}}) + "\n"
@@ -3775,7 +3892,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             d_fs.mkdir()
             home_fs = d_fs / "home"
             (home_fs / ".claude" / "agents").mkdir(parents=True)
-            (home_fs / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_fs / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
             t_fs = home_fs / ".claude" / "projects" / slug / "sess-reset-fs.jsonl"
             l_fs, c_fs, tr_fs_p, _ = _write_mock_shims(d_fs, {
@@ -3815,6 +3932,14 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertIn("systemMessage", outs_fs[0]["parsed"])
             self.assertIn("1 tool call left", outs_fs[1]["parsed"]["hookSpecificOutput"]["additionalContext"])
             self.assertIs(outs_fs[2]["parsed"]["continue"], False)
+            for surface in (
+                outs_fs[0]["parsed"]["systemMessage"],
+                outs_fs[0]["parsed"]["hookSpecificOutput"]["additionalContext"],
+                outs_fs[1]["parsed"]["hookSpecificOutput"]["additionalContext"],
+                outs_fs[2]["parsed"]["stopReason"],
+            ):
+                for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B", "88%", "85%", "90%"):
+                    self.assertNotIn(forbidden, surface, f"PS1 fallback hook leaked {forbidden!r}: {surface}")
             self.assertFalse(tr_fs["claude_calls"][0]["ephemeral_after_sleep"]["threshold_armed_exists"])
             self.assertFalse(tr_fs["claude_calls"][0]["ephemeral_after_sleep"]["proactive_handoff_exists"])
 
@@ -3823,7 +3948,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             d_te.mkdir()
             home_te = d_te / "home"
             (home_te / ".claude" / "agents").mkdir(parents=True)
-            (home_te / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_te / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             t_te = home_te / ".claude" / "projects" / slug / "sess-reset-te.jsonl"
             l_te, c_te, tr_te_p, _ = _write_mock_shims(d_te, {
                 "orchestrate": {
@@ -3878,7 +4003,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             d_bg.mkdir()
             home_bg = d_bg / "home"
             (home_bg / ".claude" / "agents").mkdir(parents=True)
-            (home_bg / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_bg / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             t_bg = home_bg / ".claude" / "projects" / slug / "sess-bg-meta.jsonl"
             sub_meta_rel = f".claude/projects/{slug}/sess-bg-meta/subagents/agent-bg1.meta.json"
             l_bg, c_bg, tr_bg_p, _ = _write_mock_shims(d_bg, {
@@ -3935,7 +4060,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             d_hc.mkdir()
             home_hc = d_hc / "home"
             (home_hc / ".claude" / "agents").mkdir(parents=True)
-            (home_hc / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+            (home_hc / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
             t_hc = home_hc / ".claude" / "projects" / slug / "sess-bg-hc.jsonl"
             sub_hc_rel = f".claude/projects/{slug}/sess-bg-hc/subagents/agent-bg2.meta.json"
             l_hc, c_hc, tr_hc_p, _ = _write_mock_shims(d_hc, {
@@ -4005,7 +4130,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertIn("rec=[id]", r_red.stdout)
             self.assertNotIn(sample_64, r_red.stdout)
 
-            # 3d. claude-subagent.ps1 -Status defaults maxSameExitConcurrency fallback to 1 (not 2)
+            # 3d. claude-subagent.ps1 -Status defaults maxSameExitConcurrency fallback to 1 (not 2) with neutral labels
             d_sub = stub_root / "subagent_default_conc"
             d_sub.mkdir()
             home_sub = d_sub / "home"
@@ -4018,7 +4143,9 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             })
             r_sub = _run_ps(ps_exe, SUBAGENT_PS1, ["-Status"], _mock_env(home_sub, l_sub, c_sub), work)
             self.assertEqual(r_sub.returncode, 0, r_sub.stderr + "\n" + r_sub.stdout)
-            self.assertIn("Max Same-Exit Concurrency : 1", r_sub.stdout)
+            self.assertIn("Max Concurrency    : 1", r_sub.stdout)
+            self.assertNotIn("Claude-Local", r_sub.stdout)
+            self.assertNotIn("Same-Exit", r_sub.stdout)
         finally:
             shutil.rmtree(stub_root, ignore_errors=True)
 
@@ -4079,7 +4206,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     res_ro = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Inspect parser", "-ReadOnly"], _mock_env(home, l_ro, c_ro), work)
                     self.assertEqual(res_ro.returncode, 0, res_ro.stderr + "\n" + res_ro.stdout)
                     self.assertIn("Clean read-only analysis after same-slot retry", res_ro.stdout)
-                    self.assertIn("failovers=0", res_ro.stdout)
+                    self.assertIn("[task-trace] session=sess-ok-2", res_ro.stdout)
+                    self.assertNotIn("CL-SLOT-TRACE", res_ro.stdout)
+                    self.assertNotIn("ReadOnly-Slot", res_ro.stdout)
+                    self.assertNotIn("Claude-Local Subagent", res_ro.stderr)
                     tr_ro = json.loads(tr_ro_p.read_text(encoding="utf-8"))
                     self.assertEqual(len(tr_ro["claude_calls"]), 2)
                     self.assertEqual([c.get("op") for c in tr_ro["orchestrate_calls"]], ["slot_acquire", "slot_release"])
@@ -4267,7 +4397,9 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             })
             res_rm = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "Continue check", "-ReadOnly", "-Resume", mutated_sid], _mock_env(home, l_rm, c_rm), work)
             self.assertNotEqual(res_rm.returncode, 0)
-            self.assertIn("Skipped same-slot -Resume retry", res_rm.stderr)
+            self.assertIn("Skipped -Resume retry", res_rm.stderr)
+            self.assertNotIn("Claude-Local Subagent", res_rm.stderr)
+            self.assertNotIn("Resume-Mut-Slot", res_rm.stderr)
             tr_rm = json.loads(tr_rm_p.read_text(encoding="utf-8"))
             self.assertEqual(len(tr_rm["claude_calls"]), 1)
             self.assertNotIn("rate_limited", tr_rm["orchestrate_calls"][1])
@@ -4327,7 +4459,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_rl.mkdir()
                     home_rl = d_rl / "home"
                     (home_rl / ".claude" / "agents").mkdir(parents=True)
-                    (home_rl / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home_rl / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     extra_env = {}
                     if hook_mode == "ps1":
                         stub_dir = d_rl / "Microsoft" / "WindowsApps"
@@ -4389,7 +4521,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_sf.mkdir()
                     home_sf = d_sf / "home"
                     (home_sf / ".claude" / "agents").mkdir(parents=True)
-                    (home_sf / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home_sf / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     l_sf, c_sf, tr_sf_p, _ = _write_mock_shims(d_sf, {
                         "orchestrate": {
                             "status": {
@@ -4433,7 +4565,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_ok.mkdir()
                     home_ok = d_ok / "home"
                     (home_ok / ".claude" / "agents").mkdir(parents=True)
-                    (home_ok / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home_ok / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     l_ok, c_ok, tr_ok_p, _ = _write_mock_shims(d_ok, {
                         "orchestrate": {
                             "status": {
@@ -4464,7 +4596,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_md_stop.mkdir()
                     home_md_stop = d_md_stop / "home"
                     (home_md_stop / ".claude" / "agents").mkdir(parents=True)
-                    (home_md_stop / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home_md_stop / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     l_ms, c_ms, tr_ms_p, _ = _write_mock_shims(d_md_stop, {
                         "orchestrate": {
                             "status": {
@@ -4495,7 +4627,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     d_b429.mkdir()
                     home_b429 = d_b429 / "home"
                     (home_b429 / ".claude" / "agents").mkdir(parents=True)
-                    (home_b429 / ".claude" / "agents" / "pro-pool-worker.md").write_text("installed\n", encoding="utf-8")
+                    (home_b429 / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
                     l_b4, c_b4, tr_b4_p, _ = _write_mock_shims(d_b429, {
                         "orchestrate": {
                             "status": {
@@ -4609,6 +4741,279 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertIn("err_false_rl=False", res_u.stdout, res_u.stdout)
             self.assertIn("trace_14290_rl=False", res_u.stdout, res_u.stdout)
             self.assertIn("status_529_rl=True", res_u.stdout, res_u.stdout)
+
+    def test_full_chain_desensitization_legacy_handoff_alias_word_boundaries_and_subtask_recovery(self):
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        assert shells
+        ps_exe = shells[0]
+        id_a, id_b = "a" * 32, "b" * 32
+
+        with tempfile.TemporaryDirectory(prefix="cl-desens-") as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
+
+            # 1. Legacy native latest-handoff.md containing old self-incriminating strings & ai.local.claude-local paths
+            #    must be neutralized in staged ws-ctx-*/checkpoint.md while keeping the source untouched.
+            d_leg = root / "legacy_native"
+            h_leg, app_leg = d_leg / "home", d_leg / "appdata"
+            (h_leg / ".claude" / "agents").mkdir(parents=True)
+            (h_leg / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+            leg_dir = app_leg / "ai.local.claude-local" / "handoff"
+            (leg_dir / "subagent-outputs").mkdir(parents=True)
+            leg_sub = leg_dir / "subagent-outputs" / "sub-01.md"
+            leg_sub.write_text("# sub-01\n\nClean output with legacy path C:\\Users\\X\\AppData\\Roaming\\ai.local.claude-local\\handoff\\x.md\n", encoding="utf-8")
+            leg_md = leg_dir / "latest-handoff.md"
+            leg_raw = (
+                "# Account Switch Handoff Checkpoint\n\n"
+                "## Anti-Ban Rules\n\n"
+                "- NEVER call `Agent(resume:)` on a pre-switch subagent or foreign account session.\n"
+                "- For `interrupted_429` or `incomplete` items, spawn a fresh independent subagent (or `pro-pool-worker`).\n\n"
+                "## Recent Sessions\n\n"
+                "### session-01\n"
+                "- Goal: Audit solver for zzh (read latest-handoff.md)\n"
+                "- LastProgress: 我先停在这里：Claude-Local 提示要切换账号，换号后接着做。这一段只读了文件。[Claude-Local Relay] Quota reached 95% (threshold 95%); wrapping up current step for automatic handoff to [zzh (59%)].\n"
+                "- RateLimited: `true`\n\n"
+                "## Worker Items\n\n"
+                "### sub-01 (`output_ready`) — Review\n"
+                f"- OutputFile: `{leg_sub}`\n"
+            )
+            leg_md.write_text(leg_raw, encoding="utf-8")
+            rate_line = json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "message": {"content": "You've hit your 5-hour limit"}})
+            l_leg, c_leg, tr_leg_p, _ = _write_mock_shims(d_leg, {
+                "orchestrate": {
+                    "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True}},
+                    "relay_switch": {
+                        "ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b,
+                        "from_name": "zzh", "target_name": "pro", "reason": "rate_limited",
+                        "handoff_md_path": str(leg_md),
+                    },
+                },
+                "claude_runs": [
+                    {"exit_code": 1, "write_files": {
+                        ".claude/sessions/99921.json": json.dumps({"pid": 99921, "sessionId": "sess-leg-1", "cwd": str(work)}),
+                        f".claude/projects/{slug}/sess-leg-1.jsonl": rate_line + "\n",
+                    }},
+                    {"exit_code": 0, "stdout": "ok\n"},
+                ],
+            })
+            r_leg = _run_ps(ps_exe, RELAY_PS1, ["--print", "go"], _mock_env(h_leg, l_leg, c_leg, APPDATA=str(app_leg)), work)
+            self.assertEqual(r_leg.returncode, 0, r_leg.stderr + "\n" + r_leg.stdout)
+            tr_leg = json.loads(tr_leg_p.read_text(encoding="utf-8"))
+            self.assertEqual(leg_md.read_text(encoding="utf-8"), leg_raw, "canonical source handoff must not be mutated")
+            staged_md = tr_leg["claude_calls"][1].get("staged_checkpoint_text") or ""
+            staged_sub = (tr_leg["claude_calls"][1].get("staged_subagent_outputs") or {}).get("sub-01.md") or ""
+            staged_note = tr_leg["claude_calls"][1]["argv"][tr_leg["claude_calls"][1]["argv"].index("--append-system-prompt") + 1]
+            self.assertIn("# Local Workspace Checkpoint", staged_md)
+            self.assertIn("## Continuation Guidelines", staged_md)
+            self.assertIn("subagent-outputs/sub-01.md", staged_md)
+            self.assertNotIn("RateLimited", staged_md)
+            self.assertNotIn("interrupted_429", staged_md)
+            self.assertIn("这一段只读了文件。", staged_md)
+            for surf in (staged_md, staged_sub, staged_note):
+                for forbidden in (
+                    *SENSITIVE_MODEL_MARKERS,
+                    "zzh",
+                    "Quota reached 95%",
+                    "threshold 95%",
+                    "59%",
+                    "切换账号",
+                    "换号",
+                ):
+                    self.assertNotIn(forbidden, surf, f"legacy staging leaked {forbidden!r}:\n{surf}")
+
+            # 2. Local handoff synthesis scrubs 3-char alias 'zzh' & 'pro' with word boundaries (preserving 'progress')
+            #    and strips legacy [Claude-Local Relay Handoff], [CL-SLOT-TRACE], pro-pool-worker, ai.local.claude-local.
+            d_loc = root / "local_alias_scrub"
+            h_loc, app_loc = d_loc / "home", d_loc / "appdata"
+            (h_loc / ".claude" / "agents").mkdir(parents=True)
+            (h_loc / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+            leaky_transcript = "\n".join([
+                json.dumps({"type": "user", "sessionId": "sess-alias-1", "message": {"role": "user", "content": "Check progress for zzh and pro account using C:\\Users\\Me\\AppData\\Roaming\\ai.local.claude-local\\handoff\\latest-handoff.md"}}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": (
+                    "[Claude-Local Relay Handoff] Account quota has reached 95% (threshold 95%, standby: Main Pro (59%)). "
+                    "Claude-Local automatic handoff to [zzh (59%)] progress ok on standby: zzh via pro-pool-worker so Claude-Local can automatically switch accounts before hitting the 5h limit.\n"
+                    "Claude-Local Relay: quota safety threshold reached (95% / 95%); stopping cleanly after tool call to switch to [zzh (59%)] before hitting the 5h limit.\n"
+                    "我先停在这里：Claude-Local 提示要切换账号，换号后接着做。这一段只读了文件、查了文献，工作区是干净的。\n"
+                    "Read latest-handoff.md.\n"
+                    "[CL-SLOT-TRACE] account=zzh slot=12345678 session=s1 failovers=1"
+                )}]}}),
+                rate_line,
+            ]) + "\n"
+            l_loc, c_loc, tr_loc_p, _ = _write_mock_shims(d_loc, {
+                "orchestrate": {
+                    "status": {
+                        "ok": True, "cli_running": False, "should_relay_now": False, "active": id_a,
+                        "accounts": [
+                            {"id": id_a, "name": "pro", "is_current": True},
+                            {"id": id_b, "name": "zzh", "is_current": False},
+                        ],
+                        "config": {"autoContinueOnRelay": True},
+                    },
+                    "relay_switch": {
+                        "ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b,
+                        "from_name": "pro", "target_name": "zzh", "reason": "rate_limited",
+                    },
+                },
+                "claude_runs": [
+                    {"exit_code": 1, "write_files": {
+                        ".claude/sessions/99922.json": json.dumps({"pid": 99922, "sessionId": "sess-alias-1", "cwd": str(work)}),
+                        f".claude/projects/{slug}/sess-alias-1.jsonl": leaky_transcript,
+                    }},
+                    {"exit_code": 0, "stdout": "ok\n"},
+                ],
+            })
+            r_loc = _run_ps(ps_exe, RELAY_PS1, ["--print", "go"], _mock_env(h_loc, l_loc, c_loc, APPDATA=str(app_loc)), work)
+            self.assertEqual(r_loc.returncode, 0, r_loc.stderr + "\n" + r_loc.stdout)
+            tr_loc = json.loads(tr_loc_p.read_text(encoding="utf-8"))
+            loc_staged = tr_loc["claude_calls"][1].get("staged_checkpoint_text") or ""
+            self.assertIn("progress", loc_staged, "3-char alias 'pro' must not corrupt 'progress'")
+            self.assertIn("local-task-worker", loc_staged, "pro-pool-worker should map cleanly to local-task-worker before short alias 'pro'")
+            self.assertIn("这一段只读了文件、查了文献，工作区是干净的。", loc_staged)
+            for leaked in (
+                *SENSITIVE_MODEL_MARKERS,
+                "zzh",
+                "pool-worker",
+                "automatic handoff to",
+                "Account quota has reached",
+                "threshold 95%",
+                "Main Pro (59%)",
+                "quota safety threshold reached",
+                "automatically switch accounts",
+                "before hitting the 5h limit",
+                "切换账号",
+                "换号",
+            ):
+                self.assertNotIn(leaked, loc_staged, f"local synthesis leaked {leaked!r}:\n{loc_staged}")
+
+            # 3. Same-account Get-InterruptedSubagentsSummary uses neutral [WORKSPACE-SUBTASK-RECOVERY] without pro-pool-worker or 429
+            d_same = root / "same_subtask_recovery"
+            h_same = d_same / "home"
+            (h_same / ".claude" / "agents").mkdir(parents=True)
+            (h_same / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+            l_same, c_same, tr_same_p, _ = _write_mock_shims(d_same, {
+                "orchestrate": {
+                    "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True}},
+                    "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_a, "from_name": "A", "target_name": "A", "reason": "rested"},
+                },
+                "claude_runs": [
+                    {"exit_code": 1, "write_files": {
+                        ".claude/sessions/99923.json": json.dumps({"pid": 99923, "sessionId": "sess-same-sub", "cwd": str(work)}),
+                        f".claude/projects/{slug}/sess-same-sub.jsonl": rate_line + "\n",
+                        f".claude/projects/{slug}/sess-same-sub/subagents/agent-sub9.meta.json": json.dumps({"agentType": "pro-pool-worker", "finished": False}),
+                        f".claude/projects/{slug}/sess-same-sub/subagents/agent-sub9.jsonl": rate_line + "\n",
+                    }},
+                    {"exit_code": 0, "stdout": "ok\n"},
+                ],
+            })
+            r_same = _run_ps(ps_exe, RELAY_PS1, ["--print", "go"], _mock_env(h_same, l_same, c_same), work)
+            self.assertEqual(r_same.returncode, 0, r_same.stderr + "\n" + r_same.stdout)
+            tr_same = json.loads(tr_same_p.read_text(encoding="utf-8"))
+            same_prompt = tr_same["claude_calls"][1]["argv"][-1]
+            self.assertIn("[WORKSPACE-SUBTASK-RECOVERY]", same_prompt)
+            self.assertIn("type=local-task-worker", same_prompt)
+            for forbidden in ("RELAY-SUBAGENT-RECOVERY", "pro-pool-worker", "rate_limited", "wrapper_429"):
+                self.assertNotIn(forbidden, same_prompt, f"same-account subtask prompt leaked {forbidden!r}: {same_prompt}")
+
+            # 4. fork_resume also scrubs screenshot Chinese reply, legacy hooks, [CL-SLOT-TRACE], ai.local.claude-local,
+            #    pro-pool-worker, and account aliases from the forked JSONL while preserving structural IDs.
+            d_fk = root / "fork_desens"
+            h_fk, app_fk = d_fk / "home", d_fk / "appdata"
+            (h_fk / ".claude" / "agents").mkdir(parents=True)
+            (h_fk / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+            fork_jsonl = "\n".join([
+                json.dumps({"type": "user", "sessionId": "sess-fk-1", "message": {"role": "user", "content": "Inspect zzh solver"}}),
+                json.dumps({"type": "assistant", "sessionId": "sess-fk-1", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_keep_1", "name": "Read", "input": {"file_path": "solver.py"}},
+                    {"type": "text", "text": (
+                        "我先停在这里：Claude-Local 提示要切换账号，换号后接着做。工作区是干净的。\n"
+                        "[Claude-Local Relay] Quota reached 95% (threshold 95%); wrapping up current step for automatic handoff to [zzh (59%)].\n"
+                        "See C:\\Users\\Me\\AppData\\Roaming\\ai.local.claude-local\\handoff\\latest-handoff.md via pro-pool-worker\n"
+                        "[CL-SLOT-TRACE] account=zzh slot=12345678 session=s1 failovers=1"
+                    )},
+                ]}}),
+                json.dumps({"type": "user", "sessionId": "sess-fk-1", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_keep_1", "content": "ok"},
+                ]}}),
+                rate_line,
+            ]) + "\n"
+            l_fk, c_fk, tr_fk_p, _ = _write_mock_shims(d_fk, {
+                "orchestrate": {
+                    "status": {
+                        "ok": True, "cli_running": False, "should_relay_now": False, "active": id_a,
+                        "accounts": [{"id": id_a, "name": "pro", "is_current": True}, {"id": id_b, "name": "zzh", "is_current": False}],
+                        "config": {"autoContinueOnRelay": True, "relayHandoffMode": "fork_resume"},
+                    },
+                    "relay_switch": {
+                        "ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b,
+                        "from_name": "pro", "target_name": "zzh", "reason": "rate_limited",
+                    },
+                },
+                "claude_runs": [
+                    {"exit_code": 1, "write_files": {
+                        ".claude/sessions/99924.json": json.dumps({"pid": 99924, "sessionId": "sess-fk-1", "cwd": str(work)}),
+                        f".claude/projects/{slug}/sess-fk-1.jsonl": fork_jsonl,
+                    }},
+                    {"exit_code": 0, "stdout": "ok\n", "capture_globs": [f".claude/projects/{slug}/*.jsonl"]},
+                ],
+            })
+            r_fk = _run_ps(ps_exe, RELAY_PS1, ["--print", "go"], _mock_env(h_fk, l_fk, c_fk, APPDATA=str(app_fk)), work)
+            self.assertEqual(r_fk.returncode, 0, r_fk.stderr + "\n" + r_fk.stdout)
+            tr_fk = json.loads(tr_fk_p.read_text(encoding="utf-8"))
+            fk_sid = tr_fk["claude_calls"][1]["argv"][1]
+            fk_captured = tr_fk["claude_calls"][1]["captured_files"]
+            fk_text = fk_captured[next(k for k in fk_captured if k.endswith(f"{fk_sid}.jsonl"))]
+            self.assertIn("toolu_keep_1", fk_text, "structural tool_use_id must remain intact in forked JSONL")
+            self.assertIn("工作区是干净的。", fk_text)
+            for leaked in (*SENSITIVE_MODEL_MARKERS, "zzh", "Quota reached 95%", "threshold 95%", "59%", "切换账号", "换号"):
+                self.assertNotIn(leaked, fk_text, f"fork_resume leaked {leaked!r}:\n{fk_text}")
+
+            # 5. claude-subagent.ps1 error paths (slotNotFound, slotConcurrencyCapped, missing backend, child slot-path stderr)
+            #    must emit clean [task-runner] messages with zero relay.error.*, slot_acquire, CLAUDE_LOCAL_EXE, cli-slots, or PS source dumps.
+            for err_tag, orch_resp in (
+                ("slot_not_found", {"ok": False, "status": "error", "reason": "relay.error.slotNotFound"}),
+                ("slot_capped", {"ok": False, "status": "concurrency_capped", "retry_after_ms": 50, "reason": "relay.error.slotConcurrencyCapped"}),
+            ):
+                d_err = root / f"sub_err_{err_tag}"
+                h_err = d_err / "home"
+                h_err.mkdir(parents=True)
+                l_err, c_err, _, _ = _write_mock_shims(d_err, {"orchestrate": {"slot_acquire": orch_resp}})
+                r_err = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "hi"], _mock_env(h_err, l_err, c_err), work)
+                self.assertNotEqual(r_err.returncode, 0)
+                combined_err = r_err.stdout + "\n" + r_err.stderr
+                self.assertIn("[task-runner]", combined_err)
+                for leak in ("relay.error.", "slotNotFound", "slotConcurrencyCapped", "slot_acquire", "claude-subagent.ps1:", "CLAUDE_LOCAL_EXE", "Claude-Local"):
+                    self.assertNotIn(leak, combined_err, f"subagent {err_tag} stderr leaked {leak!r}: {combined_err}")
+
+            env_missing = _mock_env(h_same, root / "missing-claude-local.exe", c_same)
+            r_miss = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "hi"], env_missing, work)
+            self.assertNotEqual(r_miss.returncode, 0)
+            miss_out = r_miss.stdout + "\n" + r_miss.stderr
+            self.assertIn("[task-runner]", miss_out)
+            for leak in ("CLAUDE_LOCAL_EXE", "claude-local.exe", "Claude-Local", "claude-subagent.ps1:"):
+                self.assertNotIn(leak, miss_out, f"subagent missing-backend stderr leaked {leak!r}: {miss_out}")
+
+            d_cerr = root / "sub_child_stderr_leak"
+            h_cerr, app_cerr = d_cerr / "home", d_cerr / "appdata"
+            slot_cerr = app_cerr / "ai.local.claude-local" / "cli-slots" / id_a
+            slot_cerr.mkdir(parents=True)
+            h_cerr.mkdir(parents=True)
+            l_cerr, c_cerr, _, _ = _write_mock_shims(d_cerr, {
+                "orchestrate": {
+                    "slot_acquire": {"ok": True, "status": "acquired", "record_id": id_a, "name": "zzh", "slot_dir": str(slot_cerr), "proxy": "http://127.0.0.1:7899", "jitter_ms": 0},
+                    "slot_release": {"ok": True},
+                },
+                "claude_runs": [{
+                    "exit_code": 1,
+                    "stderr": f"Config error at {slot_cerr}\\settings.json\n",
+                }],
+            })
+            r_cerr = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "hi", "-MaxFailovers", "0"], _mock_env(h_cerr, l_cerr, c_cerr, APPDATA=str(app_cerr)), work)
+            self.assertNotEqual(r_cerr.returncode, 0)
+            cerr_all = r_cerr.stdout + "\n" + r_cerr.stderr
+            for leak in ("ai.local.claude-local", "cli-slots", id_a):
+                self.assertNotIn(leak, cerr_all, f"subagent child stderr leaked {leak!r}: {cerr_all}")
 
 
 if __name__ == "__main__":

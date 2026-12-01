@@ -2090,6 +2090,32 @@ html[data-window-hidden="true"] *::after {
   gap: 5px;
   flex-wrap: wrap;
 }
+.identity-resets-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.identity-resets-count-input {
+  height: 26px;
+  width: 68px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--background);
+  color: var(--foreground);
+  font: 500 12px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.identity-resets-count-input:focus-visible {
+  outline: 2px solid var(--local-accent);
+  outline-offset: 1px;
+}
+.identity-resets-sublabel {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
 .identity-plan-calibration-hint {
   margin: 2px 0 0;
   font-size: 11px;
@@ -2572,6 +2598,9 @@ html[data-window-hidden="true"] *::after {
   line-height: 1.6;
 }
 .quota-details-feedback {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   margin: 0;
   padding: 9px 12px;
   border: 1px solid var(--identity-border);
@@ -2579,6 +2608,7 @@ html[data-window-hidden="true"] *::after {
   font-size: 12px;
   line-height: 1.5;
   background: var(--muted);
+  box-shadow: 0 -4px 12px color-mix(in srgb, var(--background) 85%, transparent);
 }
 .quota-details-footnote {
   margin: 0;

@@ -7,7 +7,9 @@
 import {
   classifyBrowserExitIsp,
   effectiveBrowserTarget,
+  matchesBrowserEngineVersion,
   matchesDevice,
+  windowsUaPlatformVersion,
   type BrowserContext,
   type CrossContextCellStatus,
   type CrossContextEvaluation,
@@ -782,9 +784,10 @@ export function verifyBrowser(
   add('page.languages','语言列表纯净度',report.languages.join(', '),targetIsZh?`${language} 序列`:`仅 ${language} 系`,report.languages.length>0&&!leakedZh&&report.languages[0]===language);
   add('machine.language','本机首选语言',first,language,first&&language?first===language||first.startsWith(language+'-')||(config.follow_machine&&first==='en'&&language==='en-US'):null);
   add('machine.locale','本机区域',machine.locale,region?.country,region&&machine.locale_country?machine.locale_country===region.country:null);
-  add('device.platform','设备平台 / 版本',`${report.platform} / ${report.platform_version||'—'}`,`${machine.platform} / ${machine.version}`,matchesDevice({...machine,cores:report.cores},report));
+  const expectedPlatformVer=machine.platform==='windows'?(windowsUaPlatformVersion(machine.version)||machine.version):machine.version;
+  add('device.platform','设备平台 / 版本',`${report.platform} / ${report.platform_version||'—'}`,`${machine.platform} / ${expectedPlatformVer}`,matchesDevice({...machine,cores:report.cores},report));
   add('device.cores','逻辑 CPU',report.cores,machine.cores,report.cores>0&&report.cores===machine.cores);
-  add('browser.version','浏览器实际版本',report.browser_version,context.engine_version,!!report.browser_version&&report.browser_version===context.engine_version);
+  add('browser.version','浏览器实际版本',report.browser_version,context.engine_version,matchesBrowserEngineVersion(report.browser_version,context.engine_version));
   add('page.geolocation','网页定位权限',report.geolocation,'denied',report.geolocation==='denied');
   add('machine.location','本机定位',machine.location_enabled==null?'尚未核验':machine.location_enabled?'开启':'关闭','关闭',machine.location_enabled==null?null:machine.location_enabled===false);
   add('probe.webrtc','WebRTC 本地候选',current?report.webrtc_detail:undefined,'无非本地候选',observed(report.webrtc_ok));

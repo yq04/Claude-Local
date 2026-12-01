@@ -946,7 +946,7 @@ export const cases: E2ECase[] = [
     id: 'T4-SCEN-06',
     tier: 4,
     features: ['E2E-07', 'E2E-09', 'E2E-12'],
-    title: '伴生浏览器反检测与 MV3 桥接闭环：native_graphics=false -> browser-start 一致 -> MV3 同步 -> 回环拒绝伪造请求',
+    title: '伴生浏览器反检测与 MV3 桥接闭环：native_graphics=true -> browser-start 一致 -> MV3 同步 -> 回环拒绝伪造请求',
     async run(ctx) {
       const { randomBytes } = await import('node:crypto');
       const sb = await ctx.createSandbox('t4-scen-06');
@@ -973,7 +973,7 @@ export const cases: E2ECase[] = [
       sb.registerCleanup(() => proxy.close());
       netSuite.bindToProxy(proxy, 'tls_terminate');
 
-      // Stage 1: native_graphics=false browser-start cross-context check under production CSP
+      // Stage 1: native_graphics=true browser-start cross-context check under production CSP
       const startRes = await runBrowserStartInPinnedChrome({
         repoRoot: ctx.repoRoot,
         sb,
@@ -988,10 +988,10 @@ export const cases: E2ECase[] = [
       assert.equal(startRes.crossContextBlocking, false);
       assert.equal(startRes.pageErrors.length, 0);
 
-      // Stage 2: Verify BrowseClaudeAi disables extension while native_graphics defaults to false
+      // Stage 2: Verify BrowseClaudeAi disables extension while native_graphics defaults to true
       const cfgRs = stripRustCommentsAndTests(readRepoText(ctx.repoRoot, 'src-tauri/src/browser/config.rs'));
       const defaultImpl = extractRustBlock(cfgRs, /impl\s+Default\s+for\s+Config\b/);
-      assert.equal(/native_graphics:\s*false/.test(defaultImpl), true);
+      assert.equal(/native_graphics:\s*true/.test(defaultImpl), true);
       assert.equal(extractRustFnBody(cfgRs, 'for_purpose').includes('matches!(purpose, LaunchPurpose::QuotaSync)'), true);
 
       // Stage 3: On-demand MV3 extension sync -> clean URL, reload + cross-tab replay guard, cedar_ember + stripped KYC

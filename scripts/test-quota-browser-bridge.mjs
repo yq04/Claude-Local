@@ -252,7 +252,144 @@ try{
   assert.deepEqual(httpErrPair,{ok:false});
   assert.equal(httpErrHits,1,'HTTP 5xx response must not be retried');
 
-  console.log('Synthetic MV3 quota bridge passed: duplicate pairing rejected, bounded network retry verified, and filtered snapshot delivered once.');
+  // SPA rewrite check 1: /settings/usage -> /new#settings/usage mid-flight (claim on /settings/usage, match & deliver on /new#settings/usage)
+  const spaNonce='4444555566667777888899990000aaaabbbbccccddddeeee';
+  const spaResult=await workers.evaluate(async({nonce,port,quotaIdentity,account,email,organization})=>{
+    const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
+    await pair({nonce,quotaIdentity},{id:chrome.runtime.id,frameId:0,tab:{id:14,url:localUrl}});
+    // Ordinary /new chat page (no #settings/usage) must NOT claim the tab task
+    const plainNewClaim=await claimTabTask({},{id:chrome.runtime.id,frameId:0,tab:{id:14,url:'https://claude.ai/new'}});
+    // /new#settings/usage MUST claim, match, and deliver
+    const spaSender={id:chrome.runtime.id,frameId:0,tab:{id:14,url:'https://claude.ai/new#settings/usage'}};
+    const spaClaim=await claimTabTask({},spaSender);
+    const spaMatch=await matchCandidates({kind:'claude-local-quota-candidates',nonce,accountUuids:[account],emails:[email],organizationUuids:[organization]},spaSender);
+    const spaDeliver=await deliver({kind:'claude-local-quota-snapshot',nonce,snapshot:{nonce,account_uuid:account,organization_uuid:organization,usage:{five_hour:{utilization:8,resets_at:'2027-01-01T00:00:00Z'},cedar_ember:{eligible:true,grants:[{resets_left:3,starts_at:'2026-01-01T00:00:00Z',ends_at:'2028-01-01T00:00:00Z',paused:false}]}}}},spaSender);
+    const postDeliverClaim=await claimTabTask({},spaSender);
+    return {plainNewClaim,spaClaim,spaMatch,spaDeliver,postDeliverClaim};
+  },{nonce:spaNonce,port,quotaIdentity,account,email,organization});
+  assert.deepEqual(spaResult.plainNewClaim,{nonce:null},'ordinary /new without #settings/usage must not claim task');
+  assert.deepEqual(spaResult.spaClaim,{nonce:spaNonce},'/new#settings/usage must be able to claim task');
+  assert.deepEqual(spaResult.spaMatch,{matched:{account_uuid:account,organization_uuid:organization}});
+  assert.deepEqual(spaResult.spaDeliver,{ok:true},'deliver on /new#settings/usage must succeed');
+  assert.deepEqual(spaResult.postDeliverClaim,{nonce:null},'tab claim must be consumed after delivery');
+  assert.equal(received.length,4,'SPA-rewritten /new#settings/usage flow must deliver once');
+
+  // SPA rewrite check 2: allowlisted failure delivery must NOT be silently dropped when URL already changed to /new#settings/usage
+  const spaFailNonce='555566667777888899990000aaaabbbbccccddddeeeeffff';
+  const spaFailRes=await workers.evaluate(async({nonce,port,quotaIdentity})=>{
+    const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
+    await pair({nonce,quotaIdentity},{id:chrome.runtime.id,frameId:0,tab:{id:15,url:localUrl}});
+    const claim=await claimTabTask({},{id:chrome.runtime.id,frameId:0,tab:{id:15,url:'https://claude.ai/settings/usage'}});
+    const deliverFail=await deliver({kind:'claude-local-quota-snapshot',nonce,snapshot:{nonce,failure:'web_access_denied'}},{id:chrome.runtime.id,frameId:0,tab:{id:15,url:'https://claude.ai/new#settings/usage'}});
+    return {claim,deliverFail};
+  },{nonce:spaFailNonce,port,quotaIdentity});
+  assert.deepEqual(spaFailRes.claim,{nonce:spaFailNonce});
+  assert.deepEqual(spaFailRes.deliverFail,{ok:true},'allowlisted failure callback on /new#settings/usage must be delivered');
+  assert.equal(received.at(-1).failure,'web_access_denied');
+
+  // Challenge reload non-burn check: claiming on initial load (e.g. Cloudflare challenge) without deliver keeps ticket alive for post-challenge reload
+  const cfNonce='66667777888899990000aaaabbbbccccddddeeeeffff1111';
+  const cfRes=await workers.evaluate(async({nonce,port,quotaIdentity,account,email,organization})=>{
+    const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
+    await pair({nonce,quotaIdentity},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:localUrl}});
+    const firstClaim=await claimTabTask({},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:'https://claude.ai/settings/usage'}});
+    const secondClaim=await claimTabTask({},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:'https://claude.ai/new#settings/usage'}});
+    const matched=await matchCandidates({kind:'claude-local-quota-candidates',nonce,accountUuids:[account],emails:[email],organizationUuids:[organization]},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:'https://claude.ai/new#settings/usage'}});
+    const delivered=await deliver({kind:'claude-local-quota-snapshot',nonce,snapshot:{nonce,account_uuid:account,organization_uuid:organization,usage:{five_hour:{utilization:12,resets_at:'2027-01-01T00:00:00Z'}}}},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:'https://claude.ai/new#settings/usage'}});
+    const thirdClaim=await claimTabTask({},{id:chrome.runtime.id,frameId:0,tab:{id:16,url:'https://claude.ai/new#settings/usage'}});
+    return {firstClaim,secondClaim,matched,delivered,thirdClaim};
+  },{nonce:cfNonce,port,quotaIdentity,account,email,organization});
+  assert.deepEqual(cfRes.firstClaim,{nonce:cfNonce});
+  assert.deepEqual(cfRes.secondClaim,{nonce:cfNonce},'undelivered claim must survive Cloudflare challenge reload');
+  assert.deepEqual(cfRes.delivered,{ok:true});
+  assert.deepEqual(cfRes.thirdClaim,{nonce:null},'post-delivery claim must return null');
+
+  // Regression check 1: Normal claude.ai 200 OK page embedding Cloudflare jsd/main.js MUST NOT swallow Round-1 403 error into 45s timeout.
+  const jsdNonce='7777888899990000aaaabbbbccccddddeeeeffff11112222';
+  const jsdPair=await workers.evaluate(async({nonce,port,quotaIdentity})=>{
+    const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
+    return pair({nonce,quotaIdentity},{id:chrome.runtime.id,frameId:0,tab:{id:17,url:localUrl}});
+  },{nonce:jsdNonce,port,quotaIdentity});
+  assert.deepEqual(jsdPair,{paired:true});
+  let jsdOutbound;
+  await runInNewContext(content,{
+    window:windowObj,
+    document:{
+      title:'New session - Claude',
+      readyState:'complete',
+      getElementById:()=>null,
+      querySelector:sel=>sel.includes('challenge-platform')?{tagName:'SCRIPT'}:null
+    },
+    URL,AbortController,setTimeout,clearTimeout,TextDecoder,
+    location:{href:'https://claude.ai/new#settings/usage',origin:'https://claude.ai',pathname:'/new',search:'',hash:'#settings/usage'},
+    fetch:async ()=>({ok:false,status:403,headers:{get:()=>null}}),
+    chrome:{runtime:{sendMessage:async message=>{
+      const sender={id:workers.url().match(/^chrome-extension:\/\/([^/]+)/)[1],frameId:0,tab:{id:17,url:'https://claude.ai/new#settings/usage'}};
+      if(message.kind==='claude-local-quota-claim')return workers.evaluate(({msg,sender})=>claimTabTask(msg,sender),{msg:message,sender});
+      if(message.kind==='claude-local-quota-snapshot'){
+        jsdOutbound=message;
+        return workers.evaluate(({msg,sender})=>deliver(msg,sender),{msg:message,sender});
+      }
+      return {paired:false};
+    }}},
+    encodeURIComponent
+  });
+  for(let i=0;i<30&&!jsdOutbound;i++)await new Promise(resolveWait=>setTimeout(resolveWait,10));
+  assert.equal(jsdOutbound?.snapshot?.failure,'web_access_denied','passive jsd script on normal claude.ai page must not swallow 403 into deadline_exceeded');
+
+  // Regression check 2: claude.ai v2 /api/account?parts=identity + memberships + ?cedar_ember=1&skip_spend=1 fallback.
+  const v2Nonce='888899990000aaaabbbbccccddddeeeeffff111122223333';
+  const v2Pair=await workers.evaluate(async({nonce,port,quotaIdentity})=>{
+    const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
+    return pair({nonce,quotaIdentity},{id:chrome.runtime.id,frameId:0,tab:{id:18,url:localUrl}});
+  },{nonce:v2Nonce,port,quotaIdentity});
+  assert.deepEqual(v2Pair,{paired:true});
+  let v2Outbound;
+  const v2Queried=[];
+  const v2Responses={
+    '/api/account?parts=identity':{
+      uuid:account,
+      email_address:email,
+      memberships:[{organization:{uuid:organization,name:'V2 Org'}}]
+    },
+    [`/api/organizations/${organization}/usage?at_wall=1&skip_spend=1`]:{
+      five_hour:{utilization:0,resets_at:null},
+      seven_day:{utilization:27,resets_at:'2027-01-05T00:00:00Z'}
+    },
+    [`/api/organizations/${organization}/usage?cedar_ember=1&skip_spend=1`]:{
+      five_hour:{utilization:0,resets_at:null},
+      seven_day:{utilization:27,resets_at:'2027-01-05T00:00:00Z'},
+      cedar_ember:{eligible:true,grants:[{resets_left:4,ends_at:'2028-01-01T00:00:00Z'}]}
+    }
+  };
+  await runInNewContext(content,{
+    window:windowObj,
+    URL,AbortController,setTimeout,clearTimeout,TextDecoder,
+    location:{href:'https://claude.ai/new#settings/usage',origin:'https://claude.ai',pathname:'/new',search:'',hash:'#settings/usage'},
+    fetch:async path=>{
+      v2Queried.push(path);
+      if(!Object.hasOwn(v2Responses,path))return {ok:false,status:404,headers:{get:()=>null}};
+      return {ok:true,status:200,headers:{get:k=>k.toLowerCase()==='content-type'?'application/json':null},json:async()=>v2Responses[path]};
+    },
+    chrome:{runtime:{sendMessage:async message=>{
+      const sender={id:workers.url().match(/^chrome-extension:\/\/([^/]+)/)[1],frameId:0,tab:{id:18,url:'https://claude.ai/new#settings/usage'}};
+      if(message.kind==='claude-local-quota-claim')return workers.evaluate(({msg,sender})=>claimTabTask(msg,sender),{msg:message,sender});
+      if(message.kind==='claude-local-quota-candidates')return workers.evaluate(({msg,sender})=>matchCandidates(msg,sender),{msg:message,sender});
+      if(message.kind==='claude-local-quota-snapshot'){
+        v2Outbound=message;
+        return workers.evaluate(({msg,sender})=>deliver(msg,sender),{msg:message,sender});
+      }
+      return {paired:false};
+    }}},
+    encodeURIComponent
+  });
+  for(let i=0;i<30&&!v2Outbound;i++)await new Promise(resolveWait=>setTimeout(resolveWait,10));
+  assert.equal(v2Outbound?.kind,'claude-local-quota-snapshot');
+  assert.equal(v2Outbound?.snapshot?.usage?.cedar_ember?.grants?.[0]?.resets_left,4,'cedar_ember=1 fallback must supply reset cards');
+  assert.ok(v2Queried.includes('/api/account?parts=identity'),'must fall back to /api/account?parts=identity when bare /api/account fails');
+  assert.ok(v2Queried.includes(`/api/organizations/${organization}/usage?cedar_ember=1&skip_spend=1`),'must query cedar_ember=1 when at_wall omits cedar_ember');
+
+  console.log('Synthetic MV3 quota bridge passed: duplicate pairing rejected, SPA /new#settings/usage + challenge reload + jsd non-swallow + v2 fallback + bounded network retry verified, and filtered snapshot delivered once.');
 }finally{
   if(context)await context.close();
   await new Promise(resolveClose=>server.close(resolveClose));

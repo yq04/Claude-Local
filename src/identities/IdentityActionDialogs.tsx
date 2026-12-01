@@ -677,6 +677,8 @@ export function IdentityActionDialogs({
                 (!expiryEditor?.expiryYmd.trim() &&
                   !expiryEditor?.rechargeYmd.trim() &&
                   expiryEditor?.manualPlan === expiryEditor?.initialManualPlan &&
+                  (expiryEditor?.manualResets.trim() ?? '') === (expiryEditor?.initialManualResets ?? '') &&
+                  (expiryEditor?.manualResetsExpiryYmd.trim() ?? '') === (expiryEditor?.initialManualResetsExpiryYmd ?? '') &&
                   (expiryEditor?.expiryYmd.trim() ?? '') === (expiryEditor?.initialExpiryYmd ?? '') &&
                   (expiryEditor?.rechargeYmd.trim() ?? '') === (expiryEditor?.initialRechargeYmd ?? ''))
               }
@@ -692,6 +694,12 @@ export function IdentityActionDialogs({
           const previewShort = formatYmdAsShortMd(previewExpiryYmd) || expiryEditor.browserSyncedShortMd;
           const previewName = maskDisplayName(expiryEditor.label, expiryEditor.email, privacyMask);
           const effectivePreviewPlan = expiryEditor.manualPlan || (expiryEditor.plan && expiryEditor.plan.trim() ? expiryEditor.plan : 'Pro');
+          const manualResetsTrimmed = expiryEditor.manualResets.trim();
+          const parsedManualResets = /^\d+$/.test(manualResetsTrimmed) ? Number(manualResetsTrimmed) : null;
+          const showResetExpiryInput = parsedManualResets !== null && parsedManualResets > 0 && parsedManualResets <= 100;
+          const previewResets = parsedManualResets !== null && parsedManualResets <= 100
+            ? parsedManualResets
+            : expiryEditor.browserSyncedResets;
           return (
             <div className="identity-expiry-dialog">
               <div className="identity-expiry-field">
@@ -718,6 +726,106 @@ export function IdentityActionDialogs({
                   ))}
                 </div>
                 <p className="identity-plan-calibration-hint">{t('identityCard.planCalibrationHint')}</p>
+              </div>
+              <div className="identity-expiry-field">
+                <label htmlFor="identity-manual-resets">{t('identityCard.manualResetsCalibrationTitle')}</label>
+                <div className="identity-resets-controls-row" role="group" aria-label={t('identityCard.manualResetsCalibrationTitle')}>
+                  <button
+                    type="button"
+                    className={`wakeup-preset-chip${manualResetsTrimmed === '' ? ' active' : ''}`}
+                    data-manual-resets="auto"
+                    onClick={() =>
+                      setExpiryEditor(prev => (prev ? {...prev, manualResets: '', manualResetsExpiryYmd: '', error: ''} : prev))
+                    }
+                  >
+                    {t('identityCard.manualResetsAuto')}
+                  </button>
+                  {[0, 1, 2, 3, 4].map(count => (
+                    <button
+                      key={count}
+                      type="button"
+                      className={`wakeup-preset-chip${manualResetsTrimmed === String(count) ? ' active' : ''}`}
+                      data-manual-resets={String(count)}
+                      onClick={() =>
+                        setExpiryEditor(prev =>
+                          prev
+                            ? {
+                                ...prev,
+                                manualResets: String(count),
+                                manualResetsExpiryYmd: count === 0 ? '' : prev.manualResetsExpiryYmd,
+                                error: '',
+                              }
+                            : prev,
+                        )
+                      }
+                    >
+                      {count}
+                    </button>
+                  ))}
+                  <input
+                    id="identity-manual-resets"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    inputMode="numeric"
+                    className="identity-resets-count-input"
+                    data-manual-resets-input
+                    placeholder={t('identityCard.manualResetsCustomPlaceholder')}
+                    value={expiryEditor.manualResets}
+                    onChange={e => {
+                      const nextVal = e.target.value;
+                      setExpiryEditor(prev =>
+                        prev
+                          ? {
+                              ...prev,
+                              manualResets: nextVal,
+                              manualResetsExpiryYmd: nextVal.trim() === '' || nextVal.trim() === '0' ? '' : prev.manualResetsExpiryYmd,
+                              error: '',
+                            }
+                          : prev,
+                      );
+                    }}
+                  />
+                </div>
+                {showResetExpiryInput && (
+                  <div className="identity-expiry-date-row">
+                    <label htmlFor="identity-manual-resets-expiry" className="identity-resets-sublabel">
+                      {t('identityCard.manualResetsExpiryLabel')}
+                    </label>
+                    <input
+                      id="identity-manual-resets-expiry"
+                      type="date"
+                      min="2020-01-01"
+                      max="2100-12-31"
+                      className="identity-expiry-date-input"
+                      data-manual-resets-expiry
+                      value={expiryEditor.manualResetsExpiryYmd}
+                      onChange={e =>
+                        setExpiryEditor(prev => (prev ? {...prev, manualResetsExpiryYmd: e.target.value, error: ''} : prev))
+                      }
+                    />
+                    {expiryEditor.manualResetsExpiryYmd && (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        disabled={busy}
+                        onClick={() =>
+                          setExpiryEditor(prev => (prev ? {...prev, manualResetsExpiryYmd: '', error: ''} : prev))
+                        }
+                      >
+                        {t('identityCard.manualResetsClearDate')}
+                      </Button>
+                    )}
+                  </div>
+                )}
+                {manualResetsTrimmed === '' && expiryEditor.browserSyncedResets !== null ? (
+                  <p className="identity-plan-calibration-hint">
+                    {t('identityCard.browserResetsPreservedHint', {count: expiryEditor.browserSyncedResets})}
+                  </p>
+                ) : (
+                  <p className="identity-plan-calibration-hint">{t('identityCard.manualResetsHint')}</p>
+                )}
               </div>
               <div className="identity-expiry-field">
                 <label htmlFor="identity-recharge-date">{t('identityCard.rechargeDateLabel')}</label>
@@ -797,6 +905,11 @@ export function IdentityActionDialogs({
                     {effectivePreviewPlan}
                   </span>
                   {previewShort && <span className="identity-expiry-tag">{previewShort}</span>}
+                  {previewResets !== null && (
+                    <span className="identity-expiry-tag">
+                      {t('identityCard.manualResetsCount', {count: previewResets, v0: previewResets})}
+                    </span>
+                  )}
                 </span>
               </div>
               {expiryEditor.error && <p role="alert" className="cleanup-feedback error">{t(expiryEditor.error)}</p>}

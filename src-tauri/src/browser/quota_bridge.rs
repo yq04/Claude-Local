@@ -124,12 +124,22 @@ fn billing_info(details: Option<&Value>) -> (Option<i64>, &'static str) {
 
 fn parse_optional_timestamp(grant: &Value, key: &str) -> Result<Option<i64>, ()> {
     let Some(raw) = grant.get(key) else {
-        return Err(());
+        return Ok(None);
     };
     if raw.is_null() {
         return Ok(None);
     }
     parse_timestamp(raw).map(Some).ok_or(())
+}
+
+fn parse_optional_bool(grant: &Value, key: &str) -> Result<bool, ()> {
+    let Some(raw) = grant.get(key) else {
+        return Ok(false);
+    };
+    if raw.is_null() {
+        return Ok(false);
+    }
+    raw.as_bool().ok_or(())
 }
 
 /// (remaining, 24h-bounded freshness expiry, uncapped latest finite grant end, per-grant slices).
@@ -158,14 +168,7 @@ fn resets_with_grant_end(
         let Some(count) = grant.get("resets_left").and_then(Value::as_u64) else {
             return (None, None, None, None);
         };
-        if count == 0
-            && (grant.get("paused").is_none()
-                || grant.get("starts_at").is_none()
-                || grant.get("ends_at").is_none())
-        {
-            continue;
-        }
-        let Some(paused) = grant.get("paused").and_then(Value::as_bool) else {
+        let Ok(paused) = parse_optional_bool(grant, "paused") else {
             return (None, None, None, None);
         };
         let Ok(starts) = parse_optional_timestamp(grant, "starts_at") else {
@@ -690,7 +693,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_balance_with_omitted_active_fields_gets_bounded_validity() {
+    fn zero_balance_and_optional_v2_grant_fields_work_with_bounded_validity() {
+        let obs_s = OBSERVED as i64 / 1000;
         let usage = json!({"cedar_ember":{"eligible":true,"grants":[{"resets_left":0}]}});
         let result = snapshot(input(None, Some(usage)), OBSERVED).unwrap();
         assert_eq!(result.manual_resets_remaining, Some(0));
@@ -700,20 +704,48 @@ mod tests {
             .unwrap()
             .get("manual_resets_grant_ends_at")
             .is_none());
-        let positive_missing_validity =
-            json!({"cedar_ember":{"eligible":true,"grants":[{"resets_left":1}]}});
-        let result = snapshot(input(None, Some(positive_missing_validity)), OBSERVED).unwrap();
-        assert_eq!(result.manual_resets_remaining, None);
-        assert_eq!(result.manual_resets_valid_until, None);
+
+        // claude.ai v2 grants may omit paused (false) or starts_at/ends_at (unbounded).
+        let v2_omitted_paused_starts = json!({"cedar_ember":{"eligible":true,"grants":[
+            {"resets_left":4,"ends_at":"2028-01-01T00:00:00Z"}
+        ]}});
+        let result = snapshot(input(None, Some(v2_omitted_paused_starts)), OBSERVED).unwrap();
+        assert_eq!(result.manual_resets_remaining, Some(4));
+        assert_eq!(result.manual_resets_valid_until, Some(obs_s + 24 * 60 * 60));
+        assert_eq!(result.manual_resets_grant_ends_at, Some(1_830_297_600));
+
+        let v2_unbounded = json!({"cedar_ember":{"eligible":true,"grants":[{"resets_left":1}]}});
+        let result = snapshot(input(None, Some(v2_unbounded)), OBSERVED).unwrap();
+        assert_eq!(result.manual_resets_remaining, Some(1));
+        assert_eq!(result.manual_resets_valid_until, Some(obs_s + 24 * 60 * 60));
+        assert_eq!(result.manual_resets_grant_ends_at, None);
     }
 
     #[test]
     fn invalid_grant_schema_and_bad_identity_fail_closed() {
-        let bad_grant = json!({"cedar_ember":{"eligible":true,"grants":[
-            {"resets_left":2,"starts_at":"2026-01-01T00:00:00Z","ends_at":"2028-01-01T00:00:00Z"}
+        let bad_paused = json!({"cedar_ember":{"eligible":true,"grants":[
+            {"resets_left":2,"starts_at":"2026-01-01T00:00:00Z","ends_at":"2028-01-01T00:00:00Z","paused":"false"}
         ]}});
         assert_eq!(
-            snapshot(input(None, Some(bad_grant)), OBSERVED)
+            snapshot(input(None, Some(bad_paused)), OBSERVED)
+                .unwrap()
+                .manual_resets_remaining,
+            None
+        );
+        let bad_ends = json!({"cedar_ember":{"eligible":true,"grants":[
+            {"resets_left":2,"ends_at":"not-a-timestamp"}
+        ]}});
+        assert_eq!(
+            snapshot(input(None, Some(bad_ends)), OBSERVED)
+                .unwrap()
+                .manual_resets_remaining,
+            None
+        );
+        let inverted_window = json!({"cedar_ember":{"eligible":true,"grants":[
+            {"resets_left":2,"starts_at":"2028-01-01T00:00:00Z","ends_at":"2026-01-01T00:00:00Z"}
+        ]}});
+        assert_eq!(
+            snapshot(input(None, Some(inverted_window)), OBSERVED)
                 .unwrap()
                 .manual_resets_remaining,
             None

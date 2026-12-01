@@ -68,6 +68,10 @@ try{
   let challenge=false;
   let changeIdentityAfterUsage=false;
   let usageMode='normal';
+  let pageMode='static';
+  let cfChallengeRemaining=0;
+  let cfInterstitialActive=false;
+  let v2UsageSplit=false;
   let identityCalls=0;
   let navigationControl=null;
   let workerRestartPromise;
@@ -92,7 +96,7 @@ try{
     }
     if(url.origin!=='https://claude.ai'){await route.abort();return;}
     queried.push(url.pathname+url.search);
-    if(url.pathname==='/settings/usage'){
+    if(url.pathname==='/settings/usage'||url.pathname==='/new'){
       let restartWorker=false;
       if(navigationControl){
         const control=navigationControl;navigationControl=null;
@@ -125,18 +129,55 @@ try{
         }
       }
       else routeEntries.push('settings:no-control');
+      if(cfChallengeRemaining>0){
+        cfChallengeRemaining-=1;
+        cfInterstitialActive=true;
+        await route.fulfill({
+          status:200,contentType:'text/html',headers:{'Cache-Control':'no-store'},
+          body:'<!doctype html><title>Just a moment...</title><div id="challenge-running"></div><script>setTimeout(()=>{location.assign("/new#settings/usage");},350);</script>'
+        });
+        return;
+      }
+      cfInterstitialActive=false;
+      if(pageMode==='spa_replace_immediate'){
+        await route.fulfill({
+          status:200,contentType:'text/html',headers:{'Cache-Control':'no-store'},
+          body:'<!doctype html><head><script>history.replaceState(null,"","/new#settings/usage");</script></head><title>New session - Claude</title>'
+        });
+        return;
+      }
+      if(pageMode==='spa_replace_midflight'){
+        await route.fulfill({
+          status:200,contentType:'text/html',headers:{'Cache-Control':'no-store'},
+          body:'<!doctype html><title>New session - Claude</title><script>setTimeout(()=>{history.replaceState(null,"","/new#settings/usage");},120);</script>'
+        });
+        return;
+      }
       await route.fulfill({status:200,contentType:'text/html',headers:{'Cache-Control':'no-store'},body:'<!doctype html><title>Synthetic usage page</title>'});
       return;
     }
     if(url.pathname==='/api/account'){
+      if(cfInterstitialActive){
+        await route.fulfill({status:403,contentType:'text/html',headers:{'cf-mitigated':'challenge'},body:'<html>Just a moment...</html>'});return;
+      }
+      if(pageMode==='spa_replace_midflight')await new Promise(resolveDelay=>setTimeout(resolveDelay,260));
+      if(v2UsageSplit&&!url.searchParams.get('parts')){
+        await route.fulfill({status:404,contentType:'application/json',body:'{}'});return;
+      }
       identityCalls++;
       const changed=changeIdentityAfterUsage&&identityCalls>1;
-      await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({account:{uuid:changed?'44444444-4444-4444-8444-444444444444':account,email_address:email}})});return;
+      await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({
+        account:{uuid:changed?'44444444-4444-4444-8444-444444444444':account,email_address:email},
+        ...(v2UsageSplit?{memberships:[{organization:{uuid:organization}}]}:{})
+      })});return;
     }
     if(url.pathname==='/api/account_profile'){
       await route.fulfill({status:200,contentType:'application/json',body:'{}'});return;
     }
     if(url.pathname==='/api/organizations'){
+      if(v2UsageSplit){
+        await route.fulfill({status:404,contentType:'application/json',body:'{}'});return;
+      }
       await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify([{uuid:otherOrganization},{uuid:organization}])});return;
     }
     if(url.pathname.endsWith('/subscription_details')){
@@ -151,10 +192,16 @@ try{
       if(usageMode==='oversized'){
         await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({usage:'x'.repeat(600*1024)})});return;
       }
+      if(v2UsageSplit&&url.searchParams.get('at_wall')==='1'){
+        await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({
+          five_hour:{utilization:0,resets_at:null},
+          seven_day:{utilization:27,resets_at:'2027-01-05T00:00:00Z'}
+        })});return;
+      }
       await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({
         five_hour:{utilization:23,resets_at:'2027-01-01T00:00:00Z',private:'drop'},
         seven_day:{utilization:44,resets_at:'2027-01-05T00:00:00Z'},
-        cedar_ember:{eligible:true,grants:[{resets_left:3,starts_at:'2026-01-01T00:00:00Z',ends_at:'2028-01-01T00:00:00Z',paused:false,secret:'drop'}],private:'drop'}
+        cedar_ember:{eligible:true,grants:[{resets_left:v2UsageSplit?4:3,starts_at:'2026-01-01T00:00:00Z',ends_at:'2028-01-01T00:00:00Z',paused:false,secret:'drop'}],private:'drop'}
       })});return;
     }
     await route.fulfill({status:404,contentType:'application/json',body:'{}'});
@@ -263,7 +310,52 @@ try{
   assert.equal(callbacks.at(-1).body.failure,'request_timeout','request deadline must produce a failure callback');
   await timedOut.page.close();
 
-  console.log('Synthetic quota integration passed: real MV3 navigation, worker stop/restart, one-org fingerprint match, expiry, challenge/identity rejection, timeout and body cap.');
+  // Real Chromium MV3 SPA rewrite check 1: immediate history.replaceState("/new#settings/usage") before Round 1 completes
+  usageMode='normal';pageMode='spa_replace_immediate';identityCalls=0;
+  const beforeSpaImmediate=callbacks.length;
+  const spaImmediate=await navigate('spa-replace-immediate');
+  await waitFor(()=>callbacks.length>beforeSpaImmediate,10_000);
+  assert.equal(spaImmediate.page.url(),'https://claude.ai/new#settings/usage');
+  assert.equal(callbacks.at(-1).body.account_uuid,account);
+  assert.equal(callbacks.at(-1).body.usage.cedar_ember.grants[0].resets_left,3);
+  await spaImmediate.page.close();
+
+  // Real Chromium MV3 SPA rewrite check 2: mid-flight history.replaceState("/new#settings/usage") while /api/account is in flight
+  pageMode='spa_replace_midflight';identityCalls=0;
+  const beforeSpaMidflight=callbacks.length;
+  const spaMidflight=await navigate('spa-replace-midflight');
+  await waitFor(()=>callbacks.length>beforeSpaMidflight,10_000);
+  assert.equal(spaMidflight.page.url(),'https://claude.ai/new#settings/usage');
+  assert.equal(callbacks.at(-1).body.account_uuid,account);
+  assert.equal(callbacks.at(-1).body.usage.five_hour.utilization,23);
+  await spaMidflight.page.close();
+
+  // Real Chromium MV3 Cloudflare interstitial check: 403 challenge page must NOT burn ticket; post-challenge navigation to /new#settings/usage completes sync once, and subsequent reload does NOT replay.
+  pageMode='static';cfChallengeRemaining=1;identityCalls=0;
+  const beforeCf=callbacks.length;
+  const cfFlow=await navigate('cf-interstitial-reload');
+  await waitFor(()=>callbacks.length>beforeCf,10_000);
+  assert.equal(cfFlow.page.url(),'https://claude.ai/new#settings/usage');
+  assert.equal(callbacks.at(-1).body.account_uuid,account);
+  assert.equal(callbacks.at(-1).body.usage.cedar_ember.grants[0].resets_left,3);
+  const countAfterCf=callbacks.length;
+  await cfFlow.page.reload({waitUntil:'domcontentloaded'});
+  await new Promise(resolveDelay=>setTimeout(resolveDelay,400));
+  assert.equal(callbacks.length,countAfterCf,'reloading /new#settings/usage after delivery must not replay');
+  await cfFlow.page.close();
+
+  // Real Chromium MV3 claude.ai v2 split check: /api/account?parts=identity + memberships + ?cedar_ember=1&skip_spend=1
+  v2UsageSplit=true;pageMode='spa_replace_immediate';identityCalls=0;
+  const beforeV2=callbacks.length;
+  const v2Flow=await navigate('v2-cedar-ember-split');
+  await waitFor(()=>callbacks.length>beforeV2,10_000);
+  assert.equal(v2Flow.page.url(),'https://claude.ai/new#settings/usage');
+  assert.equal(callbacks.at(-1).body.account_uuid,account);
+  assert.equal(callbacks.at(-1).body.usage.seven_day.utilization,27);
+  assert.equal(callbacks.at(-1).body.usage.cedar_ember.grants[0].resets_left,4);
+  await v2Flow.page.close();
+
+  console.log('Synthetic quota integration passed: real MV3 navigation, SPA /new#settings/usage rewrites, CF challenge reload, v2 cedar_ember fallback, worker stop/restart, one-org fingerprint match, expiry, challenge/identity rejection, timeout and body cap.');
 }finally{
   for(const page of pages.values())if(!page.isClosed())await page.close();
   if(context)await context.close();

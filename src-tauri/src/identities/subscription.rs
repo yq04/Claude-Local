@@ -1,6 +1,6 @@
-// [INPUT]: 私有 manual_subscriptions.json、账号 HMAC 指纹或归档/养号卡 ID、ASCII YYYY-MM-DD 充值/到期日历、可选手动套餐校准与 Cleaner 短事务门。
-// [OUTPUT]: 独立于 SQLite user_version=3 与 Python quota_ledger 的手动订阅到期/充值日与套餐层级原子存储、按 +1 自然月安全推算到期日、跨时区日末宽限到期判定、自动续费 next_renewal 不误判过期及手动套餐覆盖自动清除非 Ultra 无限 5h 标记。
-// [POS]: 身份卡片订阅到期（MM/DD）与套餐升降级校准的本地补充层；绝不终止运行中的 claude.exe，绝不修改 .claude.json 或抢占 Python 账本锁。
+// [INPUT]: 私有 manual_subscriptions.json、账号 HMAC 指纹或归档/养号卡 ID、ASCII YYYY-MM-DD 充值/到期日历、可选手动套餐校准、可选手动主动重置次数与有效期，以及 Cleaner 短事务门。
+// [OUTPUT]: 独立于 SQLite user_version=3 与 Python quota_ledger 的手动订阅到期/充值日、套餐层级与主动重置卡（remaining + 可选 expiry_ymd）原子存储、按 +1 自然月安全推算到期日、跨时区日末宽限到期判定、自动续费 next_renewal 不误判过期、更新时间戳优先于旧浏览器观察（且新浏览器回传自动覆盖旧手动校准）及非 Ultra 套餐自动清除无限 5h 标记。
+// [POS]: 身份卡片订阅到期（MM/DD）、套餐升降级与主动重置卡校准的本地补充层；绝不终止运行中的 claude.exe，绝不修改 .claude.json 或抢占 Python 账本锁。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use chrono::{NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use tauri::{Emitter, Manager};
 
 pub const FILE_NAME: &str = "manual_subscriptions.json";
 const MAX_STORE_BYTES: u64 = 256 * 1024;
+pub const MAX_MANUAL_RESETS: u32 = 100;
 /// End-of-day grace relative to 12:00:00 UTC (`+19h59m59s` = `23:59:59 PST` on `expiry_ymd`),
 /// preventing manual YYYY-MM-DD dates from expiring mid-day in US or Asian timezones.
 pub const MANUAL_EXPIRY_EOD_GRACE_SEC: u64 = 20 * 3600 - 1;
@@ -38,6 +39,16 @@ pub struct ManualPlanEntry {
     pub updated_at_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualResetCardsEntry {
+    pub remaining: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_ymd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_epoch_sec: Option<u64>,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManualSubscriptionsFile {
@@ -48,6 +59,10 @@ pub struct ManualSubscriptionsFile {
     pub plan_by_identity: BTreeMap<String, ManualPlanEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plan_by_record: BTreeMap<String, ManualPlanEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resets_by_identity: BTreeMap<String, ManualResetCardsEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resets_by_record: BTreeMap<String, ManualResetCardsEntry>,
 }
 
 fn now_ms() -> u64 {
@@ -169,6 +184,30 @@ fn sanitize_plan_entry(entry: ManualPlanEntry) -> Option<ManualPlanEntry> {
     })
 }
 
+fn sanitize_resets_entry(mut entry: ManualResetCardsEntry) -> Option<ManualResetCardsEntry> {
+    if entry.updated_at_ms == 0 || entry.remaining > MAX_MANUAL_RESETS {
+        return None;
+    }
+    let (expiry_ymd, expiry_epoch_sec) = if entry.remaining == 0 {
+        (None, None)
+    } else {
+        match entry.expiry_ymd.take() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let ymd = normalize_ymd(&raw).ok()?;
+                let sec = ymd_to_utc_noon_sec(&ymd).ok()?;
+                (Some(ymd), Some(sec))
+            }
+            _ => (None, None),
+        }
+    };
+    Some(ManualResetCardsEntry {
+        remaining: entry.remaining,
+        expiry_ymd,
+        expiry_epoch_sec,
+        updated_at_ms: entry.updated_at_ms,
+    })
+}
+
 pub fn read_store(vault: &Path) -> ManualSubscriptionsFile {
     let path = vault.join(FILE_NAME);
     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -223,6 +262,8 @@ pub fn read_store(vault: &Path) -> ManualSubscriptionsFile {
         by_record: BTreeMap::new(),
         plan_by_identity: BTreeMap::new(),
         plan_by_record: BTreeMap::new(),
+        resets_by_identity: BTreeMap::new(),
+        resets_by_record: BTreeMap::new(),
     };
     for (k, v) in parsed.by_identity {
         if super::valid_fingerprint(&k) {
@@ -249,6 +290,20 @@ pub fn read_store(vault: &Path) -> ManualSubscriptionsFile {
         if super::valid_id(&k) {
             if let Some(entry) = sanitize_plan_entry(v) {
                 clean.plan_by_record.insert(k, entry);
+            }
+        }
+    }
+    for (k, v) in parsed.resets_by_identity {
+        if super::valid_fingerprint(&k) {
+            if let Some(entry) = sanitize_resets_entry(v) {
+                clean.resets_by_identity.insert(k, entry);
+            }
+        }
+    }
+    for (k, v) in parsed.resets_by_record {
+        if super::valid_id(&k) {
+            if let Some(entry) = sanitize_resets_entry(v) {
+                clean.resets_by_record.insert(k, entry);
             }
         }
     }
@@ -307,6 +362,13 @@ pub(crate) fn read_store_checked(vault: &Path) -> Result<ManualSubscriptionsFile
         || store.plan_by_record.iter().any(|(id, entry)| {
             !super::valid_id(id) || sanitize_plan_entry(entry.clone()).as_ref() != Some(entry)
         })
+        || store.resets_by_identity.iter().any(|(id, entry)| {
+            !super::valid_fingerprint(id)
+                || sanitize_resets_entry(entry.clone()).as_ref() != Some(entry)
+        })
+        || store.resets_by_record.iter().any(|(id, entry)| {
+            !super::valid_id(id) || sanitize_resets_entry(entry.clone()).as_ref() != Some(entry)
+        })
     {
         return Err("订阅到期设置无效。".into());
     }
@@ -320,7 +382,8 @@ pub fn remove_record_entry(vault: &Path, record_id: &str) {
     let mut store = read_store(vault);
     let removed_date = store.by_record.remove(record_id).is_some();
     let removed_plan = store.plan_by_record.remove(record_id).is_some();
-    if removed_date || removed_plan {
+    let removed_resets = store.resets_by_record.remove(record_id).is_some();
+    if removed_date || removed_plan || removed_resets {
         let _ = write_store(vault, &store);
     }
 }
@@ -375,6 +438,31 @@ fn lookup_manual_plan_entry<'a>(
     }
 }
 
+fn lookup_manual_resets_entry<'a>(
+    store: &'a ManualSubscriptionsFile,
+    quota_identity: Option<&str>,
+    record_id: Option<&str>,
+) -> Option<&'a ManualResetCardsEntry> {
+    let by_qi = quota_identity
+        .filter(|qi| super::valid_fingerprint(qi))
+        .and_then(|qi| store.resets_by_identity.get(qi));
+    let by_rec = record_id
+        .filter(|id| super::valid_id(id))
+        .and_then(|id| store.resets_by_record.get(id));
+    match (by_qi, by_rec) {
+        (Some(a), Some(b)) => {
+            if a.updated_at_ms >= b.updated_at_ms {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub fn apply_manual_with_plan(
     store: &ManualSubscriptionsFile,
     quota_identity: Option<&str>,
@@ -386,15 +474,13 @@ pub fn apply_manual_with_plan(
 ) {
     let manual = lookup_manual_entry(store, quota_identity, record_id);
     let manual_plan_entry = lookup_manual_plan_entry(store, quota_identity, record_id);
+    let manual_resets_entry = lookup_manual_resets_entry(store, quota_identity, record_id);
     let browser_ms = web.billing_date.and_then(|_| web.billing_observed_at_ms);
     match manual {
         Some(entry) if browser_ms.is_none_or(|b_ms| entry.updated_at_ms >= b_ms) => {
             web.billing_date = Some(entry.expiry_epoch_sec);
             web.billing_date_kind = Some("access_until".into());
             web.billing_observed_at_ms = Some(entry.updated_at_ms);
-            web.metadata_observed_at_ms = web
-                .billing_observed_at_ms
-                .max(web.manual_resets_observed_at_ms);
             web.subscription_expiry_ymd = Some(entry.expiry_ymd.clone());
             web.subscription_recharge_ymd = entry.recharge_ymd.clone();
             web.subscription_date_source = Some("manual".into());
@@ -423,6 +509,40 @@ pub fn apply_manual_with_plan(
             }
         }
     }
+
+    let browser_resets_ms = web
+        .manual_resets_remaining
+        .and_then(|_| web.manual_resets_observed_at_ms);
+    match manual_resets_entry {
+        Some(entry) if browser_resets_ms.is_none_or(|b_ms| entry.updated_at_ms >= b_ms) => {
+            web.manual_resets_remaining = Some(entry.remaining);
+            web.manual_resets_observed_at_ms = Some(entry.updated_at_ms);
+            web.manual_resets_source = Some("manual".into());
+            if entry.remaining > 0 {
+                web.manual_resets_expiry_ymd = entry.expiry_ymd.clone();
+                web.manual_resets_grant_ends_at = entry.expiry_epoch_sec;
+                web.manual_resets_valid_until = entry.expiry_epoch_sec;
+                web.manual_resets_grants = Some(vec![super::online::ManualResetGrant {
+                    resets_left: entry.remaining,
+                    ends_at: entry.expiry_epoch_sec,
+                }]);
+            } else {
+                web.manual_resets_expiry_ymd = None;
+                web.manual_resets_grant_ends_at = None;
+                web.manual_resets_valid_until = None;
+                web.manual_resets_grants = None;
+            }
+        }
+        _ => {
+            web.manual_resets_source = web.manual_resets_remaining.map(|_| "browser".into());
+            web.manual_resets_expiry_ymd = None;
+        }
+    }
+
+    web.metadata_observed_at_ms = web
+        .billing_observed_at_ms
+        .max(web.manual_resets_observed_at_ms)
+        .max(web.kyc_observed_at_ms);
 
     if let Some(mp) = manual_plan_entry.map(|e| e.manual_plan.as_str()) {
         web.manual_plan = Some(mp.to_string());
@@ -462,6 +582,8 @@ pub async fn identities_set_subscription_expiry(
     expiry_ymd: Option<String>,
     recharge_ymd: Option<String>,
     manual_plan: Option<String>,
+    manual_resets_remaining: Option<i64>,
+    manual_resets_expiry_ymd: Option<String>,
 ) -> Result<super::State, String> {
     if account_id != "current" && !super::valid_id(&account_id) {
         return Err("身份编号无效。".into());
@@ -476,6 +598,32 @@ pub async fn identities_set_subscription_expiry(
         Some(raw) => Some(normalize_manual_plan(raw)?),
         None => None,
     };
+    let parsed_resets_arg: Option<Option<(u32, Option<String>, Option<u64>)>> =
+        match manual_resets_remaining {
+            None => None,
+            Some(-1) => Some(None),
+            Some(raw) if (0..=i64::from(MAX_MANUAL_RESETS)).contains(&raw) => {
+                let remaining = raw as u32;
+                let exp_trimmed = manual_resets_expiry_ymd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (expiry_ymd, expiry_epoch_sec) = if remaining > 0 {
+                    match exp_trimmed {
+                        Some(raw_ymd) => {
+                            let ymd = normalize_ymd(raw_ymd)?;
+                            let sec = ymd_to_utc_noon_sec(&ymd)?;
+                            (Some(ymd), Some(sec))
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                Some(Some((remaining, expiry_ymd, expiry_epoch_sec)))
+            }
+            Some(_) => return Err("identityCard.invalidManualResets".into()),
+        };
     let expiry_trimmed = expiry_ymd
         .as_deref()
         .map(str::trim)
@@ -611,6 +759,38 @@ pub async fn identities_set_subscription_expiry(
                     }
                     if let Some(ref rid) = target_record_id {
                         store.plan_by_record.remove(rid);
+                    }
+                }
+            }
+        }
+
+        // Manual reset cards mutation: applied whenever caller passed manualResetsRemaining
+        if let Some(resets_opt) = parsed_resets_arg {
+            match resets_opt {
+                Some((remaining, expiry_ymd, expiry_epoch_sec)) => {
+                    let resets_entry = ManualResetCardsEntry {
+                        remaining,
+                        expiry_ymd,
+                        expiry_epoch_sec,
+                        updated_at_ms: stamp_ms,
+                    };
+                    if let Some(ref qi) = actual_qi.as_ref().filter(|q| super::valid_fingerprint(q)) {
+                        store.resets_by_identity.insert((*qi).clone(), resets_entry);
+                        if let Some(ref rid) = target_record_id {
+                            store.resets_by_record.remove(rid);
+                        }
+                    } else if let Some(ref rid) = target_record_id {
+                        store.resets_by_record.insert(rid.clone(), resets_entry);
+                    } else {
+                        return Err("quotaOnline.accountMismatch".into());
+                    }
+                }
+                None => {
+                    if let Some(ref qi) = actual_qi {
+                        store.resets_by_identity.remove(qi);
+                    }
+                    if let Some(ref rid) = target_record_id {
+                        store.resets_by_record.remove(rid);
                     }
                 }
             }
@@ -808,5 +988,106 @@ mod tests {
         assert_eq!(web.manual_plan.as_deref(), Some("Pro"));
         assert!(!no_5h);
         assert_eq!(sub_exp, None);
+    }
+
+    #[test]
+    fn manual_resets_roundtrip_precedence_and_validation() {
+        let vault = TempVault::new();
+        let qi = "c".repeat(64);
+        let exp_sec = ymd_to_utc_noon_sec("2026-12-10").unwrap();
+        let mut store = read_store(&vault.0);
+        store.resets_by_identity.insert(
+            qi.clone(),
+            ManualResetCardsEntry {
+                remaining: 4,
+                expiry_ymd: Some("2026-12-10".into()),
+                expiry_epoch_sec: Some(exp_sec),
+                updated_at_ms: 20_000,
+            },
+        );
+        write_store(&vault.0, &store).unwrap();
+        let reloaded = read_store_checked(&vault.0).unwrap();
+        assert_eq!(reloaded.resets_by_identity.get(&qi).unwrap().remaining, 4);
+
+        // Manual newer than older browser resets overrides count, grants, and expiry.
+        let mut web_old_browser = super::super::online::WebMetadata {
+            manual_resets_remaining: Some(1),
+            manual_resets_observed_at_ms: Some(10_000),
+            manual_resets_valid_until: Some(1_800_000_000),
+            ..Default::default()
+        };
+        let mut sub_exp = None;
+        apply_manual(&reloaded, Some(&qi), None, &mut web_old_browser, &mut sub_exp);
+        assert_eq!(web_old_browser.manual_resets_remaining, Some(4));
+        assert_eq!(web_old_browser.manual_resets_observed_at_ms, Some(20_000));
+        assert_eq!(web_old_browser.manual_resets_source.as_deref(), Some("manual"));
+        assert_eq!(web_old_browser.manual_resets_expiry_ymd.as_deref(), Some("2026-12-10"));
+        assert_eq!(web_old_browser.manual_resets_grant_ends_at, Some(exp_sec));
+        assert_eq!(web_old_browser.manual_resets_valid_until, Some(exp_sec));
+        assert_eq!(
+            web_old_browser.manual_resets_grants,
+            Some(vec![super::super::online::ManualResetGrant {
+                resets_left: 4,
+                ends_at: Some(exp_sec),
+            }])
+        );
+
+        // Newer browser observation automatically supersedes older manual resets.
+        let mut web_newer_browser = super::super::online::WebMetadata {
+            manual_resets_remaining: Some(3),
+            manual_resets_observed_at_ms: Some(30_000),
+            manual_resets_valid_until: Some(1_850_000_000),
+            ..Default::default()
+        };
+        apply_manual(&reloaded, Some(&qi), None, &mut web_newer_browser, &mut sub_exp);
+        assert_eq!(web_newer_browser.manual_resets_remaining, Some(3));
+        assert_eq!(web_newer_browser.manual_resets_source.as_deref(), Some("browser"));
+        assert_eq!(web_newer_browser.manual_resets_expiry_ymd, None);
+
+        // Manual zero clears positive browser count and omits grant slices/expiry.
+        store.resets_by_identity.insert(
+            qi.clone(),
+            ManualResetCardsEntry {
+                remaining: 0,
+                expiry_ymd: None,
+                expiry_epoch_sec: None,
+                updated_at_ms: 40_000,
+            },
+        );
+        write_store(&vault.0, &store).unwrap();
+        let reloaded_zero = read_store_checked(&vault.0).unwrap();
+        let mut web_zero = super::super::online::WebMetadata {
+            manual_resets_remaining: Some(3),
+            manual_resets_observed_at_ms: Some(30_000),
+            manual_resets_valid_until: Some(1_850_000_000),
+            ..Default::default()
+        };
+        apply_manual(&reloaded_zero, Some(&qi), None, &mut web_zero, &mut sub_exp);
+        assert_eq!(web_zero.manual_resets_remaining, Some(0));
+        assert_eq!(web_zero.manual_resets_source.as_deref(), Some("manual"));
+        assert_eq!(web_zero.manual_resets_grants, None);
+        assert_eq!(web_zero.manual_resets_grant_ends_at, None);
+        assert_eq!(web_zero.manual_resets_expiry_ymd, None);
+
+        // Invalid out-of-range entry is rejected by sanitize_resets_entry and read_store_checked.
+        assert!(sanitize_resets_entry(ManualResetCardsEntry {
+            remaining: MAX_MANUAL_RESETS + 1,
+            expiry_ymd: None,
+            expiry_epoch_sec: None,
+            updated_at_ms: 1,
+        })
+        .is_none());
+        let mut bad_store = reloaded_zero.clone();
+        bad_store.resets_by_identity.insert(
+            qi.clone(),
+            ManualResetCardsEntry {
+                remaining: MAX_MANUAL_RESETS + 1,
+                expiry_ymd: None,
+                expiry_epoch_sec: None,
+                updated_at_ms: 50_000,
+            },
+        );
+        write_store(&vault.0, &bad_store).unwrap();
+        assert!(read_store_checked(&vault.0).is_err());
     }
 }

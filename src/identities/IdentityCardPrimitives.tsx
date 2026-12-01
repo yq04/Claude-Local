@@ -34,6 +34,11 @@ export interface ExpiryEditorState {
   plan: string | null;
   manualPlan: string;
   initialManualPlan: string;
+  manualResets: string;
+  initialManualResets: string;
+  manualResetsExpiryYmd: string;
+  initialManualResetsExpiryYmd: string;
+  browserSyncedResets: number | null;
   rechargeYmd: string;
   expiryYmd: string;
   initialRechargeYmd: string;

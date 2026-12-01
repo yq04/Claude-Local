@@ -1,6 +1,6 @@
 /**
  * [INPUT]: scripts/e2e/lib/* 沙盒/代理/网络/Chrome/Rust 黑盒驱动与 ./security-helpers.ts、./perf-ui-helpers.ts 公共辅助。
- * [OUTPUT]: 导出 Tier 3 成对组合黑盒用例数组 cases: E2ECase[]（T3-PAIR-01..T3-PAIR-12，全覆盖 E2E-01..E2E-12）。
+ * [OUTPUT]: 导出 Tier 3 成对组合黑盒用例数组 cases: E2ECase[]（T3-PAIR-01..T3-PAIR-12，全覆盖 E2E-01..E2E-12，含显式代理 vs TUN 分域参数对齐核验）。
  * [POS]: Milestone E4 Tier 3 跨特性成对组合测试套件；每条用例联动 >= 2 个子系统并在独立沙盒/IsolatedContext 运行，M1–M4 未重编二进制差异经 gapOrFail 诚实上报。
  * [PROTOCOL]: 变更时更新此头部，然后检查 scripts/e2e/CLAUDE.md
  */
@@ -124,17 +124,25 @@ export const cases: E2ECase[] = [
       const tunArgs = buildChromeAntiLeakArgs({ noProxyServer: true });
       assert.equal(explicitArgs.some((a) => a.startsWith('--proxy-server=http://127.0.0.1:')), true);
       assert.equal(explicitArgs.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')), true);
-      assert.equal(explicitArgs.includes('--set-ipv6-probe-false'), true);
+      assert.equal(explicitArgs.includes('--set-ipv6-probe-false'), false);
       assert.equal(explicitArgs.includes('--disable-quic'), true);
       assert.equal(
-        explicitArgs.some((a) => a.includes('UseDnsHttpsSvcb') && a.includes('AsyncDns')),
+        explicitArgs.includes('--disable-features=UseDnsHttpsSvcb,DomainReliability'),
         true,
+      );
+      assert.equal(
+        explicitArgs.some((a) => a.includes('HappyEyeballsV3') || a.includes('AsyncDns')),
+        false,
       );
       assert.equal(tunArgs.includes('--no-proxy-server'), true);
       assert.equal(tunArgs.some((a) => a.startsWith('--proxy-server=')), false);
       assert.equal(tunArgs.some((a) => a.startsWith('--host-resolver-rules=')), false);
       assert.equal(tunArgs.includes('--disable-quic'), true);
       assert.equal(tunArgs.includes('--set-ipv6-probe-false'), true);
+      assert.equal(
+        tunArgs.includes('--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability'),
+        true,
+      );
       assert.equal(tunArgs.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'), true);
 
       // 2. Real Chrome session through explicit proxy: /new + /probe/webrtc.html
@@ -905,11 +913,11 @@ export const cases: E2ECase[] = [
     id: 'T3-PAIR-06',
     tier: 3,
     features: ['E2E-03', 'E2E-07'],
-    title: 'native_graphics=false 指纹默认开启 × 跨上下文 browser-start × 显式代理零泄露',
+    title: 'native_graphics=true 默认真实设备指纹 × 跨上下文 browser-start × 显式代理零泄露',
     async run(ctx) {
       const cfgRs = stripRustCommentsAndTests(readRepoText(ctx.repoRoot, 'src-tauri/src/browser/config.rs'));
       const defaultImpl = extractRustBlock(cfgRs, /impl\s+Default\s+for\s+Config\b/);
-      assert.equal(/native_graphics:\s*false/.test(defaultImpl), true, 'Config::default().native_graphics must be false');
+      assert.equal(/native_graphics:\s*true/.test(defaultImpl), true, 'Config::default().native_graphics must be true');
       const argsFn = extractRustFnBody(cfgRs, 'arguments_with_options');
       assert.equal(argsFn.includes('if config.native_graphics'), true);
 
@@ -1013,7 +1021,7 @@ export const cases: E2ECase[] = [
 
       return {
         status: 'pass',
-        summary: 'native_graphics=false, proxied cross-context consistency, WebRTC leak prevention, and worker mismatch block verified',
+        summary: 'native_graphics=true, proxied cross-context consistency, WebRTC leak prevention, and worker mismatch block verified',
         metrics: {
           okCount: okStart.okCount,
           crossContextPills: okStart.crossContextPillCount,

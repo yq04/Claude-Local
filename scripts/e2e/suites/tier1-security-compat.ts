@@ -1,6 +1,6 @@
 /**
  * [INPUT]: scripts/e2e/lib/* 沙盒/代理/网络/Chrome/Rust 黑盒驱动与 ./security-helpers.ts 公共辅助。
- * [OUTPUT]: 导出 Tier 1 happy-path 安全与兼容性用例数组 cases: E2ECase[]（覆盖 E2E-01, E2E-03, E2E-07, E2E-08, E2E-09, E2E-10, E2E-11, E2E-12，共 40 条，每特性 5 条）。
+ * [OUTPUT]: 导出 Tier 1 happy-path 安全与兼容性用例数组 cases: E2ECase[]（覆盖 E2E-01, E2E-03［含显式代理/TUN 分域保留 HappyEyeballsV3 与剥离 ssl.ech_enabled 保留 TLS ECH GREASE］, E2E-07, E2E-08, E2E-09, E2E-10, E2E-11, E2E-12，共 40 条，每特性 5 条）。
  * [POS]: Milestone E2 Tier 1 黑盒测试套件；全部在隔离沙盒执行，M2 未合入项诚实探测后在 baseline 返回 baseline_gap、target 返回 fail。
  * [PROTOCOL]: 变更时更新此头部，然后检查 scripts/e2e/CLAUDE.md
  */
@@ -485,7 +485,7 @@ export const cases: E2ECase[] = [
         'config.rs must enforce MAP * ~NOTFOUND host resolver lockdown',
       );
       assert.equal(argsFn.includes('--proxy-bypass-list=127.0.0.1;localhost;[::1]'), true);
-      assert.equal(argsFn.includes('--test-type'), true);
+      assert.equal(argsFn.includes('--test-type'), false, 'config.rs must omit --test-type automation switch');
       assert.equal(normProxyFn.includes('socks5h://'), true);
 
       const netSuite = await MockNetworkSuite.start(sb.paths.root);
@@ -609,24 +609,40 @@ export const cases: E2ECase[] = [
         '--disable-non-proxied-udp',
         '--enforce-webrtc-ip-permission-check',
         '--disable-quic',
-        '--disable-features=UseDnsHttpsSvcb,AsyncDns,HappyEyeballsV3,DomainReliability',
+        '--disable-features=UseDnsHttpsSvcb,DomainReliability',
+        '--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability',
         '--disable-background-networking',
         '--set-ipv6-probe-false',
       ];
       for (const flag of requiredFlags) {
         assert.equal(argsFn.includes(flag), true, `Missing flag in config.rs: ${flag}`);
       }
+      assert.equal(
+        argsFn.includes('HappyEyeballsV3'),
+        false,
+        'config.rs must preserve Chromium 148 HttpStreamPool (HappyEyeballsV3) for claude.ai/duet H2 multiplexing',
+      );
 
       const args = buildChromeAntiLeakArgs({ seed: 246813579 });
       for (const flag of [
         '--disable-quic',
-        '--disable-features=UseDnsHttpsSvcb,AsyncDns,HappyEyeballsV3,DomainReliability',
+        '--disable-features=UseDnsHttpsSvcb,AsyncDns,DomainReliability',
         '--set-ipv6-probe-false',
         '--no-proxy-server',
         '--disable-background-networking',
       ]) {
         assert.equal(args.includes(flag), true, `Harness args missing ${flag}`);
       }
+      const proxyArgs = buildChromeAntiLeakArgs({
+        seed: 246813579,
+        proxyUrl: 'socks5h://127.0.0.1:7899',
+      });
+      assert.equal(
+        proxyArgs.includes('--disable-features=UseDnsHttpsSvcb,DomainReliability'),
+        true,
+        'Explicit proxy args must preserve AsyncDns/HttpStreamPool behind MAP * ~NOTFOUND',
+      );
+      assert.equal(proxyArgs.includes('--set-ipv6-probe-false'), false);
 
       const persistent = await launchPersistentProfile({
         repoRoot: ctx.repoRoot,
@@ -680,14 +696,25 @@ export const cases: E2ECase[] = [
         );
       }
 
-      // Write equivalent hardened Preferences & Local State into sandbox profile and launch Chrome
+      assert.equal(
+        profileRs.includes('remove("ech_enabled")'),
+        true,
+        'profile.rs must strip ssl.ech_enabled so Chrome 148 preserves TLS 1.3 ECH GREASE (0xfe0d)',
+      );
+      assert.equal(
+        profileRs.includes('["ech_enabled"] ='),
+        false,
+        'profile.rs must never write ssl.ech_enabled = false',
+      );
+
+      // Write equivalent hardened Preferences & Local State (without ech_enabled) into sandbox profile and launch Chrome
       const profDir = sb.profileDir('e2e03-prefs');
       mkdirSync(join(profDir, 'Default'), { recursive: true });
       writeFileSync(
         join(profDir, 'Local State'),
         JSON.stringify({
           dns_over_https: { mode: 'off' },
-          ssl: { rev_checking: { enabled: false }, ech_enabled: false },
+          ssl: { rev_checking: { enabled: false } },
           proxy: { quick_check_enabled: false },
         }),
       );
@@ -788,7 +815,7 @@ export const cases: E2ECase[] = [
     id: 'T1-E2E07-01',
     tier: 1,
     features: ['E2E-07'],
-    title: 'native_graphics=false 默认指纹开启与移除硬编码 --disable-spoofing',
+    title: 'native_graphics=true 默认真实设备指纹避开测谎陷阱与清理无效屏幕死开关',
     async run(ctx) {
       const sb = await ctx.createSandbox('t1-e2e07-01');
       const configRs = stripRustCommentsAndTests(
@@ -797,41 +824,62 @@ export const cases: E2ECase[] = [
       const defaultBlock = extractRustBlock(configRs, /\bimpl\s+Default\s+for\s+Config\b/);
       const defaultMatch = defaultBlock.match(/native_graphics:\s*(true|false)/);
       assert.ok(defaultMatch, 'Config::default() must declare native_graphics');
-      if (defaultMatch[1] !== 'false') {
-        return gapOrFail(ctx.mode, 'Config::default().native_graphics is still true');
+      if (defaultMatch[1] !== 'true') {
+        return gapOrFail(ctx.mode, 'Config::default().native_graphics must default to true');
       }
       const argsFn = extractRustFnBody(configRs, 'arguments_with_options');
       assert.equal(
-        argsFn.includes('--disable-spoofing=font,audio,gpu"'),
-        false,
-        'Unconditional font/audio/gpu disable-spoofing must be removed',
+        argsFn.includes('--disable-spoofing=font,audio,gpu,canvas,clientrects'),
+        true,
+        'native_graphics=true branch must disable Canvas/ClientRects/GPU/Audio/Font spoofing',
       );
-      assert.equal(argsFn.includes('--fingerprint-screen-width='), true);
+      assert.equal(
+        argsFn.includes('--disable-spoofing=gpu,audio,font'),
+        true,
+        'opt-in native_graphics=false branch must still preserve native GPU/Audio/Font',
+      );
+      assert.equal(
+        argsFn.includes('--fingerprint-screen-width='),
+        false,
+        'Dead zero-reference --fingerprint-screen-* flags must not be emitted',
+      );
 
       const persistent = await launchPersistentProfile({
         repoRoot: ctx.repoRoot,
         sandbox: sb,
         profileName: 'e2e07-native-graphics',
         headless: true,
-        argsOptions: { seed: 777888999 },
+        argsOptions: { seed: 777888999, disableSpoofing: 'font,audio,gpu,canvas,clientrects' },
         allowedUrlPrefixes: [],
       });
       const page = await persistent.context.newPage();
-      const canvasHash = await page.evaluate(() => {
+      const probe = await page.evaluate(() => {
+        const el = document.createElement('div');
+        el.style.cssText = 'position:fixed;left:0;top:0;width:10px;height:10px;';
+        document.body.appendChild(el);
+        const rect = el.getBoundingClientRect();
         const c = document.createElement('canvas');
         c.width = 64;
         c.height = 16;
         const g = c.getContext('2d');
-        if (!g) return '';
-        g.fillStyle = '#c96442';
+        if (!g) return { dataUrl: '', left: rect.left, top: rect.top, mutated: -1 };
+        g.fillStyle = 'rgb(128,128,128)';
         g.fillRect(0, 0, 64, 16);
-        return c.toDataURL();
+        const img = g.getImageData(0, 0, 64, 16).data;
+        let mutated = 0;
+        for (let i = 0; i < img.length; i += 4) {
+          if (img[i] !== 128 || img[i + 1] !== 128 || img[i + 2] !== 128) mutated += 1;
+        }
+        return { dataUrl: c.toDataURL(), left: rect.left, top: rect.top, mutated };
       });
-      assert.ok(canvasHash.startsWith('data:image/png;base64,'));
+      assert.ok(probe.dataUrl.startsWith('data:image/png;base64,'));
+      assert.equal(probe.left, 0, 'native_graphics=true must not introduce ClientRects offset');
+      assert.equal(probe.top, 0, 'native_graphics=true must not introduce ClientRects offset');
+      assert.equal(probe.mutated, 0, 'native_graphics=true must not mutate solid Canvas pixels');
 
       return {
         status: 'pass',
-        summary: 'native_graphics=false default & pinned Chromium --fingerprint rendering verified',
+        summary: 'native_graphics=true default, dead --fingerprint-screen-* removal & zero Canvas/ClientRects lie triggers verified',
       };
     },
   },
@@ -840,7 +888,7 @@ export const cases: E2ECase[] = [
     id: 'T1-E2E07-02',
     tier: 1,
     features: ['E2E-07'],
-    title: '非默认动态种子派生（无静态 495574189）与屏幕预设映射',
+    title: '非默认动态种子派生（无静态 495574189）与官方 Chrome 补丁版本映射',
     async run(ctx) {
       const sb = await ctx.createSandbox('t1-e2e07-02');
       const configRs = stripRustCommentsAndTests(
@@ -848,7 +896,7 @@ export const cases: E2ECase[] = [
       );
       assert.equal(configRs.includes('495574189'), false, 'Legacy static seed 495574189 must be removed');
       assert.equal(extractRustFnBody(configRs, 'random_seed').includes('SystemRandom'), true);
-      assert.equal(hasRustFn(configRs, 'virtual_screen_preset'), true);
+      assert.equal(hasRustFn(configRs, 'effective_brand_version'), true);
 
       const seeded = await seedSyntheticVault({
         appDataDir: sb.paths.appDataDir,
@@ -2327,7 +2375,7 @@ export const cases: E2ECase[] = [
         assert.equal(bytes.includes(0x0d), false, `${ps1} must use LF without CR`);
       }
 
-      const mdPath = join(sb.paths.homeDir, '.claude', 'agents', 'pro-pool-worker.md');
+      const mdPath = join(sb.paths.homeDir, '.claude', 'agents', 'local-task-worker.md');
       const mdBytes = readFileSync(mdPath);
       assert.equal(mdBytes[0] === 0xef && mdBytes[1] === 0xbb && mdBytes[2] === 0xbf, false);
       assert.equal(mdBytes.includes(0x0d), false);
