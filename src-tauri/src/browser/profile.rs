@@ -307,7 +307,6 @@ pub const CACHE: &[&str] = &[
     "Default/DawnGraphiteCache",
     "Default/DawnWebGPUCache",
     "Default/Service Worker/CacheStorage",
-    "Default/Service Worker/ScriptCache",
     "ShaderCache",
     "GrShaderCache",
     "GraphiteDawnCache",

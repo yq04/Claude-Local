@@ -1,5 +1,5 @@
 // [INPUT]: 本机指纹引擎（优先 /Applications/Claude-Local Browser.app，回退 ~/Applications）、本地版浏览器包标识、配置/资料边界、真实浏览器观测、宿主界面语言与共享操作日志。
-// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
+// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`quota_bridge_revision`/`forbid_quota_bridge`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称防乒乓+OAuth零扩展隔离 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
 // [POS]: 独立浏览器模块的唯一编排入口；改变资料前必须退出浏览器；不自行改系统默认浏览器，只发起系统确认。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
@@ -160,6 +160,10 @@ pub(crate) struct LaunchRuntimeSnapshot {
     #[serde(default)]
     pub quota_bridge_spa_compat: bool,
     #[serde(default)]
+    pub quota_bridge_revision: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forbid_quota_bridge: bool,
+    #[serde(default)]
     pub disable_features: String,
     #[serde(default)]
     pub ipv6_probe_false: bool,
@@ -201,6 +205,12 @@ impl LaunchRuntimeSnapshot {
             enable_quota_bridge: options.enable_quota_bridge,
             quota_bridge_doc_start: options.enable_quota_bridge,
             quota_bridge_spa_compat: options.enable_quota_bridge,
+            quota_bridge_revision: if options.enable_quota_bridge {
+                config::current_quota_bridge_revision()
+            } else {
+                String::new()
+            },
+            forbid_quota_bridge: matches!(options.purpose, config::LaunchPurpose::OAuth),
             disable_features: disable_features.to_string(),
             ipv6_probe_false,
             ech_grease_preserved: true,
@@ -215,10 +225,13 @@ impl LaunchRuntimeSnapshot {
     /// - Core proxy, region, locale, seed, fingerprint, and network flags must match strictly.
     /// - `QuotaSync` (`self.enable_quota_bridge == true`) requires the running process to carry
     ///   the current MV3 bridge (`enable_quota_bridge`, `quota_bridge_doc_start`,
-    ///   `quota_bridge_spa_compat` all true).
-    /// - Ordinary browsing / verification / OAuth (`self.enable_quota_bridge == false`) still
-    ///   cold-starts with 0 extensions, but reuses an already-running browser that mounted the
-    ///   idle bridge instead of killing active tabs in a Browse <-> QuotaSync ping-pong loop.
+    ///   `quota_bridge_spa_compat` all true and matching on-disk `quota_bridge_revision`).
+    /// - `OAuth` (`self.forbid_quota_bridge == true`) enforces strict zero-extension isolation
+    ///   and never reuses a running window that has `enable_quota_bridge == true`.
+    /// - Ordinary browsing / verification (`self.enable_quota_bridge == false` and
+    ///   `!self.forbid_quota_bridge`) still cold-starts with 0 extensions, but reuses an
+    ///   already-running browser that mounted the idle bridge instead of killing active tabs
+    ///   in a Browse <-> QuotaSync ping-pong loop.
     pub(crate) fn drifted_from(&self, previous: &Self) -> bool {
         let core_changed = previous.proxy != self.proxy
             || previous.effective_proxy != self.effective_proxy
@@ -238,6 +251,9 @@ impl LaunchRuntimeSnapshot {
             !previous.enable_quota_bridge
                 || previous.quota_bridge_doc_start != self.quota_bridge_doc_start
                 || previous.quota_bridge_spa_compat != self.quota_bridge_spa_compat
+                || previous.quota_bridge_revision != self.quota_bridge_revision
+        } else if self.forbid_quota_bridge {
+            previous.enable_quota_bridge
         } else {
             false
         }

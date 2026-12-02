@@ -1,8 +1,9 @@
 // [INPUT]: Explicit local pairing ticket, sender.frameId === 0 tab messages, bounded Claude account/org candidates, and projected metadata (subscription, usage, optional kyc_status).
-// [OUTPUT]: Nonce/tab-bound pairing (`tab:{id}` in `chrome.storage.session`, consumed atomically on delivery/expiry so Cloudflare challenge reloads and `/settings/usage` -> `/new#settings/usage` SPA rewrites keep syncing) and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
-// [POS]: Fixed MV3 bridge service worker; fingerprint stays in session storage and never reaches claude.ai.
+// [OUTPUT]: Versioned MV3 bridge service worker (v2 / protocolVersion: 2) with nonce/tab-bound pairing (`tab:{id}` in `chrome.storage.session`, consumed atomically on delivery/expiry so Cloudflare challenge reloads and `/settings/usage` -> `/new#settings/usage` SPA rewrites keep syncing) and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
+// [POS]: Fixed versioned MV3 bridge service worker (`background.v2.js`); fingerprint stays in session storage and never reaches claude.ai.
 "use strict";
 
+const PROTOCOL_VERSION = 2;
 const consumed = new Set();
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FAILURES = new Set(["identity_unavailable", "identity_changed", "usage_unavailable",
@@ -62,7 +63,7 @@ async function pair(message, sender) {
     [nonce]: value,
     [tabKey]: { nonce, expiresAt }
   });
-  return { paired: true };
+  return { paired: true, protocolVersion: PROTOCOL_VERSION };
 }
 
 async function claimTabTask(_message, sender) {

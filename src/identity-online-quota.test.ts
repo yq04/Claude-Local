@@ -19,6 +19,8 @@ test('scheduler admission reports no-dispatch reason and exact retry independent
   expect(text.message).not.toContain('outcomeUnknown');
   expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'request_timeout'}, 0, key => key).message)
     .toBe('quotaOnline.browserFallback.request_timeout');
+  expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'bridge_version_mismatch'}, 0, key => key).message)
+    .toBe('quotaOnline.browserFallback.bridge_version_mismatch');
 });
 
 test('legacy migration is bounded and never invents successful windows or idle rounds', () => {
@@ -756,6 +758,15 @@ test('formatOnlineQuotaStatus and formatSubscriptionAndResets resolve real bilin
     );
     expect(resets.hasAnyData).toBe(true);
     checkNoRawKeyOrLeakedSlot(resets.manualResets!.label, lang);
+
+    const mismatchFallback = formatOnlineQuotaStatus(
+      { status: 'auth_required', browser_fallback_status: 'bridge_version_mismatch' },
+      Date.now(),
+      t
+    );
+    expect(mismatchFallback.isError).toBe(true);
+    checkNoRawKeyOrLeakedSlot(mismatchFallback.message, lang);
+    checkNoRawKeyOrLeakedSlot(t('quotaOnline.bridgeVersionMismatch'), lang);
   }
   setLocale('zh');
 });

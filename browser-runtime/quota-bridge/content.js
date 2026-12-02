@@ -1,7 +1,9 @@
-// [INPUT]: Explicit top-frame `document_start` loopback fragment or tab-bound `claude-local-quota-claim` session claim on `/settings/usage` or SPA-rewritten `/new#settings/usage`, and same-origin Claude account/organization API responses (`/api/account` with `?parts=identity` + `memberships` fallback, subscription, usage `at_wall=1`/`cedar_ember=1`, optional kyc_status).
-// [OUTPUT]: Fingerprint candidates, clean navigation to `https://claude.ai/settings/usage` without URL fragments, allowlisted metadata (including stripped kyc_status) and bounded failure reasons for the local callback without waiting for page bundle `document_idle`, false-triggering on passive Cloudflare `jsd/main.js`, or burning tickets on real Cloudflare challenge interstitials (`cf-mitigated: challenge` / `#challenge-running`).
+// [INPUT]: Explicit top-frame `document_start` loopback fragment (verifying `protocolVersion === 2`) or tab-bound `claude-local-quota-claim` session claim on `/settings/usage` or SPA-rewritten `/new#settings/usage`, and same-origin Claude account/organization API responses (`/api/account` with `?parts=identity` + `memberships` fallback, subscription, usage `at_wall=1`/`cedar_ember=1`, optional kyc_status).
+// [OUTPUT]: Protocol-version handshake guard (fast-failing stale workers via zero-write `POST /{token}/bridge-diagnostic` without navigating to `claude.ai`), fingerprint candidates, clean navigation to `https://claude.ai/settings/usage` without URL fragments, allowlisted metadata (including stripped kyc_status), 5s optional endpoint timeouts, one bounded non-burning recheck on non-reloading Cloudflare `cf-mitigated` challenges, and bounded failure reasons for the local callback.
 // [POS]: Fixed MV3 page bridge; account identity is selected by the local quota_identity fingerprint.
 "use strict";
+const EXPECTED_PROTOCOL_VERSION = 2;
+const CF_RECHECK_DELAY_MS = 2200;
 let quotaRequestDeadlineMs = 0;
 
 function isUsageSyncUrl(url) {
@@ -30,13 +32,17 @@ async function sendBridgeMessage(message) {
   if (window !== window.top) return;
   const url = new URL(location.href);
   if (url.protocol === "http:" && url.hostname === "127.0.0.1" &&
-      Number(url.port) >= 1 && Number(url.port) <= 65535 && /\/[a-f0-9]{48}\/browser\.html$/.test(url.pathname)) {
+      Number(url.port) >= 1 && Number(url.port) <= 65535 && /^\/[a-f0-9]{48}\/browser\.html$/.test(url.pathname)) {
     const fragment = new URLSearchParams(url.hash.slice(1));
     const nonce = fragment.get("quota-sync") || "";
     const quotaIdentity = fragment.get("quota_identity") || "";
     if (!/^[a-f0-9]{48}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(quotaIdentity)) return;
     const response = await sendBridgeMessage({ kind: "claude-local-quota-pair", nonce, quotaIdentity });
     if (response?.paired) {
+      if (response.protocolVersion !== EXPECTED_PROTOCOL_VERSION) {
+        await reportBridgeVersionMismatch(url, nonce);
+        return;
+      }
       location.assign("https://claude.ai/settings/usage");
     }
     return;
@@ -47,6 +53,73 @@ async function sendBridgeMessage(message) {
   const nonce = typeof claim?.nonce === "string" ? claim.nonce : "";
   if (!/^[a-f0-9]{48}$/.test(nonce)) return;
   quotaRequestDeadlineMs = Date.now() + 25_000;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const outcome = await runQuotaSyncAttempt(nonce);
+    if (outcome.status === "done") return;
+    if (outcome.status === "cf_challenge") {
+      if (attempt === 0) {
+        const remaining = quotaRequestDeadlineMs - Date.now();
+        if (remaining <= CF_RECHECK_DELAY_MS + 1500) return;
+        await new Promise((resolve) => setTimeout(resolve, CF_RECHECK_DELAY_MS));
+        if (!isUsageSyncUrl(new URL(location.href))) return;
+        const recheckClaim = await sendBridgeMessage({ kind: "claude-local-quota-claim" });
+        if (recheckClaim?.nonce !== nonce) return;
+        continue;
+      }
+      // Keep the ticket unburned so a subsequent user-completed challenge reload can still sync.
+      return;
+    }
+    await sendFailure(nonce, outcome.reason);
+    return;
+  }
+})();
+
+function renderBridgeMismatchNotice() {
+  if (typeof document === "undefined") return;
+  const apply = () => {
+    try {
+      const target = document.body || document.documentElement;
+      if (!target) return;
+      document.title = "Claude-Local Quota Bridge";
+      const box = document.createElement("main");
+      box.setAttribute("data-bridge-version-mismatch", "true");
+      const heading = document.createElement("h1");
+      heading.textContent = "Claude-Local Quota Bridge version mismatch / 额度同步扩展版本不匹配";
+      const detail = document.createElement("p");
+      detail.textContent = "Close this isolated browser window and retry web quota sync from Claude-Local. / 请关闭当前伴生浏览器窗口后，在 Claude-Local 中重试网页额度同步。";
+      box.append(heading, detail);
+      if (typeof target.replaceChildren === "function") {
+        target.replaceChildren(box);
+      } else {
+        target.textContent = `${heading.textContent} - ${detail.textContent}`;
+      }
+    } catch (_) {}
+  };
+  if (document.body) {
+    apply();
+  } else if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+    document.addEventListener("DOMContentLoaded", apply, { once: true });
+  } else {
+    apply();
+  }
+}
+
+async function reportBridgeVersionMismatch(url, nonce) {
+  renderBridgeMismatchNotice();
+  const diagnosticUrl = new URL(url.pathname.replace(/\/browser\.html$/, "/bridge-diagnostic"), url.origin);
+  try {
+    await fetch(diagnosticUrl.href, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce, reason: "bridge_version_mismatch" }),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error"
+    });
+  } catch (_) {}
+}
+
+async function runQuotaSyncAttempt(nonce) {
   let failure = "identity_unavailable";
   let stage = "identity";
   try {
@@ -58,20 +131,20 @@ async function sendBridgeMessage(message) {
     const accountUuid = match?.matched?.account_uuid;
     const organizationUuid = match?.matched?.organization_uuid;
     if (typeof accountUuid !== "string" || typeof organizationUuid !== "string") {
-      return await sendFailure(nonce);
+      return { status: "failure", reason: "identity_unavailable" };
     }
 
     const encoded = encodeURIComponent(organizationUuid);
     stage = "usage";
     failure = "usage_unavailable";
     const [subscriptionDetails, rawUsage, kycStatus] = await Promise.all([
-      getJsonOptional(`/api/organizations/${encoded}/subscription_details`, 3000),
+      getJsonOptional(`/api/organizations/${encoded}/subscription_details`, 5000),
       getJson(`/api/organizations/${encoded}/usage?at_wall=1&skip_spend=1`),
-      getJsonOptional(`/api/organizations/${encoded}/kyc_status`, 3000)
+      getJsonOptional(`/api/organizations/${encoded}/kyc_status`, 5000)
     ]);
     let usage = rawUsage;
     if (usage && typeof usage === "object" && !Array.isArray(usage) && !usage.cedar_ember) {
-      const cedarUsage = await getJsonOptional(`/api/organizations/${encoded}/usage?cedar_ember=1&skip_spend=1`, 3000);
+      const cedarUsage = await getJsonOptional(`/api/organizations/${encoded}/usage?cedar_ember=1&skip_spend=1`, 5000);
       if (cedarUsage && typeof cedarUsage === "object" && !Array.isArray(cedarUsage)) {
         usage = {
           ...cedarUsage,
@@ -85,7 +158,7 @@ async function sendBridgeMessage(message) {
     const identityAfter = await readIdentity(identity.profileContributed);
     if (!sameIdentity(identity, identityAfter) ||
         !identityAfter.organizationUuids.includes(organizationUuid)) {
-      return await sendFailure(nonce, "identity_changed");
+      return { status: "failure", reason: "identity_changed" };
     }
     const cedar = usage?.cedar_ember;
     const grants = Array.isArray(cedar?.grants) ? cedar.grants.slice(0, 101).map((grant) => ({
@@ -112,17 +185,19 @@ async function sendBridgeMessage(message) {
       nonce,
       snapshot
     });
+    return { status: "done" };
   } catch (error) {
     const reason = error?.quotaFailure || failure;
-    if (stage === "identity" && (
-        error?.cfMitigated === true ||
-        ((reason === "web_access_denied" || reason === "invalid_response") && await isCloudflareChallengePage())
+    if (error?.cfMitigated === true || (
+        stage === "identity" &&
+        (reason === "web_access_denied" || reason === "invalid_response") &&
+        await isCloudflareChallengePage()
     )) {
-      return;
+      return { status: "cf_challenge" };
     }
-    await sendFailure(nonce, reason);
+    return { status: "failure", reason };
   }
-})();
+}
 
 async function isCloudflareChallengePage() {
   if (typeof document === "undefined") return false;
@@ -206,7 +281,12 @@ async function readAccountIdentity() {
     }
     try {
       return await getJson("/api/account?parts=identity");
-    } catch (_) {
+    } catch (fallbackError) {
+      if (fallbackError?.cfMitigated === true ||
+          fallbackError?.quotaFailure === "web_auth_required" ||
+          fallbackError?.quotaFailure === "web_access_denied") {
+        throw fallbackError;
+      }
       throw error;
     }
   }
@@ -236,7 +316,7 @@ async function readTextLimited(response, maximum) {
 async function readIdentity(includeProfile = true) {
   const [accountRes, profileRes, organizationsRes] = await Promise.allSettled([
     readAccountIdentity(),
-    includeProfile ? getJsonOptional("/api/account_profile", 3000) : Promise.resolve(null),
+    includeProfile ? getJsonOptional("/api/account_profile", 5000) : Promise.resolve(null),
     getJson("/api/organizations")
   ]);
   if (accountRes.status !== "fulfilled") {
@@ -360,7 +440,7 @@ function projectWindows(usage) {
   return result;
 }
 
-async function getJsonOptional(path, maxTimeoutMs = 3000) {
+async function getJsonOptional(path, maxTimeoutMs = 5000) {
   try { return await getJson(path, maxTimeoutMs); } catch (_) { return null; }
 }
 

@@ -1649,19 +1649,19 @@ export const cases: E2ECase[] = [
       }
 
       const bgJs = stripJsComments(
-        readRepoText(ctx.repoRoot, 'browser-runtime/quota-bridge/background.js'),
+        readRepoText(ctx.repoRoot, 'browser-runtime/quota-bridge/background.v2.js'),
       );
       const checksFrameId = hasJsTopFrameGuard(bgJs);
       if (!checksFrameId) {
         return gapOrFail(
           ctx.mode,
-          'M2 F8 gap: browser-runtime/quota-bridge/background.js does not enforce sender.frameId !== 0 defense-in-depth',
+          'M2 F8 gap: browser-runtime/quota-bridge/background.v2.js does not enforce sender.frameId !== 0 defense-in-depth',
         );
       }
 
       return {
         status: 'pass',
-        summary: 'background.js enforces sender.frameId === 0 and manifest omits all_frames',
+        summary: 'background.v2.js enforces sender.frameId === 0 and manifest omits all_frames',
       };
     },
   },
@@ -1802,7 +1802,7 @@ export const cases: E2ECase[] = [
     features: ['E2E-09'],
     title: '[Tier 5] MV3 瞬断有界退避重试 (4xx/5xx 不重试) 与 server.rs 冒号前空白拒绝',
     async run(ctx) {
-      const bgJs = readRepoText(ctx.repoRoot, 'browser-runtime/quota-bridge/background.js');
+      const bgJs = readRepoText(ctx.repoRoot, 'browser-runtime/quota-bridge/background.v2.js');
       const serverRs = stripRustCommentsAndTests(
         readRepoText(ctx.repoRoot, 'src-tauri/src/browser/server.rs'),
       );
@@ -1814,7 +1814,7 @@ export const cases: E2ECase[] = [
       );
       assert.equal(parseHeadersFn.includes('key.trim()'), false);
 
-      // Exercise real background.js deliver() in isolated VM:
+      // Exercise real background.v2.js deliver() in isolated VM:
       // 1) Transient TypeError on attempt 1 -> retries and succeeds on attempt 2, replay still rejected
       // 2) HTTP 500 response -> returns ok:false immediately with 1 attempt (zero retry)
       const loadWorkerVm = (fetchImpl: (url: string, init: unknown) => Promise<{ ok: boolean; status?: number }>) => {

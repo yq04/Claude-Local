@@ -420,6 +420,8 @@ mod tests {
             enable_quota_bridge: false,
             quota_bridge_doc_start: false,
             quota_bridge_spa_compat: false,
+            quota_bridge_revision: String::new(),
+            forbid_quota_bridge: false,
             disable_features: "UseDnsHttpsSvcb,AsyncDns,DomainReliability".into(),
             ipv6_probe_false: true,
             ech_grease_preserved: true,

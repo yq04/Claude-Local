@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生浏览器/CLI归属快照、身份列表只读绑定数（identities_read.browser.bound_ids）、网络防漏断路器状态与事件、轻量窗口采样、真实观测事件、共享活动日志、env-pages.css、Pika 图标与双语文案。
- * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
+ * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 旧槽位关闭真实指纹风险提示与一键恢复 `[data-native-graphics-spoof-warning]` + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含 `--host-resolver-rules` 黄色横幅说明 `[data-host-resolver-banner-hint]` 与真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
  * [POS]: 浏览器交互边界；只展示配置、操作与真实观测，页面加载只读，系统对齐和登录删除必须由用户选择；全清理使用默认取消且需勾选确认的 AlertDialog，不新增备份，不影响其他身份资料。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -112,7 +112,11 @@ export function BrowserPanel({ onBusy }: {
             void ksTriggeredEvent.then(f => f());
         };
     }, []);
-    async function act(command: string, args: Record<string, unknown> = {}) {
+    async function act(
+        command: string,
+        args: Record<string, unknown> = {},
+        options: { preserveOtherDraft?: boolean } = {},
+    ) {
         if (gate.current)
             return;
         gate.current = true;
@@ -125,8 +129,13 @@ export function BrowserPanel({ onBusy }: {
             const next = await invoke<BrowserState>(command, { ...args, ...(['browser_launch', 'browser_clear', 'browser_align', 'browser_return_to_cli'].includes(command) ? { onProgress } : {}) });
             if (!live.current) return;
             setState(next);
-            if (command === 'browser_save' || command === 'browser_align' || command === 'browser_return_to_cli')
-                setDraft(next.config);
+            if (command === 'browser_save' || command === 'browser_align' || command === 'browser_return_to_cli') {
+                if (options.preserveOtherDraft) {
+                    setDraft(old => old ? { ...old, native_graphics: next.config.native_graphics } : next.config);
+                } else {
+                    setDraft(next.config);
+                }
+            }
             if (command === 'browser_launch')
                 void refreshKillSwitch();
             activity.finish(true, command === 'browser_clear' ? (args.resetProfile ? "当前身份的浏览器资料已全清理，未保留副本。" : "清理完成，未保留副本。") : command === 'browser_check' ? "机器出口已检测；浏览器结果由实测页上报。" : command === 'browser_return_to_cli' ? 'browser.returnToCliDone' : "操作完成。");
@@ -171,11 +180,13 @@ export function BrowserPanel({ onBusy }: {
     const profileTelemetryMeta = state?.engine_version ? `${profileBaseMeta} · ${state.engine_version}` : profileBaseMeta;
     const routeLabel = draft?.proxy ? draft.proxy : t('browserSafety.proxyManaged');
     const showTimestampPill = Boolean(state?.report_received_at || browserRuntime.status === 'running');
-    const multiBoundNativeGraphicsHint = Boolean(draft?.native_graphics && boundAccountCount >= 2);
+    const spoofedNativeGraphicsWarning = Boolean(state && draft && (!state.config.native_graphics || !draft.native_graphics));
+    const multiBoundNativeGraphicsHint = Boolean(state?.config.native_graphics && draft?.native_graphics && boundAccountCount >= 2);
     const showHeroAlerts = Boolean(
         (!!state && !state.cli_expected_identity) ||
         (state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status)) ||
         (state?.identity?.cli_proxy && !areCliAndBrowserProxiesAligned(draft?.proxy, state.identity.cli_proxy)) ||
+        spoofedNativeGraphicsWarning ||
         multiBoundNativeGraphicsHint,
     );
     function edit<K extends keyof BrowserConfig>(key: K, value: BrowserConfig[K]) { setDraft(old => old ? { ...old, [key]: value } : old); }
@@ -280,6 +291,32 @@ export function BrowserPanel({ onBusy }: {
                             <p className="identity-policy-hint">
                                 {t("browserSafety.cliProxyMismatch", { cliProxy: state.identity.cli_proxy, browserProxy: (draft?.proxy || '').trim() || t("browserSafety.proxyManaged") })}{' '}
                                 <Button variant="secondary" size="small" disabled={disabled} onClick={() => { edit('proxy', toBrowserSocks5ProxyFromCli(state?.identity?.cli_proxy)); setAdvancedOpen(true); }}>{t("browserSafety.syncCliProxy")}</Button>
+                            </p>
+                        )}
+                        {spoofedNativeGraphicsWarning && (
+                            <p className="identity-policy-hint" data-native-graphics-spoof-warning>
+                                {t('browserSafety.nativeGraphicsSpoofWarning')}{' '}
+                                <Button
+                                    variant="secondary"
+                                    size="small"
+                                    data-restore-native-graphics
+                                    disabled={disabled || state?.running}
+                                    loading={busy === 'browser_save'}
+                                    onClick={() => {
+                                        if (!state || !draft) return;
+                                        if (!state.config.native_graphics) {
+                                            void act(
+                                                'browser_save',
+                                                { config: { ...state.config, native_graphics: true } },
+                                                { preserveOtherDraft: true },
+                                            );
+                                        } else {
+                                            edit('native_graphics', true);
+                                        }
+                                    }}
+                                >
+                                    {t('browserSafety.restoreNativeGraphics')}
+                                </Button>
                             </p>
                         )}
                         {multiBoundNativeGraphicsHint && (
@@ -402,6 +439,7 @@ export function BrowserPanel({ onBusy }: {
                             <label htmlFor="browser-proxy">{t("浏览器代理")}</label>
                             <Input id="browser-proxy" placeholder="socks5://127.0.0.1:7899" value={draft?.proxy || ''} disabled={disabled || state?.running} onChange={e => edit('proxy', e.currentTarget.value)} />
                             <p className="system-hint">{t("留空使用 TUN；指定代理须含端口。")}</p>
+                            <p className="system-hint" data-host-resolver-banner-hint>{t('browserSafety.hostResolverBannerNote')}</p>
                         </div>
                     </div>
                     {!draft?.follow_machine && (

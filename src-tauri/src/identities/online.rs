@@ -74,6 +74,7 @@ pub enum BrowserFallbackStatus {
     WebAuthRequired,
     WebAccessDenied,
     RequestTimeout,
+    BridgeVersionMismatch,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1491,6 +1492,7 @@ fn with_browser_fallback(
                 "quotaOnline.browserWebAuthRequired" => BrowserFallbackStatus::WebAuthRequired,
                 "quotaOnline.browserWebAccessDenied" => BrowserFallbackStatus::WebAccessDenied,
                 "quotaOnline.browserRequestTimeout" => BrowserFallbackStatus::RequestTimeout,
+                "quotaOnline.bridgeVersionMismatch" => BrowserFallbackStatus::BridgeVersionMismatch,
                 _ => BrowserFallbackStatus::Unavailable,
             });
             oauth_result
@@ -2204,6 +2206,7 @@ print(json.dumps({'type':'result','result':{'status':'updated','source':'oauth'}
             ("quotaOnline.accountMismatch", BrowserFallbackStatus::AccountMismatch),
             ("quotaOnline.bridgeIdentityUnavailable", BrowserFallbackStatus::IdentityUnavailable),
             ("quotaOnline.browserRequestTimeout", BrowserFallbackStatus::RequestTimeout),
+            ("quotaOnline.bridgeVersionMismatch", BrowserFallbackStatus::BridgeVersionMismatch),
             ("quotaOnline.invalidResponse", BrowserFallbackStatus::InvalidResponse),
         ] {
             let result = with_browser_fallback(oauth.clone(), || Err(error.into()), |_| panic!("failed receiver cannot import"));

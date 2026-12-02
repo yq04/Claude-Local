@@ -35,7 +35,8 @@ export function HelpPanel() {
         { title: t('浏览环境'), lines: [
             t('先保存设置，再打开实测页。'),
             t('identitySafety.browserCacheHint'),
-            t('清空站点数据会删除 Cookie 和会话，不留备份。')
+            t('清空站点数据会删除 Cookie 和会话，不留备份。'),
+            t('browserSafety.hostResolverBannerNote')
         ] },
         { title: t('离线额度'), lines: [
             t('额度来自本地记录与最近一次服务端快照，可能延迟。'),

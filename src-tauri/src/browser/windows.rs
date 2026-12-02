@@ -1,5 +1,5 @@
 // [INPUT]: Windows Chromium 引擎、资源目录、共用资料/随机令牌会话与独立 Claude-Local-Browser 注册名称空间。
-// [OUTPUT]: 本地引擎发现/启动（经 `Cleaner < SlotGate < Browser::gate`、`load_config_ensured_seed`、`LaunchPurpose::Verification`、热态 `LaunchRuntimeSnapshot` 漂移重启、`SingletonLock` 校验与 `notify_browser_activity` 协调）、严格授权链接的独立CLI资料分流与可见失败提示、用户主动默认浏览器注册。
+// [OUTPUT]: 本地引擎发现/启动（经 `Cleaner < SlotGate < Browser::gate`、`load_config_ensured_seed`、普通链接 `LaunchPurpose::Verification` 与外部 OAuth 链接 `LaunchPurpose::OAuth` 严格零扩展漂移重启、`SingletonLock` 校验与 `notify_browser_activity` 协调）、严格授权链接的独立CLI资料分流与可见失败提示、用户主动默认浏览器注册。
 // [POS]: browser 编排的 Windows 平台实现；只接收 URL/文件入口，不执行用户提供的 shell。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use std::os::windows::process::CommandExt;
@@ -121,6 +121,24 @@ pub fn open_urls(app: tauri::AppHandle, args: Vec<String>) {
     });
 }
 
+fn companion_launch_purpose(urls: &[String]) -> config::LaunchPurpose {
+    if oauth_route::needs_identity_guard(urls) {
+        config::LaunchPurpose::OAuth
+    } else {
+        config::LaunchPurpose::Verification
+    }
+}
+
+fn companion_launch_drifted(
+    running: bool,
+    prev: Option<&LaunchRuntimeSnapshot>,
+    desired: &LaunchRuntimeSnapshot,
+) -> bool {
+    running
+        && (quota_connection::launch_config_drifted(prev, desired)
+            || (desired.forbid_quota_bridge && prev.is_none()))
+}
+
 fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<(), String> {
     crate::startup_trace("companion entry");
     // Authorization routing shares identity mutators' Cleaner -> SlotGate(lex) -> Browser::gate order.
@@ -164,16 +182,12 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
             let machine = config::machine()?;
             crate::startup_trace("machine ready");
             config.validate(&machine)?;
-            let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification);
+            let options = config::LaunchOptions::for_purpose(companion_launch_purpose(urls));
             let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
             let mut running = profile::running(&profile)?;
+            let prev_snapshot = state.read_launched_config(&settings, slot);
             kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(slot), &config, &machine)?;
-            if running
-                && quota_connection::launch_config_drifted(
-                    state.read_launched_config(&settings, slot).as_ref(),
-                    &desired,
-                )
-            {
+            if companion_launch_drifted(running, prev_snapshot.as_ref(), &desired) {
                 config::preflight_browser_launch_policy(&config, &machine, true)?;
                 profile::quit(&profile)?;
                 state.clear_launched_config(&settings, slot);
@@ -333,6 +347,86 @@ mod windows_browser_tests {
         assert!(!installer.contains("Claude-Local Browser"));
         assert!(!installer.contains("requirement-french.exe"));
     }
+    #[test]
+    fn non_warming_oauth_external_url_enforces_zero_extension_drift_isolation() {
+        let oauth_urls = vec![
+            "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic".to_string(),
+        ];
+        let cai_oauth_urls = vec![
+            "https://claude.com/cai/oauth/authorize?response_type=code&client_id=synthetic"
+                .to_string(),
+        ];
+        let ordinary_urls = vec!["https://claude.ai/new".to_string()];
+
+        assert_eq!(
+            companion_launch_purpose(&oauth_urls),
+            config::LaunchPurpose::OAuth
+        );
+        assert_eq!(
+            companion_launch_purpose(&cai_oauth_urls),
+            config::LaunchPurpose::OAuth
+        );
+        assert_eq!(
+            companion_launch_purpose(&ordinary_urls),
+            config::LaunchPurpose::Verification
+        );
+        assert_eq!(
+            companion_launch_purpose(&[]),
+            config::LaunchPurpose::Verification
+        );
+
+        let m = config::Machine {
+            platform: "windows".into(),
+            version: "10.0.22631.0".into(),
+            cores: 8,
+            timezone: "America/New_York".into(),
+            languages: vec!["en-US".into()],
+            locale: "en_US".into(),
+            locale_country: "US".into(),
+            location_enabled: Some(false),
+            timezones: vec!["America/New_York".into()],
+            system_proxy: String::new(),
+        };
+        let cfg = config::Config {
+            seed: 42,
+            proxy: "socks5://127.0.0.1:7899".into(),
+            ..config::Config::default()
+        };
+        let qsync_snap = LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            config::LaunchOptions::for_purpose(config::LaunchPurpose::QuotaSync),
+        );
+        let verify_snap = LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification),
+        );
+        let oauth_snap = LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            config::LaunchOptions::for_purpose(config::LaunchPurpose::OAuth),
+        );
+
+        assert!(
+            companion_launch_drifted(true, Some(&qsync_snap), &oauth_snap),
+            "non-warming OAuth URL must reopen when running window mounted MV3 extension"
+        );
+        assert!(
+            companion_launch_drifted(true, None, &oauth_snap),
+            "non-warming OAuth URL must reopen when running window has no launch snapshot"
+        );
+        assert!(
+            !companion_launch_drifted(true, Some(&verify_snap), &oauth_snap),
+            "non-warming OAuth URL may reuse an already zero-extension window"
+        );
+        assert!(
+            !companion_launch_drifted(true, Some(&qsync_snap), &verify_snap),
+            "ordinary Verification launch keeps anti-ping-pong reuse"
+        );
+        assert!(!companion_launch_drifted(false, Some(&qsync_snap), &oauth_snap));
+    }
+
     #[test]
     fn ci_registration_preserves_default_associations() {
         if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {

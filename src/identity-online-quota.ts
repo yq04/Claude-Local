@@ -28,7 +28,8 @@ export type OnlineQuotaReason = 'unsupported_proxy' | 'route_changed' | 'route_r
 export type OnlineQuotaStage = 'route' | 'commit' | 'profile' | 'usage' | 'messages' | 'exit_check' | 'scheduler';
 export type BrowserFallbackStatus = 'profile_not_running' | 'unavailable' | 'deadline_exceeded' | 'cancelled'
   | 'account_mismatch' | 'identity_unavailable' | 'invalid_response' | 'no_quota_update'
-  | 'usage_unavailable' | 'web_auth_required' | 'web_access_denied' | 'request_timeout';
+  | 'usage_unavailable' | 'web_auth_required' | 'web_access_denied' | 'request_timeout'
+  | 'bridge_version_mismatch';
 export type OnlineQuotaRouteMode = 'account_proxy' | 'host_system';
 export type OnlineQuotaRetryScope = 'oauth' | 'all';
 

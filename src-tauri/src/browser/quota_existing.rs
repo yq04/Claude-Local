@@ -1,5 +1,5 @@
 // [INPUT]: An explicit batch query or subscription sync, frozen account fingerprint and an isolated managed browser profile.
-// [OUTPUT]: One bounded, extension-origin, account-bound live usage/subscription snapshot or specific bridge failure on an independent ephemeral loopback listener (250ms first-byte timeout & invalid/concurrent budget isolation against local 32-request DoS); acquires per-slot `SlotGate` and performs controlled reopen into `QuotaSync` when the running profile lacks the on-demand extension; `cfg(test)` exposes the receiver for synthetic native-chain tests; no cookies or browser data are read.
+// [OUTPUT]: One bounded, extension-origin, account-bound live usage/subscription snapshot or specific bridge failure on an independent ephemeral loopback listener (250ms first-byte timeout & invalid/concurrent budget isolation against local 32-request DoS; narrow zero-write `POST /{token}/bridge-diagnostic` fast-fail for stale extension protocol mismatch; immediate `quotaOnline.invalidResponse` convergence on valid-ORIGIN `/quota-sync` JSON deserialization errors); acquires per-slot `SlotGate` and performs controlled reopen into `QuotaSync` when the running profile lacks the current extension revision; `cfg(test)` exposes the receiver for synthetic native-chain tests; no cookies or browser data are read.
 // [POS]: Independent per-request loopback bridge for unified quota reads and web subscription sync; never changes selected identity, global Browser.session, seed, profile or credentials.
 // [PROTOCOL]: Only manual batches may use this bridge; update browser/CLAUDE.md with changes.
 use serde_json::Value;
@@ -194,18 +194,30 @@ fn read_request(
     Some(request)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeDiagnostic {
+    nonce: String,
+    reason: String,
+}
+
 fn reply(stream: &mut TcpStream, code: &str, body: &[u8], html: bool, cors: bool) {
     let kind = if html {
         "text/html; charset=utf-8"
     } else {
         "application/json"
     };
+    let csp = if html {
+        "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'none'; frame-ancestors 'none'"
+    };
     let extra = if cors {
         format!("Access-Control-Allow-Origin: {ORIGIN}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n")
     } else {
         String::new()
     };
-    let head = format!("HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n{extra}\r\n", body.len());
+    let head = format!("HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {csp}\r\n{extra}\r\n", body.len());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
@@ -227,6 +239,8 @@ fn receive_with<T>(
         .port();
     let page = format!("/{token}/browser.html");
     let callback = format!("/{token}/quota-sync");
+    let diagnostic = format!("/{token}/bridge-diagnostic");
+    let loopback_origin = format!("http://127.0.0.1:{port}");
     let deadline = deadline.min(Instant::now() + max_wait);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -252,6 +266,32 @@ fn receive_with<T>(
                             true,
                             false,
                         );
+                    } else if request.path == diagnostic {
+                        // Narrow zero-write diagnostic channel: strictly exact loopback Origin +
+                        // ephemeral token + matching nonce + fixed reason. Never invokes commit_opt
+                        // and never relaxes /quota-sync's chrome-extension:// Origin guard.
+                        if request.origin.as_deref() != Some(loopback_origin.as_str()) {
+                            reply(&mut stream, "403 Forbidden", b"{}", false, false);
+                        } else if request.method != "POST"
+                            || request.content_type.as_deref() != Some("application/json")
+                        {
+                            reply(&mut stream, "400 Bad Request", b"{}", false, false);
+                        } else {
+                            match serde_json::from_slice::<BridgeDiagnostic>(&request.body) {
+                                Ok(diag) if diag.nonce != nonce => {
+                                    reply(&mut stream, "403 Forbidden", b"{}", false, false);
+                                }
+                                Ok(diag) if diag.reason == "bridge_version_mismatch" => {
+                                    eprintln!("[claude-local][quota-bridge] diagnostic fast-fail: bridge_version_mismatch");
+                                    stop_flag.store(true, Ordering::Release);
+                                    reply(&mut stream, "200 OK", b"{\"ok\":true}", false, false);
+                                    return Err("quotaOnline.bridgeVersionMismatch".into());
+                                }
+                                Ok(_) | Err(_) => {
+                                    reply(&mut stream, "400 Bad Request", b"{}", false, false);
+                                }
+                            }
+                        }
                     } else if request.path != callback || request.origin.as_deref() != Some(ORIGIN)
                     {
                         reply(&mut stream, "403 Forbidden", b"{}", false, false);
@@ -267,8 +307,15 @@ fn receive_with<T>(
                     } else {
                         match serde_json::from_slice::<super::quota_bridge::Incoming>(&request.body)
                         {
-                            Err(_) => {
+                            Err(err) => {
+                                eprintln!(
+                                    "[claude-local][quota-bridge] invalid /quota-sync JSON payload (bytes={}, kind={:?})",
+                                    request.body.len(),
+                                    err.classify()
+                                );
+                                stop_flag.store(true, Ordering::Release);
                                 reply(&mut stream, "400 Bad Request", b"{}", false, true);
+                                return Err("quotaOnline.invalidResponse".into());
                             }
                             Ok(incoming) if incoming.nonce != nonce => {
                                 reply(&mut stream, "403 Forbidden", b"{}", false, true);
@@ -674,5 +721,132 @@ mod tests {
         attacker_and_ext.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(result.unwrap_err(), "quotaOnline.browserUsageUnavailable");
+    }
+
+    #[test]
+    fn bridge_diagnostic_fast_fails_only_on_exact_loopback_origin_nonce_and_reason() {
+        let listener = super::super::server::bind().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(48);
+        let nonce = "b".repeat(48);
+        let token_c = token.clone();
+        let nonce_c = nonce.clone();
+
+        let sender = std::thread::spawn(move || {
+            let send = |raw: String| -> String {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.write_all(raw.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = stream.read_to_string(&mut resp);
+                resp
+            };
+            let ok_body = serde_json::json!({"nonce": nonce_c, "reason": "bridge_version_mismatch"}).to_string();
+
+            // 1. Extension origin must be rejected on /bridge-diagnostic (403)
+            let r1 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ));
+            assert!(r1.starts_with("HTTP/1.1 403 Forbidden"), "got {r1}");
+
+            // 2. Wrong port origin must be rejected (403)
+            let r2 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ));
+            assert!(r2.starts_with("HTTP/1.1 403 Forbidden"), "got {r2}");
+
+            // 3. Loopback origin must STILL be rejected on /quota-sync (never relaxes /quota-sync)
+            let r3 = send(format!(
+                "POST /{token_c}/quota-sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ));
+            assert!(r3.starts_with("HTTP/1.1 403 Forbidden"), "got {r3}");
+
+            // 4. Wrong nonce must be rejected (403) and keep listening
+            let bad_nonce = serde_json::json!({"nonce": "c".repeat(48), "reason": "bridge_version_mismatch"}).to_string();
+            let r4 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_nonce}",
+                bad_nonce.len()
+            ));
+            assert!(r4.starts_with("HTTP/1.1 403 Forbidden"), "got {r4}");
+
+            // 5. Unknown reason or extra field must be rejected (400) and keep listening
+            let bad_reason = serde_json::json!({"nonce": nonce_c, "reason": "other"}).to_string();
+            let r5 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_reason}",
+                bad_reason.len()
+            ));
+            assert!(r5.starts_with("HTTP/1.1 400 Bad Request"), "got {r5}");
+
+            let extra_field = serde_json::json!({"nonce": nonce_c, "reason": "bridge_version_mismatch", "usage": {}}).to_string();
+            let r6 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{extra_field}",
+                extra_field.len()
+            ));
+            assert!(r6.starts_with("HTTP/1.1 400 Bad Request"), "got {r6}");
+
+            // 6. Exact loopback origin + token + nonce + reason fast-fails cleanly
+            let r7 = send(format!(
+                "POST /{token_c}/bridge-diagnostic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ));
+            assert!(r7.starts_with("HTTP/1.1 200 OK"), "got {r7}");
+        });
+
+        let started = Instant::now();
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_c = Arc::clone(&committed);
+        let result = receive_with(
+            listener,
+            &token,
+            &nonce,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+            &|| false,
+            move |_| {
+                committed_c.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        sender.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!committed.load(Ordering::Acquire), "diagnostic channel must never commit");
+        assert_eq!(result.unwrap_err(), "quotaOnline.bridgeVersionMismatch");
+    }
+
+    #[test]
+    fn quota_sync_invalid_json_from_valid_origin_fast_fails_instead_of_waiting_until_deadline() {
+        let listener = super::super::server::bind().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(48);
+        let nonce = "b".repeat(48);
+        let token_c = token.clone();
+        let body = serde_json::json!({"nonce": nonce, "unexpected_future_field": true}).to_string();
+
+        let sender = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "POST /{token_c}/quota-sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got {resp}");
+        });
+
+        let started = Instant::now();
+        let result = receive(
+            listener,
+            &token,
+            &nonce,
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+        );
+        sender.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "must fast-fail without waiting for deadline");
+        assert_eq!(result.unwrap_err(), "quotaOnline.invalidResponse");
     }
 }

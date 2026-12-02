@@ -1,5 +1,5 @@
 // [INPUT]: 原生机器快照、独立浏览器配置、LaunchPurpose/LaunchOptions 与实际引擎版本。
-// [OUTPUT]: 含有效国家的机器快照、Windows NT 版本至标准三段式 UA-CH `UniversalApiContract` 映射（`windows_ua_platform_version`）、Windows 官方 Chrome 148 Stable 构建号映射（`effective_brand_version`）、持久化非零种子补全、默认真实设备指纹兼容（`native_graphics: true`，`--disable-spoofing=font,audio,gpu,canvas,clientrects` 避免反爬测谎陷阱；显式关闭时保留 `GPU/Audio/Font` 兼容并按槽位种子隔离 `Canvas/ClientRects`）、移除无效 `--fingerprint-screen-*` 死开关与 `--test-type`、按显式代理/TUN 分域的 Chromium 148 启动参数与 `effective_network_flags` 快照源、适配双跳代理握手的出口国家门禁（连接 `3000ms` / 单源 `4000ms` / 总预算 `6500ms`，受限主机强绑定代理 fail-closed）及阻塞探针桥接。
+// [OUTPUT]: 含有效国家的机器快照、Windows NT 版本至标准三段式 UA-CH `UniversalApiContract` 映射（`windows_ua_platform_version`）、Windows 官方 Chrome 148 Stable 构建号映射（`effective_brand_version`）、持久化非零种子补全、默认真实设备指纹兼容（`native_graphics: true`，`--disable-spoofing=font,audio,gpu,canvas,clientrects` 避免反爬测谎陷阱；显式关闭时保留 `GPU/Audio/Font` 兼容并按槽位种子隔离 `Canvas/ClientRects`）、移除无效 `--fingerprint-screen-*` 死开关与 `--test-type`、按显式代理/TUN 分域的 Chromium 148 启动参数与 `effective_network_flags` 快照源、磁盘 `quota-bridge` 确定性短 SHA-256 修订摘要（`current_quota_bridge_revision`）、适配双跳代理握手的出口国家门禁（连接 `3000ms` / 单源 `4000ms` / 总预算 `6500ms`，受限主机强绑定代理 fail-closed）及阻塞探针桥接。
 // [POS]: 浏览器配置真相源；路径来自宿主，输入不能变成额外命令参数。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #[cfg(target_os = "linux")]
@@ -1014,4 +1014,123 @@ fn quota_bridge_extension() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn push_safe_bridge_rel_path(paths: &mut Vec<String>, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        return false;
+    }
+    let rel = Path::new(trimmed);
+    if !rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    paths.push(trimmed.to_string());
+    true
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn check_unlinked_bridge_file(dir: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut current = dir.to_path_buf();
+    for component in Path::new(rel).components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if crate::cleaner::linked(&meta) {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(&current).ok()?;
+    (meta.is_file() && !crate::cleaner::linked(&meta)).then_some(current)
+}
+
+/// Computes a deterministic 16-hex SHA-256 revision over `manifest.json` and the
+/// effective MV3 worker/content-script files it references, ignoring unrelated
+/// stray or historical backup files and failing closed on links or traversal paths.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_quota_bridge_revision_at(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return String::new();
+    };
+    if crate::cleaner::linked(&dir_meta) || !dir_meta.is_dir() {
+        return String::new();
+    }
+    let Some(manifest_path) = check_unlinked_bridge_file(dir, "manifest.json") else {
+        return String::new();
+    };
+    let Ok(manifest_bytes) = std::fs::read(&manifest_path) else {
+        return String::new();
+    };
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
+        return String::new();
+    };
+
+    let mut rel_paths = vec!["manifest.json".to_string()];
+    if let Some(worker) = manifest
+        .pointer("/background/service_worker")
+        .and_then(serde_json::Value::as_str)
+    {
+        if !push_safe_bridge_rel_path(&mut rel_paths, worker) {
+            return String::new();
+        }
+    }
+    if let Some(scripts) = manifest
+        .get("content_scripts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in scripts {
+            for field in ["js", "css"] {
+                if let Some(items) = entry.get(field).and_then(serde_json::Value::as_array) {
+                    for item in items.iter().filter_map(serde_json::Value::as_str) {
+                        if !push_safe_bridge_rel_path(&mut rel_paths, item) {
+                            return String::new();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rel_paths.sort();
+    rel_paths.dedup();
+
+    let mut hasher = Sha256::new();
+    for rel in rel_paths {
+        let Some(path) = check_unlinked_bridge_file(dir, &rel) else {
+            return String::new();
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return String::new();
+        };
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update([0xffu8]);
+    }
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub(crate) fn current_quota_bridge_revision() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        quota_bridge_extension()
+            .map(|dir| compute_quota_bridge_revision_at(&dir))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
 }

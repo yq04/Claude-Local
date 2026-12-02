@@ -1,5 +1,5 @@
-// [INPUT]: Windows external links, exact Claude OAuth+PKCE URL shape and proven local CLI identity/profile binding.
-// [OUTPUT]: An authorization page in the existing CLI-bound profile (`LaunchPurpose::OAuth` with `enable_quota_bridge: false`, ensured non-zero seed, `LaunchRuntimeSnapshot` drift restart & persistence, Kill-Switch launch-route guard, `SingletonLock` safety check, readiness wait, and `notify_browser_activity`) while the selected warming profile/session stays untouched.
+// [INPUT]: Windows external links, exact Claude OAuth+PKCE URL shape (loopback `/callback` or exact official manual-code `https://platform.claude.com/oauth/code/callback`) and proven local CLI identity/profile binding.
+// [OUTPUT]: An authorization page in the existing CLI-bound profile (`LaunchPurpose::OAuth` with `enable_quota_bridge: false` and strict zero-extension drift isolation via `forbid_quota_bridge`, ensured non-zero seed, `LaunchRuntimeSnapshot` drift restart & persistence, Kill-Switch launch-route guard, `SingletonLock` safety check, readiness wait, and `notify_browser_activity`) while the selected warming profile/session stays untouched.
 // [POS]: Private external-link guard; no general URL IPC, authorization request, credential refresh, URL logging or fallback to warming.
 // [PROTOCOL]: Update header on change and check CLAUDE.md.
 use super::*;
@@ -75,7 +75,20 @@ fn validate_authorization(value: &str) -> Result<ValidatedClaudeOAuthUrl, String
     let client = one("client_id")?;
     let state = one("state")?;
     let challenge = one("code_challenge")?;
-    let redirect = reqwest::Url::parse(&one("redirect_uri")?).map_err(|_| FAILED)?;
+    let raw_redirect = one("redirect_uri")?;
+    let redirect = reqwest::Url::parse(&raw_redirect).map_err(|_| FAILED)?;
+    let is_loopback_callback = redirect.scheme() == "http"
+        && matches!(
+            redirect.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        )
+        && redirect.port().is_some_and(|port| port != 0)
+        && redirect.path() == "/callback";
+    let is_official_manual_callback = raw_redirect == "https://platform.claude.com/oauth/code/callback"
+        && redirect.scheme() == "https"
+        && redirect.host_str() == Some("platform.claude.com")
+        && redirect.port().is_none()
+        && redirect.path() == "/oauth/code/callback";
     if one("response_type")? != "code"
         || one("code_challenge_method")? != "S256"
         || client.is_empty()
@@ -88,13 +101,7 @@ fn validate_authorization(value: &str) -> Result<ValidatedClaudeOAuthUrl, String
         || !challenge
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        || redirect.scheme() != "http"
-        || !matches!(
-            redirect.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        )
-        || redirect.port().is_none_or(|port| port == 0)
-        || redirect.path() != "/callback"
+        || !(is_loopback_callback || is_official_manual_callback)
         || !redirect.username().is_empty()
         || redirect.password().is_some()
         || redirect.query().is_some()
@@ -181,11 +188,10 @@ fn launch_authorization_locked(
     let state = app.state::<Browser>();
     let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
     let mut running = profile::running(&target.profile)?;
+    let prev_snapshot = state.read_launched_config(&target.scope, &target.slot);
     let drifted = running
-        && quota_connection::launch_config_drifted(
-            state.read_launched_config(&target.scope, &target.slot).as_ref(),
-            &desired,
-        );
+        && (quota_connection::launch_config_drifted(prev_snapshot.as_ref(), &desired)
+            || prev_snapshot.is_none());
     super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&target.slot), &config, &machine)?;
     config::preflight_browser_launch_policy(&config, &machine, !running || drifted)?;
     let engine = prepare_engine(app)?;
@@ -315,6 +321,53 @@ mod tests {
             validate_authorization(&valid.replace("claude.ai/", "claude.ai.example.invalid/"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn official_manual_code_callback_is_strictly_allowlisted() {
+        let build = |endpoint: &str, redirect_uri: &str| {
+            let mut url = reqwest::Url::parse(endpoint).unwrap();
+            url.query_pairs_mut()
+                .append_pair("response_type", "code")
+                .append_pair("client_id", "synthetic-client")
+                .append_pair("state", "synthetic-state")
+                .append_pair("code_challenge", &"a".repeat(43))
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("redirect_uri", redirect_uri);
+            url.to_string()
+        };
+        let exact = "https://platform.claude.com/oauth/code/callback";
+        assert!(validate_authorization(&build("https://claude.ai/oauth/authorize", exact)).is_ok());
+        assert!(
+            validate_authorization(&build("https://claude.com/cai/oauth/authorize", exact)).is_ok()
+        );
+        // Reject port overrides (including explicit :443), non-HTTPS, credentials, query, fragment, trailing path, and lookalikes.
+        for bad_redirect in [
+            "https://platform.claude.com:443/oauth/code/callback",
+            "https://platform.claude.com:8443/oauth/code/callback",
+            "http://platform.claude.com/oauth/code/callback",
+            "https://user@platform.claude.com/oauth/code/callback",
+            "https://user:pass@platform.claude.com/oauth/code/callback",
+            "https://platform.claude.com/oauth/code/callback?next=evil",
+            "https://platform.claude.com/oauth/code/callback#frag",
+            "https://platform.claude.com/oauth/code/callback/",
+            "https://platform.claude.com/oauth/code/callback/extra",
+            "https://platform.claude.com/oauth/callback",
+            "https://platform.claude.com.evil.invalid/oauth/code/callback",
+            "https://evil-platform.claude.com/oauth/code/callback",
+            "https://PLATFORM.CLAUDE.COM/oauth/code/callback",
+        ] {
+            assert!(
+                validate_authorization(&build("https://claude.ai/oauth/authorize", bad_redirect))
+                    .is_err(),
+                "must reject malformed/spoofed redirect_uri: {bad_redirect}"
+            );
+        }
+        // Console/API OAuth authorization endpoint itself remains excluded.
+        assert!(!needs_identity_guard(&[build(
+            "https://platform.claude.com/oauth/authorize",
+            exact
+        )]));
     }
     #[test]
     fn oauth_target_requires_proven_current_cli_binding_and_preserves_warming_or_promotion() {

@@ -1809,8 +1809,11 @@ fn explicit_proxy_duet_mode_preserves_h2_stream_pool_and_heals_poisoned_local_st
         &new_qsync_snap
     ));
 
-    // Asymmetric bridge drift: QuotaSync -> BrowseClaudeAi/Verification/OAuth must NOT kill-reopen,
-    // while BrowseClaudeAi -> QuotaSync MUST reopen to mount the MV3 extension.
+    // Asymmetric bridge drift:
+    // - QuotaSync -> BrowseClaudeAi/Verification must NOT kill-reopen (anti-ping-pong).
+    // - QuotaSync -> OAuth MUST reopen to guarantee strict zero-extension isolation.
+    // - BrowseClaudeAi/Verification/OAuth -> OAuth must NOT kill-reopen (already 0-extension).
+    // - BrowseClaudeAi/OAuth -> QuotaSync MUST reopen to mount the MV3 extension.
     let browse_snap = LaunchRuntimeSnapshot::from_config_with_options(
         &duet_cfg,
         &m,
@@ -1830,6 +1833,10 @@ fn explicit_proxy_duet_mode_preserves_h2_stream_pool_and_heals_poisoned_local_st
         Some(&browse_snap),
         &new_qsync_snap
     ));
+    assert!(quota_connection::launch_config_drifted(
+        Some(&oauth_snap),
+        &new_qsync_snap
+    ));
     assert!(!quota_connection::launch_config_drifted(
         Some(&new_qsync_snap),
         &browse_snap
@@ -1838,9 +1845,25 @@ fn explicit_proxy_duet_mode_preserves_h2_stream_pool_and_heals_poisoned_local_st
         Some(&new_qsync_snap),
         &verify_snap
     ));
+    assert!(
+        quota_connection::launch_config_drifted(Some(&new_qsync_snap), &oauth_snap),
+        "OAuth must never reuse a running QuotaSync window with MV3 extension mounted"
+    );
     assert!(!quota_connection::launch_config_drifted(
-        Some(&new_qsync_snap),
+        Some(&browse_snap),
         &oauth_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&verify_snap),
+        &oauth_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&oauth_snap),
+        &oauth_snap
+    ));
+    assert!(!quota_connection::launch_config_drifted(
+        Some(&oauth_snap),
+        &browse_snap
     ));
     assert!(!quota_connection::launch_config_drifted(
         Some(&new_qsync_snap),
@@ -2627,4 +2650,120 @@ fn windows_login_attestation_snapshot_drift_and_version_checks() {
     assert!(!network::platform_version_matches_machine(&win_m, "10.0.0"));
     assert!(network::browser_version_matches_engine("148.0.7778.179", "148.0.7778.215"));
     assert!(!network::browser_version_matches_engine("147.0.7778.179", "148.0.7778.215"));
+}
+
+#[test]
+fn cache_clear_preserves_service_worker_script_cache_while_site_data_clears_service_worker() {
+    assert!(
+        !profile::CACHE.contains(&"Default/Service Worker/ScriptCache"),
+        "CACHE must never delete Service Worker/ScriptCache independently of Service Worker/Database"
+    );
+    assert!(
+        profile::SITE_DATA.contains(&"Default/Service Worker"),
+        "SITE_DATA must continue removing the full Service Worker directory on deep site-data clear"
+    );
+    let root = sample();
+    for name in [
+        "Default/Cache/data",
+        "Default/Service Worker/CacheStorage/blob",
+        "Default/Service Worker/Database/000003.log",
+        "Default/Service Worker/ScriptCache/index",
+    ] {
+        let p = root.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"fixture").unwrap();
+    }
+    profile::clear(&root, false, |_, _| {}).unwrap();
+    assert!(!root.join("Default/Cache").exists());
+    assert!(!root.join("Default/Service Worker/CacheStorage").exists());
+    assert!(
+        root.join("Default/Service Worker/ScriptCache/index").is_file(),
+        "ordinary cache clear must leave Service Worker/ScriptCache intact"
+    );
+    assert!(root.join("Default/Service Worker/Database/000003.log").is_file());
+
+    profile::clear(&root, true, |_, _| {}).unwrap();
+    assert!(!root.join("Default/Service Worker").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn quota_bridge_revision_hash_is_deterministic_and_triggers_drift_on_change_or_legacy_snapshot() {
+    let dir = sample();
+    fs::write(
+        dir.join("manifest.json"),
+        br#"{"manifest_version":3,"version":"2.0.0","background":{"service_worker":"background.v2.js"},"content_scripts":[{"js":["content.js"]}]}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("background.v2.js"), b"const PROTOCOL_VERSION = 2;").unwrap();
+    fs::write(dir.join("content.js"), b"const EXPECTED_PROTOCOL_VERSION = 2;").unwrap();
+
+    let rev1 = config::compute_quota_bridge_revision_at(&dir);
+    assert_eq!(rev1.len(), 16);
+    assert!(rev1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(rev1, config::compute_quota_bridge_revision_at(&dir));
+
+    // Unrelated stray/backup files must not perturb the effective-file digest.
+    fs::write(dir.join("manifest.json.backup-20260101"), b"stale").unwrap();
+    assert_eq!(rev1, config::compute_quota_bridge_revision_at(&dir));
+
+    // Any edit to an effective file changes the digest immediately.
+    fs::write(dir.join("content.js"), b"const EXPECTED_PROTOCOL_VERSION = 3;").unwrap();
+    let rev2 = config::compute_quota_bridge_revision_at(&dir);
+    assert_eq!(rev2.len(), 16);
+    assert_ne!(rev1, rev2);
+
+    // A missing referenced worker fails safe to empty digest.
+    fs::remove_file(dir.join("background.v2.js")).unwrap();
+    assert_eq!(config::compute_quota_bridge_revision_at(&dir), "");
+
+    // Path traversal inside manifest.json fails closed instead of silently skipping.
+    fs::write(
+        dir.join("manifest.json"),
+        br#"{"manifest_version":3,"version":"2.0.0","background":{"service_worker":"../escape.js"},"content_scripts":[{"js":["content.js"]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(config::compute_quota_bridge_revision_at(&dir), "");
+
+    // On Windows test builds, real repo quota-bridge produces a non-empty deterministic revision
+    // and triggers QuotaSync drift against legacy snapshots lacking quota_bridge_revision.
+    let m = machine();
+    let cfg = Config {
+        seed: 777,
+        proxy: "socks5://127.0.0.1:7899".into(),
+        follow_machine: false,
+        language: "en-US".into(),
+        timezone: "America/New_York".into(),
+        native_graphics: true,
+    };
+    let desired_qsync = LaunchRuntimeSnapshot::from_config_with_options(
+        &cfg,
+        &m,
+        config::LaunchOptions::for_purpose(config::LaunchPurpose::QuotaSync),
+    );
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(desired_qsync.quota_bridge_revision.len(), 16);
+        let mut legacy_v047_json = serde_json::to_value(&desired_qsync).unwrap();
+        legacy_v047_json
+            .as_object_mut()
+            .unwrap()
+            .remove("quota_bridge_revision");
+        let legacy_v047: LaunchRuntimeSnapshot = serde_json::from_value(legacy_v047_json).unwrap();
+        assert_eq!(legacy_v047.quota_bridge_revision, "");
+        assert!(quota_connection::launch_config_drifted(
+            Some(&legacy_v047),
+            &desired_qsync
+        ));
+    }
+    let mut prev_other_rev = desired_qsync.clone();
+    prev_other_rev.quota_bridge_revision = "0000000000000000".into();
+    if desired_qsync.quota_bridge_revision != prev_other_rev.quota_bridge_revision {
+        assert!(quota_connection::launch_config_drifted(
+            Some(&prev_other_rev),
+            &desired_qsync
+        ));
+    }
+
+    fs::remove_dir_all(dir).unwrap();
 }
