@@ -4,7 +4,7 @@
  * [POS]: 起始页外部请求的唯一边界；不借宿主代测浏览器出口，不在代理失败时切换直连。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import type {Exit,HostingError} from './browser-model';
+import {hasRirGeoConflict, isDatacenterAsn, normalizeRir, type Exit, type HostingError, type PuritySignals} from './browser-model';
 const CLASSIFICATION_SERVICE='https://api.ipquery.io/';
 const MAX_BODY_BYTES=32768;
 function validIp(ip:string):boolean {
@@ -71,7 +71,68 @@ export function parseExit(value:unknown):Exit {
   };
   if(asnStr)exit.asn=asnStr;
   if(hosting!==undefined)exit.hosting=hosting;
+  const isBroadcast=typeof data.isBroadcast==='boolean'?data.isBroadcast:typeof data.is_broadcast==='boolean'?data.is_broadcast:undefined;
+  const isResidential=typeof data.isResidential==='boolean'?data.isResidential:typeof data.is_residential==='boolean'?data.is_residential:undefined;
+  const subnetCount=typeof data.subnet_proxy_count==='number'&&Number.isInteger(data.subnet_proxy_count)&&data.subnet_proxy_count>=0&&data.subnet_proxy_count<=65535?data.subnet_proxy_count:undefined;
+  const normRir=typeof data.rir==='string'?normalizeRir(data.rir):null;
+  const fraudScore=typeof data.fraudScore==='number'&&Number.isFinite(data.fraudScore)?Math.max(0,Math.min(100,Math.trunc(data.fraudScore))):typeof data.fraud_score==='number'&&Number.isFinite(data.fraud_score)?Math.max(0,Math.min(100,Math.trunc(data.fraud_score))):undefined;
+  if(isBroadcast!==undefined)exit.is_broadcast=isBroadcast;
+  if(isResidential!==undefined)exit.is_residential=isResidential;
+  if(subnetCount!==undefined)exit.subnet_proxy_count=subnetCount;
+  if(normRir)exit.rir=normRir;
+  if(fraudScore!==undefined)exit.fraud_score=fraudScore;
   return exit;
+}
+export function mergeExitPuritySignals(exit:Exit,signals?:PuritySignals|null):Exit {
+  if(!signals)return exit;
+  const next:Exit={...exit};
+  if(typeof signals.is_broadcast==='boolean')next.is_broadcast=signals.is_broadcast;
+  if(typeof signals.is_residential==='boolean')next.is_residential=signals.is_residential;
+  if(typeof signals.subnet_proxy_count==='number'&&Number.isInteger(signals.subnet_proxy_count)&&signals.subnet_proxy_count>=0&&signals.subnet_proxy_count<=65535){
+    next.subnet_proxy_count=signals.subnet_proxy_count;
+  }
+  const normRir=normalizeRir(signals.rir);
+  if(normRir)next.rir=normRir;
+  if(typeof signals.fraud_score==='number'&&Number.isFinite(signals.fraud_score)){
+    next.fraud_score=Math.max(0,Math.min(100,Math.trunc(signals.fraud_score)));
+  }
+  const bgp=normalizeAsn(signals.bgp_asn);
+  if(bgp){
+    if(!next.asn||isDatacenterAsn(bgp)){
+      next.asn=bgp;
+    }
+    if(isDatacenterAsn(bgp)){
+      next.hosting=true;
+    }
+  }
+  if(!next.asn){
+    const fallbackAsn=normalizeAsn(signals.fallback_asn);
+    if(fallbackAsn)next.asn=fallbackAsn;
+  }
+  if(signals.proxycheck_proxy===true||signals.proxycheck_hosting===true){
+    next.hosting=true;
+    if(next.is_residential===undefined)next.is_residential=false;
+  }
+  if(next.is_broadcast===true||next.is_residential===false||(typeof next.subnet_proxy_count==='number'&&next.subnet_proxy_count>0)||hasRirGeoConflict(next.country,next.rir)){
+    next.hosting=true;
+  }
+  if(next.hosting!==undefined){
+    delete next.hosting_error;
+  }
+  const hasReportPurityEvidence=next.hosting!==undefined||next.is_residential!==undefined||next.is_broadcast!==undefined||next.subnet_proxy_count!==undefined||Boolean(next.rir);
+  const responded=typeof signals.sources_responded==='number'?signals.sources_responded:0;
+  if(responded>0&&hasReportPurityEvidence){
+    if(next.hosting_source==='ipquery'||responded>=2){
+      next.hosting_source='multi_source';
+    }else if(next.is_residential!==undefined||next.is_broadcast!==undefined){
+      next.hosting_source='ippure';
+    }else if(next.subnet_proxy_count!==undefined||signals.proxycheck_proxy!==undefined){
+      next.hosting_source='proxycheck';
+    }else if(next.rir||signals.bgp_asn){
+      next.hosting_source='ripe';
+    }
+  }
+  return next;
 }
 function canonicalIp(ip:string):string|null {
   if(!validIp(ip))return null;

@@ -2254,6 +2254,7 @@ fn warming_promotion_aligns_browser_proxy_preserves_baseline_and_writes_slot_pro
         last_probe_country: None,
         last_probe_timezone: None,
         last_probe_at: None,
+        exit_baseline: None,
     };
     super::warming::write_cards(&f.vault, &[card]).unwrap();
     let (slot_w, _) = store.db.bind_warming(&card_id).unwrap();
@@ -2467,6 +2468,7 @@ fn warming_promotion_direct_switch_without_save_current_and_policy_settings_fals
         last_probe_country: None,
         last_probe_timezone: None,
         last_probe_at: None,
+        exit_baseline: None,
     };
     super::warming::write_cards(&f.vault, &[card]).unwrap();
     let (slot_w, _) = store.db.bind_warming(&card_id).unwrap();
@@ -2574,6 +2576,93 @@ fn delete_current_restores_proxy_baseline_and_apply_active_rolls_back_baseline_o
             .unwrap_or_default()
             .is_empty(),
         "delete(\"current\") must clear stale proxy_baseline after restoring global settings"
+    );
+}
+
+#[test]
+fn p0_2_sync_active_settings_proxy_enforces_fast_path_no_settings_policy_and_strips_dotted_keys() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+
+    // Seed settings.json with legacy top-level dotted proxy key & minimal NO_PROXY.
+    f.write(
+        ".claude/settings.json",
+        br#"{"env.HTTP_PROXY":"http://127.0.0.1:7777","env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899","NO_PROXY":"localhost"}}"#,
+    );
+    f.login("acct-p02-a", "org-p02", "tok-a");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    let p_no_settings = Policy {
+        settings: false,
+        ..Policy::default()
+    };
+    store.save_current("Acct P02 A", &p_no_settings, &r).unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct P02 A")
+        .unwrap();
+
+    // Save second account B so we can switch A <-> B with policy.settings == false.
+    store.switch("empty", "Acct P02 A", &p_no_settings, &r).unwrap();
+    f.login("acct-p02-b", "org-p02", "tok-b");
+    store.save_current("Acct P02 B", &p_no_settings, &r).unwrap();
+    let rec_b = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct P02 B")
+        .unwrap();
+
+    // Assign distinct slot proxies: A -> :7901, B -> :7902.
+    let mut relay_cfg = super::orchestrator::config::SmartRelayConfig::default();
+    relay_cfg
+        .slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7901".into());
+    relay_cfg
+        .slot_proxies
+        .insert(rec_b.id.clone(), "http://127.0.0.1:7902".into());
+    super::orchestrator::config::save_config(&f.root, &relay_cfg).unwrap();
+
+    // 1. Switch to A with policy.settings == false MUST STILL pin :7901, strip dotted env.HTTP_PROXY, and write full NO_PROXY!
+    store.switch(&rec_a.id, "Acct P02 B", &p_no_settings, &r).unwrap();
+    let doc_a: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude/settings.json")).unwrap()).unwrap();
+    assert!(doc_a.get("env.HTTP_PROXY").is_none(), "dotted top-level proxy key must be stripped");
+    let env_a = doc_a["env"].as_object().unwrap();
+    for k in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "GRPC_PROXY",
+        "grpc_proxy",
+    ] {
+        assert_eq!(env_a[k].as_str(), Some("http://127.0.0.1:7901"), "key {k}");
+    }
+    assert!(env_a["NO_PROXY"].as_str().unwrap().contains("192.168.0.0/16"));
+    assert!(env_a["no_proxy"].as_str().unwrap().contains("*.local"));
+
+    // 2. Tamper settings.json back to stale :7899 and re-switch same-identity A -> fast path MUST re-sync to :7901!
+    f.write(
+        ".claude/settings.json",
+        br#"{"env.HTTPS_PROXY":"http://127.0.0.1:7899","env":{"HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    store.switch(&rec_a.id, "Acct P02 A", &p_no_settings, &r).unwrap();
+    let doc_fast: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude/settings.json")).unwrap()).unwrap();
+    assert!(doc_fast.get("env.HTTPS_PROXY").is_none());
+    assert_eq!(doc_fast["env"]["HTTPS_PROXY"].as_str(), Some("http://127.0.0.1:7901"));
+
+    // 3. Switch A -> B with policy.settings == false MUST switch live proxy to :7902 (never reverting to :7899)!
+    store.switch(&rec_b.id, "Acct P02 A", &p_no_settings, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7902")
+    );
+    assert_eq!(
+        super::resolve_active_cli_http_proxy_in(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7902")
     );
 }
 

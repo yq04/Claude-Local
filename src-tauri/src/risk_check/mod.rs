@@ -1,5 +1,5 @@
 // [INPUT]: 当前绑定浏览器快照、本机网卡、当前用户已知代理内核的只读配置投影、Claude CLI 只读遥测/MCP 安全边界与手动触发的三路 trace。
-// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS 布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 多信号北美/全球家宽 ISP 与机房 ASN 识别及 IPQuery 回退）的跨域出口结果。
+// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + sub-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由并校验 `198.18.0.0/15,REJECT`）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS 布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/项目级代理冲突（`project_proxy_conflicts`）/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 远端 DNS 解析器防 CN/HK/JP 泄露 + 多槽位出口批量验纯 `slot_audits` + 多源纯净度识别）的跨域出口结果。
 // [POS]: 风控验证原生只读边界门面；保持 `crate::risk_check::*` 公开类型/函数与 `#[tauri::command]` 宏路径不变，绝不读取或输出任何代理密码、节点域名、订阅地址或账号凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 ../CLAUDE.md 与 ./CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,15 @@ pub struct MihomoAudit {
     pub dedicated_listener_port: Option<u16>,
     #[serde(default)]
     pub dedicated_listener_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_rules_fake_ip_guarded: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectProxyConflict {
+    pub project_label: String,
+    pub file_name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -83,6 +92,8 @@ pub struct CliSecurityAudit {
     pub remote_http_mcp_count: usize,
     pub windows_bare_npx_count: usize,
     pub pending_failed_telemetry_files: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_proxy_conflicts: Vec<ProjectProxyConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -123,6 +134,51 @@ pub struct TraceEndpointResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DnsResolverExitResult {
+    pub checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_geo: Option<String>,
+    pub leaked_restricted_region: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotExitPurityAudit {
+    pub slot_label: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_residential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_broadcast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_proxy_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purity_risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConsistencyProbeReport {
     pub context_id: Option<String>,
@@ -133,6 +189,10 @@ pub struct ConsistencyProbeReport {
     pub same_country: Option<bool>,
     pub same_exit_ip: Option<bool>,
     pub unlisted_same_country: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_resolver: Option<DnsResolverExitResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_audits: Vec<SlotExitPurityAudit>,
 }
 
 #[tauri::command]
@@ -173,13 +233,45 @@ pub async fn risk_inspect_local_env(app: tauri::AppHandle) -> Result<LocalRiskSn
     .map_err(|_| "风控环境读取被中断。".to_string())?
 }
 
+fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<(String, String, String)> {
+    use tauri::Manager;
+    let Ok(app_data_dir) = app.path().app_data_dir() else {
+        return Vec::new();
+    };
+    let mut targets: Vec<(String, String, String)> = Vec::new();
+    let relay_cfg = crate::identities::orchestrator::load_config(&app_data_dir);
+    let mut relay_entries: Vec<(String, String)> = relay_cfg.slot_proxies.into_iter().collect();
+    relay_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (idx, (id, raw_proxy)) in relay_entries.into_iter().take(16).enumerate() {
+        let trimmed = raw_proxy.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let short: String = id.chars().take(6).collect();
+        targets.push((
+            format!("relay#{}:{short}", idx + 1),
+            "relay".to_string(),
+            trimmed.to_string(),
+        ));
+    }
+    let browser_root = app_data_dir.join("browser");
+    for (label, proxy) in crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
+    {
+        targets.push((label, "browser".to_string(), proxy));
+    }
+    targets
+}
+
 #[tauri::command]
 pub async fn risk_probe_consistency(
     app: tauri::AppHandle,
 ) -> Result<ConsistencyProbeReport, String> {
     let before_app = app.clone();
-    let context = tauri::async_runtime::spawn_blocking(move || {
-        crate::browser::current_risk_browser_context(&before_app)
+    let (context, slot_targets) = tauri::async_runtime::spawn_blocking(move || {
+        (
+            crate::browser::current_risk_browser_context(&before_app),
+            collect_slot_audit_targets(&before_app),
+        )
     })
     .await
     .map_err(|_| "risk_context_unavailable".to_string())?;
@@ -187,14 +279,25 @@ pub async fn risk_probe_consistency(
         return Err("risk_context_unavailable".into());
     }
 
-    let mut report = probe_consistency_urls(
-        &context.effective_proxy,
-        "https://claude.ai/cdn-cgi/trace",
-        "https://withpersona.com/cdn-cgi/trace",
-        "https://cloudflare-dns.com/cdn-cgi/trace",
-        true,
-    )
-    .await;
+    let proxy_for_trace = context.effective_proxy.clone();
+    let trace_handle = tauri::async_runtime::spawn(async move {
+        probe_consistency_urls(
+            &proxy_for_trace,
+            "https://claude.ai/cdn-cgi/trace",
+            "https://withpersona.com/cdn-cgi/trace",
+            "https://cloudflare-dns.com/cdn-cgi/trace",
+            true,
+        )
+        .await
+    });
+    let batch_handle = tauri::async_runtime::spawn(async move {
+        probe::probe_slot_proxies_batch(slot_targets).await
+    });
+    let mut report = trace_handle
+        .await
+        .map_err(|_| "风控一致性探测被中断。".to_string())?;
+    let slot_audits = batch_handle.await.unwrap_or_default();
+    report.slot_audits = slot_audits;
     let after = tauri::async_runtime::spawn_blocking(move || {
         crate::browser::current_risk_browser_context(&app)
     })

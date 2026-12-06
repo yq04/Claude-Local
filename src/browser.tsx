@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生浏览器/CLI归属快照、身份列表只读绑定数（identities_read.browser.bound_ids）、网络防漏断路器状态与事件、轻量窗口采样、真实观测事件、共享活动日志、env-pages.css、Pika 图标与双语文案。
- * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 旧槽位关闭真实指纹风险提示与一键恢复 `[data-native-graphics-spoof-warning]` + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含 `--host-resolver-rules` 黄色横幅说明 `[data-host-resolver-banner-hint]` 与真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
+ * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 断路器横幅含广播段/非住宅/ASN 漂移原因 + 旧槽位关闭真实指纹风险提示与一键恢复 `[data-native-graphics-spoof-warning]` + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含 `--host-resolver-rules` 黄色横幅说明 `[data-host-resolver-banner-hint]`、代理迁移守卫确认弹窗 `[data-proxy-migration-dialog]` 与真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
  * [POS]: 浏览器交互边界；只展示配置、操作与真实观测，页面加载只读，系统对齐和登录删除必须由用户选择；全清理使用默认取消且需勾选确认的 AlertDialog，不新增备份，不影响其他身份资料。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -12,7 +12,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { AppDialog } from './dialog';
 import { CleanupActivity, useCleanupActivity } from './cleaner-activity';
-import { type BrowserConfig, type BrowserState, type KillSwitchState } from './browser-model';
+import { type BrowserConfig, type BrowserState, type KillSwitchState, type ProxyMigrationAssessment } from './browser-model';
 import type { IdentityState } from './identity-model';
 import { formatBytes } from './cleaner-model';
 import { usePageRefresh } from './app-events';
@@ -20,6 +20,20 @@ import {maskDisplayName, usePreferences} from './settings-model';
 import {useBrowserRuntime} from './use-browser-runtime';
 import {areCliAndBrowserProxiesAligned, toBrowserSocks5ProxyFromCli} from './risk-model';
 import './env-pages.css';
+
+function migrationReasonKey(reason: string): string {
+    switch (reason) {
+        case 'exit_broadcast': return 'browser.migration.reason.exit_broadcast';
+        case 'exit_non_residential': return 'browser.migration.reason.exit_non_residential';
+        case 'exit_dirty_subnet': return 'browser.migration.reason.exit_dirty_subnet';
+        case 'exit_rir_conflict': return 'browser.migration.reason.exit_rir_conflict';
+        case 'exit_hosting': return 'browser.migration.reason.exit_hosting';
+        case 'cross_country': return 'browser.migration.reason.cross_country';
+        case 'cross_asn': return 'browser.migration.reason.cross_asn';
+        case 'cross_city': return 'browser.migration.reason.cross_city';
+        default: return 'browser.migration.reason.probe_unreachable';
+    }
+}
 
 export function BrowserPanel({ onBusy }: {
     onBusy?: (busy: boolean) => void;
@@ -31,6 +45,9 @@ export function BrowserPanel({ onBusy }: {
     const gate = useRef(false), live = useRef(true), snapshotSequence = useRef(0);
     const [accepted, setAccepted] = useState(false), [advancedOpen, setAdvancedOpen] = useState(false);
     const [returnCliBrowser, setReturnCliBrowser] = useState<{expectedIdentity: string; name: string} | null>(null);
+    const [migrationConfirm, setMigrationConfirm] = useState<{config: BrowserConfig; assessment: ProxyMigrationAssessment} | null>(null);
+    const [migrationAccepted, setMigrationAccepted] = useState(false);
+    const [checkingMigration, setCheckingMigration] = useState(false);
     const [boundAccountCount, setBoundAccountCount] = useState(0);
     const browserRuntime = useBrowserRuntime(state?.active_browser_slot, !!state && !busy);
     const activity = useCleanupActivity();
@@ -155,7 +172,7 @@ export function BrowserPanel({ onBusy }: {
             setBusy('');
         }
     }
-    const disabled = !!busy || !state || !draft;
+    const disabled = !!busy || checkingMigration || !state || !draft;
     const changed = state && draft && JSON.stringify(state.config) !== JSON.stringify(draft);
     const cache = state?.cache.filter(x => !x.login) || [];
     const checks = state?.checks || [];
@@ -190,6 +207,29 @@ export function BrowserPanel({ onBusy }: {
         multiBoundNativeGraphicsHint,
     );
     function edit<K extends keyof BrowserConfig>(key: K, value: BrowserConfig[K]) { setDraft(old => old ? { ...old, [key]: value } : old); }
+    async function handleSaveConfig() {
+        if (!draft || !state || gate.current || checkingMigration) return;
+        const proxyChanged = draft.proxy.trim() !== state.config.proxy.trim();
+        if (proxyChanged) {
+            setCheckingMigration(true);
+            setError('');
+            try {
+                const assessment = await invoke<ProxyMigrationAssessment>('browser_check_proxy_migration', { proxy: draft.proxy });
+                if (!live.current) return;
+                if (assessment.requires_confirmation) {
+                    setMigrationAccepted(false);
+                    setMigrationConfirm({ config: draft, assessment });
+                    return;
+                }
+            } catch (e) {
+                if (live.current) setError(String(e));
+                return;
+            } finally {
+                if (live.current) setCheckingMigration(false);
+            }
+        }
+        await act('browser_save', { config: draft });
+    }
     return <section className="system-page browser-page">
         <header className="cleanup-title browser-header">
             <h1>{t("浏览环境")}</h1>
@@ -208,11 +248,24 @@ export function BrowserPanel({ onBusy }: {
                                       expected: killSwitch.expected_country || '-',
                                       observed: killSwitch.observed_country || '-',
                                   })
-                                : killSwitch.reason_code === 'exit_datacenter'
-                                    ? t('browser.killSwitch.reasonExitDatacenter', {
+                                : killSwitch.reason_code === 'exit_broadcast'
+                                    ? t('browser.killSwitch.reasonExitBroadcast', {
                                           observed: killSwitch.observed_country || '-',
                                       })
-                                    : t('browser.killSwitch.reasonGeneric')}
+                                    : killSwitch.reason_code === 'exit_non_residential'
+                                        ? t('browser.killSwitch.reasonExitNonResidential', {
+                                              observed: killSwitch.observed_country || '-',
+                                          })
+                                        : killSwitch.reason_code === 'exit_asn_drift'
+                                            ? t('browser.killSwitch.reasonExitAsnDrift', {
+                                                  expected: killSwitch.expected_country || '-',
+                                                  observed: killSwitch.observed_country || '-',
+                                              })
+                                            : killSwitch.reason_code === 'exit_datacenter'
+                                                ? t('browser.killSwitch.reasonExitDatacenter', {
+                                                      observed: killSwitch.observed_country || '-',
+                                                  })
+                                                : t('browser.killSwitch.reasonGeneric')}
                     </p>
                 </div>
                 <Button size="small" variant="secondary" data-kill-switch-dismiss disabled={killSwitchBusy} onClick={() => void dismissKillSwitch()}>
@@ -461,7 +514,7 @@ export function BrowserPanel({ onBusy }: {
                             <label className="browser-toggle" data-kill-switch-toggle><Checkbox checked={killSwitch?.enabled ?? true} disabled={disabled || killSwitchBusy} onCheckedChange={v => void toggleKillSwitch(v === true)} />{t('browser.killSwitch.toggleLabel')}</label>
                         </div>
                         <div className="system-card-actions">
-                            <Button variant="secondary" size="small" disabled={disabled || state?.running || !changed} loading={busy === 'browser_save'} onClick={() => draft && void act('browser_save', { config: draft })}>{t("保存设置")}</Button>
+                            <Button variant="secondary" size="small" disabled={disabled || state?.running || !changed || checkingMigration} loading={busy === 'browser_save' || checkingMigration} onClick={() => void handleSaveConfig()}>{t("保存设置")}</Button>
                         </div>
                     </div>
                     <p className="system-hint browser-fingerprint-hint" data-native-graphics-hint>{t(draft?.native_graphics ? 'browserSafety.nativeGraphicsOnHint' : 'browserSafety.nativeGraphicsOffHint')}</p>
@@ -484,6 +537,35 @@ export function BrowserPanel({ onBusy }: {
                 void act('browser_return_to_cli', {expectedIdentity: target.expectedIdentity});
             }}>{t('browser.returnToCli')}</Button></>}>
             <div className="identity-confirm" data-return-cli-dialog><strong>{returnCliBrowser?.name}</strong><p>{t('browser.verificationScope')}</p></div>
+        </AppDialog>
+        <AppDialog alert open={!!migrationConfirm} onOpenChange={open => { if (!open && !busy) { setMigrationConfirm(null); setMigrationAccepted(false); } }}
+            title={t('browser.migration.title')} description={t('browser.migration.desc')}
+            footer={<><Button variant="secondary" data-dialog-cancel disabled={!!busy} onClick={() => { setMigrationConfirm(null); setMigrationAccepted(false); }}>{t('取消')}</Button><Button variant="secondary" className="identity-delete-button" data-migration-confirm disabled={!!busy || !migrationAccepted || !migrationConfirm} onClick={() => {
+                if (!migrationConfirm || !migrationAccepted) return;
+                const nextCfg = migrationConfirm.config;
+                setMigrationConfirm(null);
+                setMigrationAccepted(false);
+                void act('browser_save', { config: nextCfg, confirmMigration: true });
+            }}>{t('browser.migration.confirmBtn')}</Button></>}>
+            {migrationConfirm && (
+                <div className="identity-confirm" data-proxy-migration-dialog>
+                    {migrationConfirm.assessment.previous_baseline && (
+                        <p><strong>{t('browser.migration.prevLabel')}</strong> {[migrationConfirm.assessment.previous_baseline.country, migrationConfirm.assessment.previous_baseline.city, migrationConfirm.assessment.previous_baseline.asn, migrationConfirm.assessment.previous_baseline.rir].filter(Boolean).join(' · ')}</p>
+                    )}
+                    {migrationConfirm.assessment.target_exit && (
+                        <p><strong>{t('browser.migration.nextLabel')}</strong> {[migrationConfirm.assessment.target_exit.country, migrationConfirm.assessment.target_exit.city, migrationConfirm.assessment.target_exit.asn || migrationConfirm.assessment.target_exit.isp, migrationConfirm.assessment.target_exit.rir].filter(Boolean).join(' · ')}</p>
+                    )}
+                    {migrationConfirm.assessment.probe_error && (
+                        <p className="system-feedback error">{migrationConfirm.assessment.probe_error}</p>
+                    )}
+                    <ul>
+                        {migrationConfirm.assessment.reasons.map(reason => (
+                            <li key={reason}>{t(migrationReasonKey(reason))}</li>
+                        ))}
+                    </ul>
+                    <Checkbox checked={migrationAccepted} onCheckedChange={value => setMigrationAccepted(value === true)} label={t('browser.migration.confirmCheckbox')} />
+                </div>
+            )}
         </AppDialog>
         <AppDialog alert={confirm === 'reset'} className={confirm === 'reset' ? 'identity-delete-alert' : undefined} open={confirm !== null} onOpenChange={v => { if (!v) { setConfirm(null); setAccepted(false); } }} title={confirm === 'reset' ? t("全清理浏览器") : t("对齐美国系统环境")} description={confirm === 'reset' ? t("永久删除当前身份的全部本地浏览器资料，不创建备份。") : t("先核验代理实际在美国，再将机器时区设为出口时区、首选语言设为 en-US、区域设为 en_US，并关闭系统定位。时区可能需要管理员授权。")} footer={<><Button variant="secondary" data-dialog-cancel onClick={() => { setConfirm(null); setAccepted(false); }}>{t("取消")}</Button><Button className={confirm === 'reset' ? 'identity-delete-button' : undefined} variant="secondary" disabled={!!busy || (confirm === 'reset' && !accepted)} onClick={() => { const action = confirm; if (action === 'reset' && !accepted) return; setConfirm(null); setAccepted(false); void act(action === 'reset' ? 'browser_clear' : 'browser_align', action === 'reset' ? { includeSiteData: true, resetProfile: true } : {}); }}>{confirm === 'reset' ? t("确认全清理") : t("检测并应用")}</Button></>}>
             {confirm === 'reset' ? <div className="identity-confirm"><div className="identity-delete-warning"><span aria-hidden="true">!</span><strong>{t("警告：此操作不可撤销，不会创建新备份。")}</strong></div><p>{t("登录状态、密码与密钥、书签、历史、扩展、设置和缓存将全部移除。")}</p><p>{t("其他身份的浏览器资料和身份保险库不受影响。")}</p><Checkbox checked={accepted} onCheckedChange={value => setAccepted(value === true)} label={t("我知道此操作无法撤销")} /></div> : <p>{t("不会修改代理节点。若机器与浏览器出口不同，需在代理工具中统一系统路由。更改系统语言后，部分应用需重新启动或注销。")}</p>}

@@ -27,7 +27,9 @@ test('出口解析提取 ASN 与机房 hosting 标识并区分 ISP 宽带与 IDC
   expect(residential.asn).toBe('AS7922');
   expect(classifyExitIsp(residential)).toBe('unknown');
   expect(classifyExitIsp({...residential,hosting:false})).toBe('isp');
-  expect(classifyExitIsp({...residential,isp:'',asn:undefined,hosting:false})).toBe('isp');
+  // P0-1 #3: single-source hosting=false without residential ASN/ISP or multi-source is_residential=true MUST NOT greenwash to 'isp'.
+  expect(classifyExitIsp({...residential,isp:'',asn:undefined,hosting:false})).toBe('unknown');
+  expect(classifyExitIsp({...residential,isp:'',asn:undefined,hosting:false,is_residential:true})).toBe('isp');
   const datacenter=parseExit({ip:'203.0.113.20',country_code:'US',timezone:'America/New_York',asn:'AS14061',org:'DigitalOcean, LLC'});
   expect(datacenter.asn).toBe('AS14061');
   expect(classifyExitIsp(datacenter)).toBe('hosting');
@@ -50,7 +52,9 @@ test('缺少机房字段时沿浏览器路由补充同 IP 分类并保留地理�
   expect(calls[1].options?.signal).toBeInstanceOf(AbortSignal);
   expect(exit).toMatchObject({ip:baseExit.ip,country:'JP',city:'Tokyo',timezone:'Asia/Tokyo',isp:'Unlisted fixture carrier',asn:'AS12345',hosting:false,hosting_source:'ipquery'});
   expect(exit.hosting_error).toBeUndefined();
-  expect(classifyExitIsp(exit)).toBe('isp');
+  // Unlisted carrier with single-source hosting=false stays 'unknown' until multi-source residential confirmation.
+  expect(classifyExitIsp(exit)).toBe('unknown');
+  expect(classifyExitIsp({...exit,is_residential:true})).toBe('isp');
 });
 test('明确机房标识不再查询，缺少分类目录的旧调用不新增请求',async()=>{
   for(const hosting of [true,false,undefined]){
@@ -192,4 +196,89 @@ test('api.ipquery.io 主服务单次返回全量地理与分类；其 429 时无
     classifier,
   );
   await expect(htmlAndNetErr).rejects.toThrow('api.ipquery.io：出口检测返回无效数据；ipinfo.io：网络连接失败；api.ip.sb：请求超时');
+});
+
+test('P0-1 收紧住宅白名单、阻断 Tier-1 骨干网/广播段/非住宅/脏子网/RIR 冲突并合并本地多源验纯',async()=>{
+  const {classifyBrowserExitIsp,getExitPurityRiskReason,hasRirGeoConflict}=await import('./browser-model');
+  const {mergeExitPuritySignals}=await import('./browser-network');
+
+  // Exact :7901-style European RIPE IPXO / Verizon-Business / NTT America AS2914 broadcast block MUST be hard-blocked.
+  const leasedBroadcast={
+    ip:'198.51.100.79',
+    country:'US',
+    city:'Los Angeles',
+    timezone:'America/Los_Angeles',
+    isp:'VERIZON-BUSINESS',
+    asn:'AS2914',
+    hosting:false,
+    is_broadcast:true,
+    is_residential:false,
+    subnet_proxy_count:12,
+    rir:'RIPE',
+  };
+  expect(classifyExitIsp(leasedBroadcast)).toBe('hosting');
+  expect(classifyBrowserExitIsp(leasedBroadcast)).toBe('hosting');
+  expect(getExitPurityRiskReason(leasedBroadcast)).toBe('broadcast');
+
+  // Tier-1 transit ASNs and commercial lease keywords MUST all classify as hosting.
+  for(const asn of ['AS2914','AS3356','AS1299','AS6453','AS3257','AS6762','AS3491','AS9002']){
+    expect(classifyBrowserExitIsp({country:'US',isp:'NTT America',asn,hosting:false})).toBe('hosting');
+  }
+  for(const isp of ['IPXO LLC','NetUtils Corp','Internet Utilities Inc','AbuseRadar Network']){
+    expect(classifyBrowserExitIsp({country:'US',isp,asn:'AS64512',hosting:false})).toBe('hosting');
+  }
+
+  // Tightened residential whitelist: bare NTT / Verizon-Business / UUNET / bare PCCW MUST NOT pass as residential.
+  expect(classifyBrowserExitIsp({country:'US',isp:'NTT America, Inc.',asn:'AS64512',hosting:false})).toBe('unknown');
+  expect(classifyBrowserExitIsp({country:'US',isp:'VERIZON-BUSINESS',asn:'AS64512',hosting:false})).toBe('unknown');
+  expect(classifyBrowserExitIsp({country:'US',isp:'UUNET Technologies',asn:'AS702',hosting:false})).toBe('unknown');
+  expect(classifyBrowserExitIsp({country:'HK',isp:'PCCW Global',asn:'AS64512',hosting:false})).toBe('unknown');
+  // Legitimate residential carriers still pass.
+  expect(classifyBrowserExitIsp({country:'US',isp:'MCI Communications Services, Inc. d/b/a Verizon Business',asn:'AS701',hosting:false})).toBe('isp');
+  expect(classifyBrowserExitIsp({country:'JP',isp:'NTT Communications Corporation',asn:'AS4713',hosting:false})).toBe('isp');
+  expect(classifyBrowserExitIsp({country:'HK',isp:'HKT Limited',asn:'AS4760',hosting:false})).toBe('isp');
+
+  // RIR/GeoIP mismatch and dirty subnet triggers.
+  expect(hasRirGeoConflict('US','RIPE')).toBe(true);
+  expect(hasRirGeoConflict('US','ARIN')).toBe(false);
+  expect(getExitPurityRiskReason({country:'US',isp:'Comcast Cable',asn:'AS7922',hosting:false,rir:'RIPE'})).toBe('rir_geo_mismatch');
+  expect(getExitPurityRiskReason({country:'US',isp:'Comcast Cable',asn:'AS7922',hosting:false,subnet_proxy_count:3})).toBe('dirty_subnet');
+
+  // Local purity signal merge overrides misleading single-source hosting=false.
+  const merged=mergeExitPuritySignals(
+    {ip:'198.51.100.79',country:'US',city:'Los Angeles',timezone:'America/Los_Angeles',isp:'VERIZON-BUSINESS',hosting:false},
+    {is_broadcast:true,is_residential:false,subnet_proxy_count:12,rir:'RIPE',bgp_asn:'AS2914',fraud_score:65,sources_responded:3},
+  );
+  expect(merged).toMatchObject({asn:'AS2914',hosting:true,hosting_source:'multi_source',is_broadcast:true,is_residential:false,subnet_proxy_count:12,rir:'RIPE',fraud_score:65});
+  expect(classifyExitIsp(merged)).toBe('hosting');
+});
+
+test('P0-1 回归：AS701 VERIZON-BUSINESS 拦截、hosting_error 清理、Tier-1 bgp_asn 覆盖与稀疏信号不误置 hosting_source',async()=>{
+  const {classifyBrowserExitIsp}=await import('./browser-model');
+  const {mergeExitPuritySignals}=await import('./browser-network');
+
+  // Bare VERIZON-BUSINESS / Verizon Business MUST NOT pass as residential even when ASN is AS701.
+  expect(classifyBrowserExitIsp({country:'US',isp:'VERIZON-BUSINESS',asn:'AS701',hosting:false})).toBe('unknown');
+  expect(classifyBrowserExitIsp({country:'US',isp:'Verizon Business',asn:'AS701',hosting:false})).toBe('unknown');
+  // Genuine ARIN Verizon FiOS DBA on AS701 still passes.
+  expect(classifyBrowserExitIsp({country:'US',isp:'MCI Communications Services, Inc. d/b/a Verizon Business',asn:'AS701',hosting:false})).toBe('isp');
+  expect(classifyBrowserExitIsp({country:'US',isp:'Verizon Fios',asn:'AS701',hosting:false})).toBe('isp');
+
+  // When ipquery returned hosting_error (e.g. 429) and /purity detects risk, hosting_error MUST be deleted so Report::valid() accepts the report.
+  const mergedWithErr=mergeExitPuritySignals(
+    {ip:'198.51.100.79',country:'US',city:'Los Angeles',timezone:'America/Los_Angeles',isp:'VERIZON-BUSINESS',asn:'AS701',hosting_error:'rate_limited'},
+    {is_broadcast:true,is_residential:false,bgp_asn:'AS2914',sources_responded:2},
+  );
+  expect(mergedWithErr?.asn).toBe('AS2914');
+  expect(mergedWithErr?.hosting).toBe(true);
+  expect(mergedWithErr?.hosting_error).toBeUndefined();
+  expect(mergedWithErr?.hosting_source).toBe('multi_source');
+
+  // Sparse non-hosting bgp_asn or proxycheck_proxy:false without Report::valid() purity fields MUST NOT attach hosting_source.
+  const sparseMerged=mergeExitPuritySignals(
+    {ip:'203.0.113.42',country:'US',city:'San Jose',timezone:'America/Los_Angeles',isp:'Comcast Cable',asn:'AS7922'},
+    {bgp_asn:'AS7922',proxycheck_proxy:false,sources_responded:1},
+  );
+  expect(sparseMerged?.hosting).toBeUndefined();
+  expect(sparseMerged?.hosting_source).toBeUndefined();
 });

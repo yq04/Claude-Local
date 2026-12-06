@@ -1,14 +1,372 @@
 // [INPUT]: 冻结浏览器代理配置、目标地区参数以及用户触发的三路 trace URL。
-// [OUTPUT]: 浏览器 DNS/代理防护投影（parse_browser_dns_guard，对齐 browser::config::proxy 覆盖 http/https/socks5/socks5h 远端 DNS 锁定）、Cloudflare trace 解析及并发验证的一致性报告（ConsistencyProbeReport）。
+// [OUTPUT]: 浏览器 DNS/代理防护投影（parse_browser_dns_guard，对齐 browser::config::proxy 覆盖 http/https/socks5/socks5h 远端 DNS 锁定）、Cloudflare trace 解析、远端 DNS 解析器防 CN/HK/JP 泄露核验（probe_remote_dns_exit_with_url）、多槽位代理批量验纯（probe_slot_proxies_batch）及并发验证的一致性报告（ConsistencyProbeReport）。
 // [POS]: risk_check 子模块：只读浏览器代理语义投影与边缘 trace 出口一致性并发探测。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{
-    is_valid_rfc1918_lan_ipv4, BrowserDnsGuard, ConsistencyProbeReport, TraceEndpointResult,
+    is_valid_rfc1918_lan_ipv4, BrowserDnsGuard, ConsistencyProbeReport, DnsResolverExitResult,
+    SlotExitPurityAudit, TraceEndpointResult,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 const TRACE_BODY_LIMIT: usize = 4096;
+const DNS_RESOLVER_BODY_LIMIT: usize = 8192;
+
+fn contains_ascii_phrase_boundary(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || nbytes.len() > bytes.len() {
+        return false;
+    }
+    for start in 0..=(bytes.len() - nbytes.len()) {
+        if &bytes[start..start + nbytes.len()] == nbytes {
+            let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let end = start + nbytes.len();
+            let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn infer_country_from_dns_geo(geo: &str) -> Option<String> {
+    let lower = geo.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let head = lower
+        .split(" - ")
+        .next()
+        .unwrap_or(&lower)
+        .trim();
+    if head.len() == 2 && head.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(head.to_ascii_uppercase());
+    }
+    const MAP: &[(&str, &str)] = &[
+        ("china", "CN"),
+        ("hong kong", "HK"),
+        ("macao", "MO"),
+        ("macau", "MO"),
+        ("japan", "JP"),
+        ("russia", "RU"),
+        ("russian federation", "RU"),
+        ("iran", "IR"),
+        ("north korea", "KP"),
+        ("belarus", "BY"),
+        ("cuba", "CU"),
+        ("syria", "SY"),
+        ("united states", "US"),
+        ("usa", "US"),
+        ("united kingdom", "GB"),
+        ("canada", "CA"),
+        ("singapore", "SG"),
+        ("germany", "DE"),
+        ("netherlands", "NL"),
+        ("france", "FR"),
+        ("ireland", "IE"),
+        ("australia", "AU"),
+        ("taiwan", "TW"),
+        ("south korea", "KR"),
+        ("korea", "KR"),
+        ("switzerland", "CH"),
+        ("sweden", "SE"),
+    ];
+    for (needle, cc) in MAP {
+        if head == *needle || contains_ascii_phrase_boundary(head, needle) {
+            return Some((*cc).to_string());
+        }
+    }
+    for (needle, cc) in MAP {
+        if contains_ascii_phrase_boundary(&lower, needle) {
+            return Some((*cc).to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_leaked_dns_resolver_country(
+    resolver_country: &str,
+    exit_country: Option<&str>,
+) -> bool {
+    let rc = resolver_country.trim().to_ascii_uppercase();
+    if rc.len() != 2 {
+        return false;
+    }
+    if matches!(
+        rc.as_str(),
+        "CN" | "HK" | "MO" | "RU" | "KP" | "IR" | "BY" | "CU" | "SY"
+    ) || crate::regions::is_unsupported_exit_country(&rc)
+    {
+        return true;
+    }
+    if rc == "JP" {
+        return !exit_country
+            .map(str::trim)
+            .is_some_and(|e| e.eq_ignore_ascii_case("JP"));
+    }
+    false
+}
+
+pub(crate) fn parse_dns_resolver_exit_json(
+    body: &str,
+    exit_country: Option<&str>,
+) -> Option<DnsResolverExitResult> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let dns = val.get("dns").unwrap_or(&val);
+    let ip = dns
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.parse::<IpAddr>().is_ok())
+        .map(str::to_string);
+    let geo = dns
+        .get("geo")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 120)
+        .map(str::to_string);
+    let explicit_cc = dns
+        .get("country_code")
+        .or_else(|| dns.get("country"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase()));
+    let country = explicit_cc.or_else(|| geo.as_deref().and_then(infer_country_from_dns_geo));
+    if ip.is_none() && country.is_none() && geo.is_none() {
+        return None;
+    }
+    let leaked = country
+        .as_deref()
+        .is_some_and(|cc| is_leaked_dns_resolver_country(cc, exit_country));
+    Some(DnsResolverExitResult {
+        checked: true,
+        resolver_ip: ip,
+        resolver_country: country,
+        resolver_geo: geo,
+        leaked_restricted_region: leaked,
+        error: None,
+    })
+}
+
+pub(crate) async fn probe_remote_dns_exit_with_url(
+    proxy: &str,
+    url: &str,
+    exit_country: Option<&str>,
+    unlisted_dns_country: Option<&str>,
+) -> DnsResolverExitResult {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(7));
+    let normalized = crate::browser::config::normalize_reqwest_proxy(proxy);
+    if !normalized.is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(&normalized) {
+            builder = builder.proxy(p);
+        }
+    }
+    let fallback_from_unlisted = |err_code: &str| {
+        if let Some(uc) = unlisted_dns_country
+            .map(str::trim)
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            let upper = uc.to_ascii_uppercase();
+            return DnsResolverExitResult {
+                checked: true,
+                resolver_ip: None,
+                resolver_country: Some(upper.clone()),
+                resolver_geo: Some(format!("cloudflare-dns ({upper})")),
+                leaked_restricted_region: is_leaked_dns_resolver_country(&upper, exit_country),
+                error: Some(err_code.to_string()),
+            };
+        }
+        DnsResolverExitResult {
+            checked: false,
+            resolver_ip: None,
+            resolver_country: None,
+            resolver_geo: None,
+            leaked_restricted_region: false,
+            error: Some(err_code.to_string()),
+        }
+    };
+    let Ok(client) = builder.build() else {
+        return fallback_from_unlisted("client_error");
+    };
+    let resp = match client.get(url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => return fallback_from_unlisted(&format!("HTTP {}", r.status().as_u16())),
+        Err(err) => {
+            return fallback_from_unlisted(if err.is_timeout() {
+                "timeout"
+            } else {
+                "network_error"
+            });
+        }
+    };
+    let mut bytes = Vec::with_capacity(512);
+    let mut stream = resp;
+    while let Ok(Some(chunk)) = stream.chunk().await {
+        if bytes.len() + chunk.len() > DNS_RESOLVER_BODY_LIMIT {
+            return fallback_from_unlisted("body_too_large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return fallback_from_unlisted("invalid_utf8");
+    };
+    parse_dns_resolver_exit_json(text, exit_country)
+        .unwrap_or_else(|| fallback_from_unlisted("invalid_json"))
+}
+
+fn random_edns_url() -> String {
+    let mut raw = [0u8; 16];
+    let ok = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw).is_ok();
+    let nonce = if ok {
+        raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        format!("{nanos:032x}")
+    };
+    format!("https://{nonce}.edns.ip-api.com/json")
+}
+
+fn proxy_port_only(proxy: &str) -> Option<u16> {
+    reqwest::Url::parse(proxy.trim())
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+}
+
+pub(crate) fn build_slot_purity_audit_from_exit(
+    slot_label: String,
+    source: String,
+    proxy_port: Option<u16>,
+    exit: crate::browser::network::Exit,
+) -> SlotExitPurityAudit {
+    let risk = crate::browser::network::exit_purity_risk_reason(&exit)
+        .map(str::to_string)
+        .or_else(|| {
+            if !crate::browser::network::is_confirmed_residential_exit(&exit) {
+                Some("unverified".to_string())
+            } else {
+                None
+            }
+        });
+    SlotExitPurityAudit {
+        slot_label,
+        source,
+        proxy_port,
+        ok: true,
+        ip: (!exit.ip.trim().is_empty()).then_some(exit.ip),
+        country: (!exit.country.trim().is_empty()).then_some(exit.country),
+        city: (!exit.city.trim().is_empty()).then_some(exit.city),
+        asn: exit.asn,
+        isp: (!exit.isp.trim().is_empty()).then_some(exit.isp),
+        rir: exit.rir,
+        is_residential: exit.is_residential,
+        is_broadcast: exit.is_broadcast,
+        subnet_proxy_count: exit.subnet_proxy_count,
+        purity_risk: risk,
+        error: None,
+    }
+}
+
+pub(crate) async fn probe_slot_proxies_batch(
+    targets: Vec<(String, String, String)>,
+) -> Vec<SlotExitPurityAudit> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    // Group distinct targets by normalized proxy endpoint to avoid duplicate network hits.
+    let mut grouped: BTreeMap<String, (Vec<String>, Vec<String>, String)> = BTreeMap::new();
+    for (label, source, raw_proxy) in targets {
+        let trimmed = raw_proxy.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = crate::browser::config::normalize_reqwest_proxy(trimmed);
+        if key.is_empty() {
+            continue;
+        }
+        let entry = grouped
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), Vec::new(), trimmed.to_string()));
+        if !entry.0.contains(&label) {
+            entry.0.push(label);
+        }
+        if !entry.1.contains(&source) {
+            entry.1.push(source);
+        }
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut handles = Vec::new();
+    for (_key, (labels, sources, proxy_url)) in grouped.into_iter().take(16) {
+        let permit_sem = sem.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            let port = proxy_port_only(&proxy_url);
+            let slot_label = labels.join(" / ");
+            let source = sources.join("+");
+            match tokio::time::timeout(
+                Duration::from_secs(7),
+                crate::browser::network::probe(&proxy_url),
+            )
+            .await
+            {
+                Ok(Ok(exit)) => build_slot_purity_audit_from_exit(slot_label, source, port, exit),
+                Ok(Err(err)) => SlotExitPurityAudit {
+                    slot_label,
+                    source,
+                    proxy_port: port,
+                    ok: false,
+                    ip: None,
+                    country: None,
+                    city: None,
+                    asn: None,
+                    isp: None,
+                    rir: None,
+                    is_residential: None,
+                    is_broadcast: None,
+                    subnet_proxy_count: None,
+                    purity_risk: None,
+                    error: Some(err),
+                },
+                Err(_) => SlotExitPurityAudit {
+                    slot_label,
+                    source,
+                    proxy_port: port,
+                    ok: false,
+                    ip: None,
+                    country: None,
+                    city: None,
+                    asn: None,
+                    isp: None,
+                    rir: None,
+                    is_residential: None,
+                    is_broadcast: None,
+                    subnet_proxy_count: None,
+                    purity_risk: None,
+                    error: Some("timeout".into()),
+                },
+            }
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(item) = handle.await {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|item| (item.proxy_port.unwrap_or(u16::MAX), item.slot_label.clone()));
+    results
+}
 
 pub fn parse_browser_dns_guard(
     configured_proxy: &str,
@@ -228,6 +586,8 @@ pub(crate) async fn probe_consistency_urls(
                 same_country: None,
                 same_exit_ip: None,
                 unlisted_same_country: None,
+                dns_resolver: None,
+                slot_audits: Vec::new(),
             };
         }
     };
@@ -249,6 +609,15 @@ pub(crate) async fn probe_consistency_urls(
     let t_isp = if include_isp {
         Some(tauri::async_runtime::spawn(async move {
             crate::browser::network::probe(&proxy_owned).await.ok()
+        }))
+    } else {
+        None
+    };
+    let proxy_for_dns = trimmed.to_string();
+    let t_dns_resolver = if include_isp {
+        let edns_url = random_edns_url();
+        Some(tauri::async_runtime::spawn(async move {
+            probe_remote_dns_exit_with_url(&proxy_for_dns, &edns_url, None, None).await
         }))
     } else {
         None
@@ -287,7 +656,7 @@ pub(crate) async fn probe_consistency_urls(
     }
     if exit_isp.is_none() && include_isp {
         if let Some(ref cip) = claude.ip {
-            exit_isp = crate::browser::network::probe_ip_via_ipquery(&trimmed, cip)
+            let mut fallback_exit = crate::browser::network::probe_ip_via_ipquery(&trimmed, cip)
                 .await
                 .ok()
                 .filter(
@@ -296,6 +665,11 @@ pub(crate) async fn probe_consistency_urls(
                         _ => false,
                     },
                 );
+            if let Some(ref mut exit) = fallback_exit {
+                let signals = crate::browser::network::probe_purity_for_ip(&trimmed, cip).await;
+                crate::browser::network::merge_purity_signals(exit, &signals);
+            }
+            exit_isp = fallback_exit;
         }
     }
     if let Some(ref mut exit) = exit_isp {
@@ -322,6 +696,28 @@ pub(crate) async fn probe_consistency_urls(
         _ => None,
     };
 
+    let mut dns_resolver = match t_dns_resolver {
+        Some(handle) => handle.await.ok(),
+        None => None,
+    };
+    if let Some(ref mut dr) = dns_resolver {
+        if let Some(ref rc) = dr.resolver_country {
+            dr.leaked_restricted_region =
+                is_leaked_dns_resolver_country(rc, claude.country.as_deref());
+        } else if !dr.checked {
+            if let Some(ref uc) = unlisted_dns.country {
+                let upper = uc.trim().to_ascii_uppercase();
+                if upper.len() == 2 {
+                    dr.checked = true;
+                    dr.resolver_country = Some(upper.clone());
+                    dr.resolver_geo = Some(format!("cloudflare-dns ({upper})"));
+                    dr.leaked_restricted_region =
+                        is_leaked_dns_resolver_country(&upper, claude.country.as_deref());
+                }
+            }
+        }
+    }
+
     ConsistencyProbeReport {
         context_id: None,
         claude,
@@ -331,5 +727,7 @@ pub(crate) async fn probe_consistency_urls(
         same_country,
         same_exit_ip,
         unlisted_same_country,
+        dns_resolver,
+        slot_audits: Vec::new(),
     }
 }

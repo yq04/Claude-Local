@@ -1,5 +1,5 @@
 // [INPUT]: SQLite 目录、用户策略、白名单源、已验收归档代次、认证加密与平台凭据桥。
-// [OUTPUT]: 有界主密钥读取、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、防封交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
+// [OUTPUT]: 有界主密钥读取、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、防封交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db` / `resolve_active_cli_http_proxy_in`）、统一 `sync_active_settings_proxy`（覆盖 `save_current`/同号快路径/`policy.settings==false`/`recover`/`recover_clean` 并剥离顶层点分代理键与写入完整 RFC1918/`.local` `NO_PROXY`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
 // [POS]: 身份的文件事务；SQLite 与文件系统由恢复日志与切换前目录快照协调，优先自动自愈回滚，极端中断保底零丢数据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -102,6 +102,107 @@ pub(crate) fn read_proxy_baseline_http_from_vault(vault: &Path) -> Option<Option
     Some(snap.effective_global_http_proxy())
 }
 
+pub(crate) const FULL_SAFE_NO_PROXY: &str =
+    "localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
+fn is_dotted_proxy_or_no_proxy_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "env.http_proxy"
+            | "env.https_proxy"
+            | "env.all_proxy"
+            | "env.grpc_proxy"
+            | "env.no_proxy"
+    )
+}
+
+fn is_protected_no_proxy_host(clean: &str) -> bool {
+    [
+        "claude.ai",
+        "anthropic.com",
+        "claude.com",
+        "claudeusercontent.com",
+        "claudemcpclient.com",
+        "claudemcpcontent.com",
+        "claudepages.dev",
+        "claude.site",
+        "claude.app",
+        "claude.dev",
+        "claude.new",
+        "claudestudio.com",
+        "ant.dev",
+        "antspace.dev",
+        "anthropic.dev",
+        "anthropic.team",
+        "clau.de",
+        "datadoghq.com",
+        "segment.com",
+        "anthropic-api.com",
+        "a-cdn.claude.ai",
+    ]
+    .iter()
+    .any(|p| clean == *p || clean.ends_with(&format!(".{p}")))
+}
+
+fn merge_full_safe_no_proxy(existing: Option<&str>) -> String {
+    let mut tokens: Vec<String> = FULL_SAFE_NO_PROXY
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    if let Some(raw) = existing {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed == "*" {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let host_part = if lower.starts_with('[') {
+                lower.split(']').next().unwrap_or("").trim_start_matches('[')
+            } else {
+                lower.split(':').next().unwrap_or("")
+            };
+            let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
+            if is_protected_no_proxy_host(clean) {
+                continue;
+            }
+            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                tokens.push(trimmed.to_string());
+            }
+        }
+    }
+    tokens.join(",")
+}
+
+fn has_full_safe_no_proxy(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<String> = trimmed
+        .split(',')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.iter().any(|p| p == "*") {
+        return false;
+    }
+    for tok in &parts {
+        let host_part = if tok.starts_with('[') {
+            tok.split(']').next().unwrap_or("").trim_start_matches('[')
+        } else {
+            tok.split(':').next().unwrap_or("")
+        };
+        let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
+        if is_protected_no_proxy_host(clean) {
+            return false;
+        }
+    }
+    FULL_SAFE_NO_PROXY
+        .split(',')
+        .all(|req| parts.iter().any(|p| p == req))
+}
+
 pub(crate) fn effective_global_proxy_with_db(db: &Database, home: &Path) -> Option<String> {
     if let Some(baseline_http) = read_proxy_baseline_http_from_db(db) {
         return baseline_http;
@@ -114,6 +215,28 @@ pub(crate) fn effective_global_proxy(vault: &Path, home: &Path) -> Option<String
         return baseline_http;
     }
     super::orchestrator::config::read_claude_dir_http_proxy(&home.join(".claude"))
+}
+
+pub(crate) fn resolve_active_cli_http_proxy_in(vault: &Path, home: &Path) -> Option<String> {
+    if let (Ok(db), Some(app_dir)) = (Database::open(vault), vault.parent()) {
+        let active_id = super::catalog::current_id(vault, home, &db)
+            .ok()
+            .flatten()
+            .or_else(|| db.get("active").ok().flatten())
+            .filter(|id| super::valid_id(id));
+        if let Some(ref id) = active_id {
+            let relay_cfg = super::orchestrator::config::load_config(app_dir);
+            if let Some(slot_http) = relay_cfg
+                .slot_proxies
+                .get(id)
+                .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
+            {
+                return Some(slot_http);
+            }
+        }
+    }
+    super::orchestrator::config::read_claude_dir_http_proxy(&home.join(".claude"))
+        .or_else(|| effective_global_proxy(vault, home))
 }
 use crate::{
     cleaner::identity::{self, Source},
@@ -1037,6 +1160,14 @@ impl Store {
             serde_json::json!({})
         };
         let root_obj = root_val.as_object_mut().ok_or("设置文件不是 JSON 对象。")?;
+        let dotted_keys: Vec<String> = root_obj
+            .keys()
+            .filter(|k| is_dotted_proxy_or_no_proxy_key(k))
+            .cloned()
+            .collect();
+        for dk in dotted_keys {
+            root_obj.remove(&dk);
+        }
         let env_entry = root_obj
             .entry("env")
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -1047,6 +1178,16 @@ impl Store {
             for k in ALIGN_KEYS {
                 env_map.insert((*k).into(), serde_json::Value::String(proxy_url.into()));
             }
+            let existing_no_proxy = env_map
+                .get("NO_PROXY")
+                .or_else(|| env_map.get("no_proxy"))
+                .and_then(serde_json::Value::as_str);
+            let merged_no_proxy = merge_full_safe_no_proxy(existing_no_proxy);
+            env_map.insert(
+                "NO_PROXY".into(),
+                serde_json::Value::String(merged_no_proxy.clone()),
+            );
+            env_map.insert("no_proxy".into(), serde_json::Value::String(merged_no_proxy));
         }
         let text = serde_json::to_string_pretty(&root_val).map_err(problem)?;
         let payload = format!("{text}\n");
@@ -1089,9 +1230,10 @@ impl Store {
             return false;
         };
         let env_obj = obj.get("env").and_then(serde_json::Value::as_object);
-        PROXY_KEYS.iter().any(|k| {
-            env_obj.is_some_and(|e| e.contains_key(*k)) || obj.contains_key(&format!("env.{k}"))
-        })
+        PROXY_KEYS
+            .iter()
+            .any(|k| env_obj.is_some_and(|e| e.contains_key(*k)))
+            || obj.keys().any(|k| is_dotted_proxy_or_no_proxy_key(k))
     }
     fn settings_proxy_aligned(settings_path: &Path, expected_proxy: &str) -> bool {
         const ALIGN_KEYS: &[&str] = &[
@@ -1126,6 +1268,35 @@ impl Store {
         ALIGN_KEYS
             .iter()
             .all(|k| env_obj.get(*k).and_then(serde_json::Value::as_str) == Some(expected_proxy))
+    }
+    fn settings_proxy_fully_hardened(settings_path: &Path, expected_proxy: &str) -> bool {
+        if !Self::settings_proxy_aligned(settings_path, expected_proxy) {
+            return false;
+        }
+        let Ok(bytes) = crate::cleaner::file_io::read_bytes_retry(settings_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        if obj.keys().any(|k| is_dotted_proxy_or_no_proxy_key(k)) {
+            return false;
+        }
+        let Some(env_obj) = obj.get("env").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        let np_upper = env_obj
+            .get("NO_PROXY")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let np_lower = env_obj
+            .get("no_proxy")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        has_full_safe_no_proxy(np_upper) && has_full_safe_no_proxy(np_lower)
     }
     fn prospective_empty_device_id(&self) -> Result<(String, Option<String>), String> {
         if let Some(promo_id) = self
@@ -1241,7 +1412,7 @@ impl Store {
     fn verify_switch_isolation(
         &self,
         target: &str,
-        policy: &Policy,
+        _policy: &Policy,
         settings_path: &Path,
         incoming_slot_proxy: Option<&str>,
     ) -> Result<Option<&'static str>, String> {
@@ -1303,34 +1474,33 @@ impl Store {
                         }
                     }
                 }
-                if policy.settings {
-                    let expected_proxy = incoming_slot_proxy.map(str::to_string).or_else(|| {
-                        self.vault.parent().and_then(|app_dir| {
-                            let relay_cfg = super::orchestrator::config::load_config(app_dir);
-                            relay_cfg.slot_proxies.get(target).and_then(|raw| {
-                                super::orchestrator::config::normalize_proxy_to_http(raw)
-                            })
+                let expected_proxy = incoming_slot_proxy.map(str::to_string).or_else(|| {
+                    self.vault.parent().and_then(|app_dir| {
+                        let relay_cfg = super::orchestrator::config::load_config(app_dir);
+                        relay_cfg.slot_proxies.get(target).and_then(|raw| {
+                            super::orchestrator::config::normalize_proxy_to_http(raw)
                         })
-                    });
-                    if let Some(expected_proxy) = expected_proxy {
-                        let local_settings_path = self.home.join(".claude/settings.local.json");
-                        let main_ok = Self::settings_proxy_aligned(settings_path, &expected_proxy);
-                        let local_ok = !Self::settings_has_proxy_env_keys(&local_settings_path)
-                            || Self::settings_proxy_aligned(
-                                &local_settings_path,
-                                &expected_proxy,
-                            );
-                        if !main_ok || !local_ok {
-                            return Ok(Some("代理出口对齐未完全成功，请检查设置。"));
-                        }
+                    })
+                });
+                if let Some(expected_proxy) = expected_proxy {
+                    let local_settings_path = self.home.join(".claude/settings.local.json");
+                    let main_ok =
+                        Self::settings_proxy_fully_hardened(settings_path, &expected_proxy);
+                    let local_ok = !Self::settings_has_proxy_env_keys(&local_settings_path)
+                        || Self::settings_proxy_fully_hardened(
+                            &local_settings_path,
+                            &expected_proxy,
+                        );
+                    if !main_ok || !local_ok {
+                        return Ok(Some("代理出口对齐未完全成功，请检查设置。"));
                     }
                 }
             }
         } else if let Some(expected_proxy) = incoming_slot_proxy {
             let local_settings_path = self.home.join(".claude/settings.local.json");
-            let main_ok = Self::settings_proxy_aligned(settings_path, expected_proxy);
+            let main_ok = Self::settings_proxy_fully_hardened(settings_path, expected_proxy);
             let local_ok = !Self::settings_has_proxy_env_keys(&local_settings_path)
-                || Self::settings_proxy_aligned(&local_settings_path, expected_proxy);
+                || Self::settings_proxy_fully_hardened(&local_settings_path, expected_proxy);
             if !main_ok || !local_ok {
                 return Ok(Some("代理出口对齐未完全成功，请检查设置。"));
             }
@@ -1740,6 +1910,7 @@ impl Store {
         self.persist_live_summary(&record.id, live_summary, None);
         self.db.complete(&record.id)?;
         self.finish_warming_promotion(&record.id)?;
+        self.sync_active_settings_proxy(Some(&record.id))?;
         self.db.compact()?;
         super::usage::commit_switch_boundary(
             &self.vault,
@@ -1812,6 +1983,7 @@ impl Store {
             let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
             reporter.log("commit", "running", "正在保存当前身份选择。", 0, Some(1));
             self.db.complete(target)?;
+            self.sync_active_settings_proxy(Some(target))?;
             self.db.compact()?;
             super::usage::commit_switch_boundary(&self.vault, &self.home, live_key.as_deref());
             let _ = self.collect_generations();
@@ -1900,7 +2072,7 @@ impl Store {
         let baseline_global_http = baseline_global_proxy
             .as_ref()
             .and_then(extract_http_proxy_from_env_map);
-        let incoming_slot_proxy = if target != "empty" && policy.settings {
+        let incoming_slot_proxy = if target != "empty" {
             self.vault.parent().and_then(|app_dir| {
                 let relay_cfg = super::orchestrator::config::load_config(app_dir);
                 relay_cfg
@@ -2200,7 +2372,7 @@ impl Store {
                     )?;
                     let _ = identity::maintain_account_caches(&self.home);
                     let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
-                    if proxy_env_mutated && policy.settings {
+                    if proxy_env_mutated {
                         let _ = self.restore_settings_proxy_env_baseline(
                             &settings_path,
                             pre_switch_live_settings_env.as_ref(),
@@ -2293,27 +2465,19 @@ impl Store {
         }
         Ok(())
     }
-    pub fn apply_active_slot_proxy(&mut self) -> Result<bool, String> {
-        self.apply_active_slot_proxy_with_stop_check(|store| store.stopped())
-    }
-    pub(super) fn apply_active_slot_proxy_with_stop_check(
+    pub(super) fn sync_active_settings_proxy(
         &mut self,
-        check_stopped: impl FnOnce(&Self) -> Result<(), String>,
+        active_id: Option<&str>,
     ) -> Result<bool, String> {
-        if self.db.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
-        }
-        check_stopped(self)?;
-        let active_id = super::catalog::current_id(&self.vault, &self.home, &self.db)?
-            .filter(|id| super::valid_id(id))
-            .ok_or_else(|| "当前没有已保存的活跃正式身份，请先保存备份。".to_string())?;
-        let _rec = self.record(&active_id)?;
-        let target_slot_proxy = self.vault.parent().and_then(|app_dir| {
-            let relay_cfg = super::orchestrator::config::load_config(app_dir);
-            relay_cfg
-                .slot_proxies
-                .get(&active_id)
-                .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
+        let valid_active_id = active_id.filter(|id| super::valid_id(id));
+        let target_slot_proxy = valid_active_id.and_then(|id| {
+            self.vault.parent().and_then(|app_dir| {
+                let relay_cfg = super::orchestrator::config::load_config(app_dir);
+                relay_cfg
+                    .slot_proxies
+                    .get(id)
+                    .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
+            })
         });
         let settings_path = self.home.join(".claude/settings.json");
         let settings_local_path = self.home.join(".claude/settings.local.json");
@@ -2331,15 +2495,15 @@ impl Store {
             pre_live_settings_local_env.clone()
         };
         let mut changed = false;
-        if let Some(ref norm_proxy) = target_slot_proxy {
-            let main_aligned = Self::settings_proxy_aligned(&settings_path, norm_proxy);
+        if let (Some(id), Some(ref norm_proxy)) = (valid_active_id, target_slot_proxy) {
+            let main_hardened = Self::settings_proxy_fully_hardened(&settings_path, norm_proxy);
             let local_has_keys = Self::settings_has_proxy_env_keys(&settings_local_path);
-            let local_aligned =
-                !local_has_keys || Self::settings_proxy_aligned(&settings_local_path, norm_proxy);
+            let local_hardened = !local_has_keys
+                || Self::settings_proxy_fully_hardened(&settings_local_path, norm_proxy);
             let next_base = ProxyBaselineSnapshot {
                 settings_env: baseline_settings_env,
                 settings_local_env: baseline_settings_local_env,
-                applied_slot_id: active_id.clone(),
+                applied_slot_id: id.to_string(),
                 applied_proxy: norm_proxy.clone(),
             };
             let baseline_updated = active_proxy_baseline.as_ref() != Some(&next_base);
@@ -2351,12 +2515,12 @@ impl Store {
             }
             let mut main_mutated = false;
             let align_result: Result<(), String> = (|| {
-                if !main_aligned {
+                if !main_hardened {
                     self.align_settings_proxy_env(&settings_path, norm_proxy)?;
                     main_mutated = true;
                     changed = true;
                 }
-                if local_has_keys && !local_aligned {
+                if local_has_keys && !local_hardened {
                     self.align_settings_proxy_env(&settings_local_path, norm_proxy)?;
                     changed = true;
                 }
@@ -2405,14 +2569,33 @@ impl Store {
             changed = true;
         }
         if changed {
-            if let Ok(mut sums) = self.db.summaries() {
-                if let Some(mut sum) = sums.remove(&active_id) {
-                    sum.proxy = super::profile::read(&self.home).proxy;
-                    let _ = self.db.set_summary(&active_id, &sum);
+            if let Some(id) = valid_active_id {
+                if let Ok(mut sums) = self.db.summaries() {
+                    if let Some(mut sum) = sums.remove(id) {
+                        sum.proxy = super::profile::read(&self.home).proxy;
+                        let _ = self.db.set_summary(id, &sum);
+                    }
                 }
             }
         }
         Ok(changed)
+    }
+    pub fn apply_active_slot_proxy(&mut self) -> Result<bool, String> {
+        self.apply_active_slot_proxy_with_stop_check(|store| store.stopped())
+    }
+    pub(super) fn apply_active_slot_proxy_with_stop_check(
+        &mut self,
+        check_stopped: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if self.db.get("recovery")?.is_some() {
+            return Err("请先恢复未完成的身份切换。".into());
+        }
+        check_stopped(self)?;
+        let active_id = super::catalog::current_id(&self.vault, &self.home, &self.db)?
+            .filter(|id| super::valid_id(id))
+            .ok_or_else(|| "当前没有已保存的活跃正式身份，请先保存备份。".to_string())?;
+        let _rec = self.record(&active_id)?;
+        self.sync_active_settings_proxy(Some(&active_id))
     }
     fn finish_warming_promotion(&mut self, id: &str) -> Result<(), String> {
         let was_warming = self
@@ -2550,6 +2733,7 @@ impl Store {
                 &super::profile::summarize_stage_with_ledger(&outgoing, &self.vault),
             );
         }
+        self.sync_active_settings_proxy((!record.empty).then_some(record.id.as_str()))?;
         self.db.compact()?;
         super::usage::commit_switch_boundary(
             &self.vault,
@@ -2680,6 +2864,9 @@ impl Store {
                 );
             }
         }
+        self.sync_active_settings_proxy(
+            (!was_transient && !record.empty).then_some(record.id.as_str()),
+        )?;
         self.db.compact()?;
         if record.empty {
             self.remove_unreferenced_archive_now(&record.archive);

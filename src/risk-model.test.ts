@@ -1245,3 +1245,127 @@ test('getDedicatedListenerPorts and evaluateRiskChecks recognize secondary dedic
   expect(kycRules?.summaryKey).toBe('risk.check.kycRoutingRules.okFull');
   expect(kycRules?.summaryParams).toEqual({port: 7901});
 });
+
+test('P1-1 buildMultiPortClashYaml emits listeners[].rule + sub-rules + 198.18.0.0/15,REJECT + new Claude domains + TUN fail-closed toggle', () => {
+  const snippet = buildMultiPortClashYaml({
+    count: 2,
+    startPort: 7899,
+    groupNames: ['US-Res-1', 'US-Res-2'],
+    tunFailClosed: true,
+  });
+  expect(snippet.yaml).toContain('rule: claude-slot-1-rules');
+  expect(snippet.yaml).toContain('rule: claude-slot-2-rules');
+  expect(snippet.yaml).toContain('sub-rules:');
+  expect(snippet.yaml).toContain('claude-slot-1-rules:');
+  expect(snippet.yaml).toContain('IP-CIDR,198.18.0.0/15,REJECT,no-resolve');
+  expect(snippet.yaml).toContain('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,segment.com,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,a-cdn.claude.ai,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,anthropic-api.com,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,claude.ai,REJECT-DROP');
+  expect(snippet.yaml).toContain('MATCH,US-Res-1');
+  expect(snippet.yaml).toContain('MATCH,US-Res-2');
+
+  const softSnippet = buildMultiPortClashYaml({
+    count: 2,
+    startPort: 7899,
+    groupNames: ['US-Res-1', 'US-Res-2'],
+    tunFailClosed: false,
+  });
+  expect(softSnippet.yaml).not.toContain('REJECT-DROP');
+  expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,claude.ai,US-Res-1');
+  expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,segment.com,US-Res-1');
+  expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,a-cdn.claude.ai,US-Res-1');
+  expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,anthropic-api.com,US-Res-1');
+});
+
+test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns_resolver CN/HK/JP leak, and multi-source purity fail reasons', () => {
+  const baseLocal: LocalRiskSnapshot = {
+    context_id: 'ctx-panoramic',
+    browser: {
+      proxy_configured: true,
+      proxy_scheme: 'socks5',
+      proxy_local_port: 7901,
+      remote_dns_locked: true,
+      target_country: 'US',
+      target_timezone: 'America/Los_Angeles',
+      target_language: 'en-US',
+    },
+    mihomo: {
+      detected: true,
+      config_source: 'running_core',
+      config_source_status: 'confirmed',
+      dns_projection_complete: true,
+      dns_has_encrypted_resolver: true,
+      dns_has_domestic_encrypted: false,
+      client_kind: 'Clash Verge Rev',
+      mixed_port: 7897,
+      allow_lan: false,
+      tun_enabled: true,
+      tun_strict_route: true,
+      dns_enabled: true,
+      dns_enhanced_mode: 'fake-ip',
+      dns_respect_rules: true,
+      dns_has_remote_doh: true,
+      dns_has_domestic_plain: false,
+      dns_has_nameserver_policy: true,
+      has_claude_rules: true,
+      has_persona_rules: true,
+      has_sift_rules: true,
+      has_telemetry_rules: true,
+      has_quic_reject: true,
+      has_geoip_cn: true,
+      dedicated_listener_port: 7899,
+      dedicated_listener_ports: [7899, 7901],
+      sub_rules_fake_ip_guarded: false,
+    },
+    system: {
+      tun_adapter_active: true,
+      secondary_plaintext_dns_active: false,
+      lan_ipv4_candidates: ['192.168.1.10'],
+      public_wan_detected: false,
+    },
+  };
+  const probe: ConsistencyProbeReport = {
+    context_id: 'ctx-panoramic',
+    claude: {domain: 'claude.ai', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.79', latency_ms: 40, error: null},
+    persona: {domain: 'withpersona.com', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.79', latency_ms: 42, error: null},
+    unlisted_dns: {domain: 'cloudflare-dns.com', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.79', latency_ms: 35, error: null},
+    exit_isp: {
+      ip: '198.51.100.79',
+      country: 'US',
+      city: 'Los Angeles',
+      timezone: 'America/Los_Angeles',
+      isp: 'VERIZON-BUSINESS',
+      asn: 'AS2914',
+      hosting: false,
+      is_broadcast: true,
+      is_residential: false,
+      subnet_proxy_count: 12,
+      rir: 'RIPE',
+    },
+    same_country: true,
+    same_exit_ip: true,
+    unlisted_same_country: true,
+    dns_resolver: {
+      checked: true,
+      resolver_ip: '203.0.113.53',
+      resolver_country: 'HK',
+      resolver_geo: 'Hong Kong - Example',
+      leaked_restricted_region: true,
+      error: null,
+    },
+  };
+  const checks = evaluateRiskChecks(baseLocal, probe, false);
+  const kyc = checks.find(c => c.id === 'kyc_routing_rules')!;
+  expect(kyc.status).toBe('warn');
+  expect(kyc.detailKeys).toContain('risk.check.kycRoutingRules.missingSubRuleFakeIpReject');
+
+  const dnsLeak = checks.find(c => c.id === 'mihomo_dns_leak')!;
+  expect(dnsLeak.status).toBe('fail');
+  expect(dnsLeak.summaryKey).toBe('risk.check.mihomoDnsLeak.dnsResolverLeaked');
+
+  const ispCheck = checks.find(c => c.id === 'exit_isp_kind')!;
+  expect(ispCheck.status).toBe('fail');
+  expect(ispCheck.summaryKey).toBe('risk.check.exitIspKind.failBroadcast');
+});

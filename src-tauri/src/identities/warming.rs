@@ -1,5 +1,5 @@
 // [INPUT]: Bounded private warming_cards.json, browser bindings, manual subscriptions, exit probe results and explicit user actions.
-// [OUTPUT]: Four-stage browser-only cards with registered/probe country & timezone consistency, sanitized views, CRUD/probe commands and explicitly coordinated CLI promotion.
+// [OUTPUT]: Four-stage browser-only cards with registered/probe country, timezone & persistent exit_baseline (IP/ASN/city/RIR/purity) consistency, sanitized views, CRUD/probe commands and explicitly coordinated CLI promotion.
 // [POS]: Free account metadata is independent of CLI identity; only explicit promotion enters Store::switch, and probe failure never blocks browser launch.
 // [PROTOCOL]: Update this header and CLAUDE.md when changing this module.
 use super::{database::Database, private, subscription, Policy, State};
@@ -43,6 +43,8 @@ pub struct WarmingCardRecord {
     pub last_probe_timezone: Option<String>,
     #[serde(default)]
     pub last_probe_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_baseline: Option<crate::browser::network::ExitBaseline>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,6 +63,8 @@ pub struct WarmingCardView {
     pub last_probe_country: Option<String>,
     pub last_probe_timezone: Option<String>,
     pub last_probe_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_baseline: Option<crate::browser::network::ExitBaseline>,
     pub slot: String,
     pub seed: u32,
     pub browser_active: bool,
@@ -164,6 +168,11 @@ fn normalize(mut card: WarmingCardRecord) -> Result<WarmingCardRecord, String> {
     card.registered_timezone = normalize_timezone(card.registered_timezone)?;
     card.last_probe_country = normalize_country(card.last_probe_country)?;
     card.last_probe_timezone = normalize_timezone(card.last_probe_timezone)?;
+    card.exit_baseline = card
+        .exit_baseline
+        .take()
+        .map(crate::browser::network::ExitBaseline::normalize)
+        .transpose()?;
     Ok(card)
 }
 
@@ -326,6 +335,7 @@ pub(crate) fn views(vault: &Path, db: &Database) -> Result<Vec<WarmingCardView>,
                 last_probe_country: c.last_probe_country,
                 last_probe_timezone: c.last_probe_timezone,
                 last_probe_at: c.last_probe_at,
+                exit_baseline: c.exit_baseline,
             })
         })
         .collect()
@@ -405,6 +415,7 @@ pub async fn identities_warming_create(
         last_probe_country: None,
         last_probe_timezone: None,
         last_probe_at: None,
+        exit_baseline: None,
     })?;
     run(app, false, move |app| {
         let reporter = Reporter::channel(Some(on_progress));
@@ -479,13 +490,27 @@ fn apply_card_update(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_probe_outcome(
-    mut card: WarmingCardRecord,
+    card: WarmingCardRecord,
     exit_country: &str,
     exit_timezone: &str,
     lock_current: bool,
     probe_at: u64,
 ) -> Result<(WarmingCardRecord, &'static str), String> {
+    let (updated, status, _) =
+        apply_probe_outcome_with_exit(card, exit_country, exit_timezone, None, lock_current, probe_at)?;
+    Ok((updated, status))
+}
+
+fn apply_probe_outcome_with_exit(
+    mut card: WarmingCardRecord,
+    exit_country: &str,
+    exit_timezone: &str,
+    exit: Option<&crate::browser::network::Exit>,
+    lock_current: bool,
+    probe_at: u64,
+) -> Result<(WarmingCardRecord, &'static str, Option<String>), String> {
     card.last_probe_country = Some(exit_country.to_string());
     card.last_probe_timezone = if exit_timezone.trim().is_empty() {
         None
@@ -493,21 +518,70 @@ fn apply_probe_outcome(
         Some(exit_timezone.trim().to_string())
     };
     card.last_probe_at = Some(probe_at.max(1));
-    let status = if card.registered_country.is_none() || lock_current {
+    let incoming_baseline = exit.and_then(|e| {
+        crate::browser::network::ExitBaseline::from_exit(e, probe_at.max(1))
+            .normalize()
+            .ok()
+    });
+    let purity_risk = exit.and_then(crate::browser::network::exit_purity_risk_reason);
+    let mut message: Option<String> = None;
+
+    let status = if lock_current {
         card.registered_country = Some(exit_country.to_string());
         card.registered_timezone = card.last_probe_timezone.clone();
+        if let Some(base) = incoming_baseline {
+            card.exit_baseline = Some(base);
+        }
+        if let Some(reason) = purity_risk {
+            message = Some(format!("出口存在纯净度风险（{reason}）。"));
+        }
         "locked_initial"
-    } else if card.registered_country.as_deref() != Some(exit_country)
-        || (card.registered_timezone.is_some()
-            && card.last_probe_timezone.is_some()
-            && card.registered_timezone != card.last_probe_timezone)
-    {
+    } else if let Some(reason) = purity_risk {
+        message = Some(format!("当前出口未通过多源纯净度核验（{reason}）。"));
         "mismatch"
+    } else if card.registered_country.is_none() {
+        card.registered_country = Some(exit_country.to_string());
+        card.registered_timezone = card.last_probe_timezone.clone();
+        if let Some(base) = incoming_baseline {
+            card.exit_baseline = Some(base);
+        }
+        "locked_initial"
     } else {
-        "matched"
+        let country_or_tz_mismatch = card.registered_country.as_deref() != Some(exit_country)
+            || (card.registered_timezone.is_some()
+                && card.last_probe_timezone.is_some()
+                && card.registered_timezone != card.last_probe_timezone);
+        let asn_mismatch = match (
+            card.exit_baseline.as_ref().and_then(|b| b.asn.as_deref()),
+            incoming_baseline.as_ref().and_then(|b| b.asn.as_deref()),
+        ) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let city_mismatch = match (
+            card.exit_baseline.as_ref().and_then(|b| b.city.as_deref()),
+            incoming_baseline.as_ref().and_then(|b| b.city.as_deref()),
+        ) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        if country_or_tz_mismatch {
+            "mismatch"
+        } else if asn_mismatch {
+            message = Some("当前出口 ASN 与初始基线不一致。".into());
+            "mismatch"
+        } else if city_mismatch {
+            message = Some("当前出口城市与初始基线不一致。".into());
+            "mismatch"
+        } else {
+            if card.exit_baseline.is_none() {
+                card.exit_baseline = incoming_baseline;
+            }
+            "matched"
+        }
     };
     let card = normalize(card)?;
-    Ok((card, status))
+    Ok((card, status, message))
 }
 
 #[tauri::command]
@@ -609,16 +683,34 @@ pub async fn identities_warming_probe_check(
                 let vault = super::vault(&worker)?;
                 let db = Database::open(&vault)?;
                 let card = available(&vault, &db, &id)?;
-                let (updated, status) = apply_probe_outcome(
+                let had_baseline_before = card.exit_baseline.is_some();
+                let (updated, status, probe_message) = apply_probe_outcome_with_exit(
                     card,
                     &exit.country,
                     &exit.timezone,
+                    Some(&exit),
                     lock,
                     now().max(1),
                 )?;
                 let mut cards = read_cards(&vault)?;
                 *cards.iter_mut().find(|c| c.id == id).ok_or_else(problem)? = updated.clone();
                 write_cards(&vault, &cards)?;
+                if let Some(ref baseline) = updated.exit_baseline {
+                    if lock || status == "locked_initial" || !had_baseline_before {
+                        if let Ok(Some(slot)) = db.browser_for(&id) {
+                            if let Some(root) = vault.parent().map(|p| p.join("browser")) {
+                                let scope = if slot == "legacy" {
+                                    root.clone()
+                                } else {
+                                    root.join("contexts").join(&slot)
+                                };
+                                let _ = crate::browser::workspaces::save_slot_exit_baseline(
+                                    &root, &scope, baseline,
+                                );
+                            }
+                        }
+                    }
+                }
                 let state = super::state(&worker)?;
                 Ok(WarmingProbeCheckResult {
                     status: status.into(),
@@ -626,7 +718,7 @@ pub async fn identities_warming_probe_check(
                     registered_timezone: updated.registered_timezone,
                     current_country: updated.last_probe_country,
                     current_timezone: updated.last_probe_timezone,
-                    message: None,
+                    message: probe_message,
                     state,
                 })
             })
@@ -804,6 +896,7 @@ mod tests {
             last_probe_country: None,
             last_probe_timezone: None,
             last_probe_at: None,
+            exit_baseline: None,
         }
     }
     #[test]
@@ -1227,5 +1320,100 @@ mod tests {
             bad.registered_timezone = Some(bad_tz.into());
             assert!(normalize(bad).is_err());
         }
+    }
+
+    #[test]
+    fn p1_2_warming_exit_baseline_persists_and_flags_purity_or_asn_city_drift() {
+        let f = Fixture::new();
+        let c = card();
+        let clean_exit = crate::browser::network::Exit {
+            ip: "203.0.113.50".into(),
+            country: "US".into(),
+            city: "San Jose".into(),
+            timezone: "America/Los_Angeles".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        let (locked, status, msg) = apply_probe_outcome_with_exit(
+            c,
+            "US",
+            "America/Los_Angeles",
+            Some(&clean_exit),
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(status, "locked_initial");
+        assert!(msg.is_none());
+        assert_eq!(locked.exit_baseline.as_ref().unwrap().asn.as_deref(), Some("AS7922"));
+        assert_eq!(locked.exit_baseline.as_ref().unwrap().city.as_deref(), Some("San Jose"));
+
+        write_cards(&f.vault, &[locked.clone()]).unwrap();
+        let reread = read_cards(&f.vault).unwrap();
+        assert_eq!(reread[0].exit_baseline, locked.exit_baseline);
+
+        // Broadcast / non-residential exit fails with mismatch.
+        let bad_exit = crate::browser::network::Exit {
+            ip: "198.51.100.79".into(),
+            is_broadcast: Some(true),
+            is_residential: Some(false),
+            ..clean_exit.clone()
+        };
+        let (_, bad_status, bad_msg) = apply_probe_outcome_with_exit(
+            locked.clone(),
+            "US",
+            "America/Los_Angeles",
+            Some(&bad_exit),
+            false,
+            1_700_000_060,
+        )
+        .unwrap();
+        assert_eq!(bad_status, "mismatch");
+        assert!(bad_msg.as_deref().unwrap_or("").contains("broadcast"));
+
+        // ASN drift triggers mismatch even when country/timezone match.
+        let asn_drift = crate::browser::network::Exit {
+            asn: Some("AS7018".into()),
+            isp: "AT&T Services".into(),
+            ..clean_exit.clone()
+        };
+        let (_, drift_status, drift_msg) = apply_probe_outcome_with_exit(
+            locked,
+            "US",
+            "America/Los_Angeles",
+            Some(&asn_drift),
+            false,
+            1_700_000_120,
+        )
+        .unwrap();
+        assert_eq!(drift_status, "mismatch");
+        assert!(drift_msg.as_deref().unwrap_or("").contains("ASN"));
+
+        // Pre-existing v0.4.9 card with registered_country already set but exit_baseline=None
+        // MUST populate exit_baseline on matched clean probe.
+        let mut legacy_card = card();
+        legacy_card.registered_country = Some("US".into());
+        legacy_card.registered_timezone = Some("America/Los_Angeles".into());
+        legacy_card.exit_baseline = None;
+        let (backfilled, bf_status, bf_msg) = apply_probe_outcome_with_exit(
+            legacy_card,
+            "US",
+            "America/Los_Angeles",
+            Some(&clean_exit),
+            false,
+            1_700_000_180,
+        )
+        .unwrap();
+        assert_eq!(bf_status, "matched");
+        assert!(bf_msg.is_none());
+        assert_eq!(
+            backfilled.exit_baseline.as_ref().unwrap().asn.as_deref(),
+            Some("AS7922")
+        );
     }
 }

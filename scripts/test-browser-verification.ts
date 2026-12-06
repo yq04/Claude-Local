@@ -25,7 +25,7 @@ export async function testBrowserVerification(browser:Browser,base:string) {
  const nativePolicy=readFileSync(new URL('../src-tauri/src/browser/server.rs',import.meta.url),'utf8').match(/connect-src ([^;]+);/);
  assert(nativePolicy,'Production browser network policy must exist.');
  let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
- let first=true, failure=false, unknown=false, partial=false, mismatch=false, multiProviderMode:'fixture'|'ipquery-direct'|'fallback-ipinfo'='fixture', language='zh', reports=0, classifications=0, fallbackHits=0;
+ let first=true, failure=false, unknown=false, partial=false, mismatch=false, broadcastPurity=false, multiProviderMode:'fixture'|'ipquery-direct'|'fallback-ipinfo'='fixture', language='zh', reports=0, classifications=0, fallbackHits=0;
  let identity={linked:true,status:'linked',name:'Fixture identity',email:'fixture@example.invalid' as string|null,organization:'Fixture team' as string|null};
  await context.route('**/*',async route=>{
   const url=route.request().url();
@@ -57,7 +57,13 @@ export async function testBrowserVerification(browser:Browser,base:string) {
    const exitServices=multiProviderMode==='fixture'
     ?[base+'/fixture-exit']
     :['https://api.ipquery.io/?format=json','https://ipinfo.io/json'];
-   return route.fulfill({json:{identity,ui_language:language,exit_services:exitServices,exit_classification_service:'https://api.ipquery.io/',region:unknown?null:{id:'us-la',country:'US',language:'en-US',locale:'en_US',timezone:'America/Los_Angeles'},config:{follow_machine:false,language:'en-US',timezone:'America/Los_Angeles'},machine:{platform:observed.platform,version:observed.version,cores:observed.cores,timezone:'America/Los_Angeles',languages:['en-US'],locale:'en_US',locale_country:'US',location_enabled:false},engine_version:observed.engine}});
+   return route.fulfill({json:{identity,ui_language:language,exit_services:exitServices,exit_classification_service:'https://api.ipquery.io/',exit_purity_path:'purity',region:unknown?null:{id:'us-la',country:'US',language:'en-US',locale:'en_US',timezone:'America/Los_Angeles'},config:{follow_machine:false,language:'en-US',timezone:'America/Los_Angeles'},machine:{platform:observed.platform,version:observed.version,cores:observed.cores,timezone:'America/Los_Angeles',languages:['en-US'],locale:'en_US',locale_country:'US',location_enabled:false},engine_version:observed.engine}});
+  }
+  if(url.startsWith(base+'/purity?ip=')){
+   if(broadcastPurity){
+    return route.fulfill({json:{is_residential:false,is_broadcast:true,subnet_proxy_count:12,rir:'RIPE',bgp_asn:'AS2914',sources_responded:3}});
+   }
+   return route.fulfill({json:(partial||mismatch)?{}:{is_residential:true,is_broadcast:false,rir:'ARIN',sources_responded:1}});
   }
   if(url===base+'/fixture-exit')return route.fulfill({json:{ip:'203.0.113.1',country_code:failure?'JP':'US',city:'Fixture',timezone:'America/Los_Angeles',org:'Fixture carrier'}});
   if(url===base+'/report'){reports++;return route.fulfill({json:{ok:true}});}
@@ -72,7 +78,8 @@ export async function testBrowserVerification(browser:Browser,base:string) {
   assert.equal(await page.locator('[data-verification]').getAttribute('data-verification'),'passed',`Unexpected checks: ${await page.locator('.verification-check:not(.ok) h2').allTextContents()}`);
   assert.equal(await page.locator('.verification-check.failed').count(),0);assert(reports>0);
   assert(classifications>0,'Missing hosting must trigger same-IP classification.');
-  await page.getByText('IPQuery 分类数据；不等于住宅接入或账号安全保证',{exact:true}).waitFor();
+  await page.getByText('多源纯净度',{exact:true}).waitFor();
+  await page.getByText('ARIN',{exact:true}).waitFor();
   const badge=page.getByRole('region',{name:'浏览器身份',exact:true});
   await badge.getByRole('heading',{name:'Fixture identity',exact:true}).waitFor();
   assert.match(await badge.innerText(),/fixture@example.invalid/);assert.match(await badge.innerText(),/身份已联动/);
@@ -156,6 +163,13 @@ export async function testBrowserVerification(browser:Browser,base:string) {
   assert.equal(await page.locator('[data-cross-context-blocking="true"]').count(),0);
   assert.equal(await crossPanel.locator('[data-context-kind="window"]').getAttribute('data-context-status'),'matched');
   assert.equal(await crossPanel.locator('[data-cross-context-metric="ctx.screen-orientation"] [data-cell-context="worker"]').getAttribute('data-cell-status'),'not_applicable');
+
+  // Multi-source purity blocking regression: leased RIPE broadcast exit flips verification page red.
+  broadcastPurity=true;
+  await page.getByRole('button',{name:'Run check',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('[data-verification]')?.getAttribute('data-verification')==='failed');
+  assert.equal(await page.locator('.verification-check.failed').count(),1);
+  broadcastPurity=false;
 
   return 13;
  } finally {release();await context.close();}

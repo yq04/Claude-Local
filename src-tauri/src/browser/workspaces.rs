@@ -1,5 +1,5 @@
 // [INPUT]: 身份 SQLite 绑定与 proxy_baseline 全局基线、smart_relay_v1.json 槽位代理、独立浏览器根目录、受限配置和用户确认后的切换事务。
-// [OUTPUT]: 强制新分配 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认新建 `"legacy"`，同时 `ensure_identity_slot` 兼容既有已绑定历史 `"legacy"` 资料不回写不报错）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`、按 `slotProxies -> proxy_baseline -> root -> donor` 具化并仅在非显式直连的空代理时自愈（绝不覆盖既有手动非空代理或经 `proxy.direct` 标记的显式直连配置）、只读单槽位代理查询（`read_slot_proxy`）、全槽位代理快照与基线感知同步，以及单/双重故障恢复阻断。
+// [OUTPUT]: 强制新分配 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认新建 `"legacy"`，同时 `ensure_identity_slot` 兼容既有已绑定历史 `"legacy"` 资料不回写不报错）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`、按 `slotProxies -> proxy_baseline -> root -> donor` 具化并仅在非显式直连的空代理时自愈（绝不覆盖既有手动非空代理或经 `proxy.direct` 标记的显式直连配置）、只读单槽位代理查询（`read_slot_proxy`）、`<scope>/exit-baseline.json` 原子读写与全槽位只读代理列举（`all_slot_proxies_for_risk_audit`）、全槽位代理快照与基线感知同步，以及单/双重故障恢复阻断。
 // [POS]: 身份与浏览器的协调边界；资料不压缩、不复制、不合并 Cookie，失败状态如实返回。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -495,6 +495,99 @@ pub(super) fn ensure_slot(root: &Path, db: &Database, slot: &str) -> Result<Path
     ensure_slot_with_home(root, db, slot, claude_home.as_deref())
 }
 const DIRECT_PROXY_MARKER: &str = "proxy.direct";
+const EXIT_BASELINE_FILE: &str = "exit-baseline.json";
+const MAX_EXIT_BASELINE_BYTES: u64 = 8 * 1024;
+
+pub(crate) fn load_slot_exit_baseline(
+    root: &Path,
+    scope: &Path,
+) -> Option<network::ExitBaseline> {
+    let path = scope.join(EXIT_BASELINE_FILE);
+    profile::check_path(root, &path).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_EXIT_BASELINE_BYTES {
+        return None;
+    }
+    private::safe(&path).ok()?;
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() as u64 > MAX_EXIT_BASELINE_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<network::ExitBaseline>(&bytes)
+        .ok()
+        .and_then(|b| b.normalize().ok())
+}
+
+pub(crate) fn save_slot_exit_baseline(
+    root: &Path,
+    scope: &Path,
+    baseline: &network::ExitBaseline,
+) -> Result<(), String> {
+    let normalized = baseline.clone().normalize()?;
+    let path = scope.join(EXIT_BASELINE_FILE);
+    profile::check_path(root, &path)?;
+    let bytes = serde_json::to_vec_pretty(&normalized)
+        .map_err(|_| "无法序列化出口基线。".to_string())?;
+    if bytes.len() as u64 > MAX_EXIT_BASELINE_BYTES {
+        return Err("出口基线超过大小上限。".into());
+    }
+    private::directory(scope)?;
+    private::write(&path, &bytes)
+}
+
+pub(crate) fn clear_slot_exit_baseline(root: &Path, scope: &Path) -> Result<(), String> {
+    let path = scope.join(EXIT_BASELINE_FILE);
+    profile::check_path(root, &path)?;
+    if fs::symlink_metadata(&path).is_ok() {
+        fs::remove_file(&path).map_err(|_| "无法清理出口基线。".to_string())?;
+        private::sync_parent(&path);
+    }
+    Ok(())
+}
+
+pub(crate) fn all_slot_proxies_for_risk_audit(browser_root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !browser_root.is_dir() {
+        return out;
+    }
+    if browser_root.join("config.json").is_file() {
+        if let Ok(cfg) = config::load(browser_root) {
+            let proxy = sanitize_browser_proxy(&cfg.proxy);
+            if !proxy.is_empty() {
+                out.push(("browser:legacy".to_string(), proxy));
+            }
+        }
+    }
+    let contexts = browser_root.join("contexts");
+    if let Ok(entries) = fs::read_dir(&contexts) {
+        let mut slots: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                if name == "legacy" || !browser_link::valid_slot(&name) {
+                    return None;
+                }
+                let scope = entry.path();
+                profile::check_path(browser_root, &scope).ok()?;
+                Some((name, scope))
+            })
+            .collect();
+        slots.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slot, scope) in slots.into_iter().take(32) {
+            if !scope.join("config.json").is_file() {
+                continue;
+            }
+            if let Ok(cfg) = config::load(&scope) {
+                let proxy = sanitize_browser_proxy(&cfg.proxy);
+                if !proxy.is_empty() {
+                    let short: String = slot.chars().take(6).collect();
+                    out.push((format!("browser:{short}"), proxy));
+                }
+            }
+        }
+    }
+    out
+}
 
 pub(super) fn set_explicit_direct_proxy(
     root: &Path,

@@ -1,5 +1,5 @@
-// [INPUT]: 冻结的显式代理（SOCKS 自动升级 socks5h/socks4a 锁远程 DNS）、多源 HTTPS 地理服务（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io / ipwho.is）、可选固定 IPQuery 分类、Cloudflare trace 轻量国家探针与版本化浏览器观测。
-// [OUTPUT]: 多信号住宅宽带 ISP / IDC 机房 ASN+关键词分类（含 RCN/Astound AS6079 等北美及主流地区家宽识别与机房硬阻断优先）、多源故障备援与同源限流去重、同 IP 布尔分类/受控失败诊断、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测保持 pending。
+// [INPUT]: 冻结的显式代理（SOCKS 自动升级 socks5h/socks4a 锁远程 DNS）、多源 HTTPS 地理服务（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io / ipwho.is）、并发多源验纯服务（my.ippure.com / stat.ripe.net RIR+network-info / proxycheck.io / api.ipquery.io）、Cloudflare trace 轻量国家探针与版本化浏览器观测。
+// [OUTPUT]: 多源验纯共识与机房/骨干网/商业租赁/广播段/脏子网/RIR 冲突硬阻断分类（收紧 NTT/Verizon/UUNET/PCCW 白名单并取消单源 hosting==false 静默标绿）、ExitBaseline 规范化结构、多源故障备援与同源限流去重、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测或未获多源住宅确认保持 pending。
 // [POS]: 环境核验边界；WebRTC 仅为无 STUN 本地候选观察，不证明 DNS 或公网 STUN 状态。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -13,11 +13,15 @@ pub const SERVICES: [&str; 5] = [
     "https://ipwho.is/",
 ];
 pub const CLASSIFICATION_SERVICE: &str = "https://api.ipquery.io/";
+pub const IPPURE_SERVICE: &str = "https://my.ippure.com/v1/info";
+pub const RIPE_RIR_SERVICE: &str = "https://stat.ripe.net/data/rir/data.json?resource=";
+pub const RIPE_NETINFO_SERVICE: &str = "https://stat.ripe.net/data/network-info/data.json?resource=";
+pub const PROXYCHECK_SERVICE: &str = "https://proxycheck.io/v2/";
 const COUNTRY_TRACE_URLS: [&str; 2] = [
     "https://1.1.1.1/cdn-cgi/trace",
     "https://www.cloudflare.com/cdn-cgi/trace",
 ];
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Exit {
     pub ip: String,
     pub country: String,
@@ -32,6 +36,175 @@ pub struct Exit {
     pub hosting_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosting_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_broadcast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_residential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_proxy_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraud_score: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitBaseline {
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_residential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_broadcast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_proxy_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
+}
+
+pub fn normalize_rir(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_uppercase();
+    match clean.as_str() {
+        "ARIN" => Some("ARIN".into()),
+        "RIPE" | "RIPENCC" | "RIPE NCC" | "RIPE-NCC" => Some("RIPE".into()),
+        "APNIC" => Some("APNIC".into()),
+        "LACNIC" => Some("LACNIC".into()),
+        "AFRINIC" => Some("AFRINIC".into()),
+        _ => None,
+    }
+}
+
+impl ExitBaseline {
+    pub fn from_exit(exit: &Exit, observed_at: u64) -> Self {
+        let asn = parse_asn_number(exit.asn.as_deref())
+            .or_else(|| parse_asn_number(Some(&exit.isp)))
+            .map(|n| format!("AS{n}"));
+        let city = exit.city.trim();
+        let country = exit.country.trim().to_ascii_uppercase();
+        Self {
+            ip: exit.ip.trim().to_string(),
+            asn,
+            city: (!city.is_empty()).then(|| city.to_string()),
+            country: (country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase()))
+                .then_some(country),
+            rir: exit.rir.as_deref().and_then(normalize_rir),
+            is_residential: exit.is_residential,
+            is_broadcast: exit.is_broadcast,
+            subnet_proxy_count: exit.subnet_proxy_count,
+            observed_at: Some(observed_at.max(1)),
+        }
+    }
+
+    pub fn normalize(mut self) -> Result<Self, String> {
+        let ip = self.ip.trim().to_string();
+        ip.parse::<std::net::IpAddr>()
+            .map_err(|_| "出口基线 IP 无效。".to_string())?;
+        self.ip = ip;
+        self.asn = self
+            .asn
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() > 64 || s.chars().any(char::is_control) {
+                    return Err("出口基线 ASN 无效。".to_string());
+                }
+                Ok(parse_asn_number(Some(&s))
+                    .map(|n| format!("AS{n}"))
+                    .unwrap_or(s))
+            })
+            .transpose()?;
+        self.city = self
+            .city
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.chars().count() > 120 || s.chars().any(char::is_control) {
+                    Err("出口基线城市无效。".to_string())
+                } else {
+                    Ok(s)
+                }
+            })
+            .transpose()?;
+        self.country = self
+            .country
+            .take()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase()) {
+                    Ok(s)
+                } else {
+                    Err("出口基线国家无效。".to_string())
+                }
+            })
+            .transpose()?;
+        self.rir = self
+            .rir
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_rir(&s).ok_or_else(|| "出口基线 RIR 无效。".to_string()))
+            .transpose()?;
+        if self.subnet_proxy_count.is_some_and(|c| c > 65_535) {
+            return Err("出口基线子网代理数无效。".into());
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PuritySignals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_broadcast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_residential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_proxy_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraud_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgp_asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxycheck_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxycheck_hosting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_asn: Option<String>,
+    #[serde(default)]
+    pub sources_responded: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct PurityServices<'a> {
+    pub classification: Option<&'a str>,
+    pub ippure: Option<&'a str>,
+    pub ripe_rir: Option<&'a str>,
+    pub ripe_netinfo: Option<&'a str>,
+    pub proxycheck: Option<&'a str>,
+}
+
+impl PurityServices<'static> {
+    pub const fn production() -> Self {
+        Self {
+            classification: Some(CLASSIFICATION_SERVICE),
+            ippure: Some(IPPURE_SERVICE),
+            ripe_rir: Some(RIPE_RIR_SERVICE),
+            ripe_netinfo: Some(RIPE_NETINFO_SERVICE),
+            proxycheck: Some(PROXYCHECK_SERVICE),
+        }
+    }
 }
 fn parse_asn_value(raw: Option<&Value>) -> Option<String> {
     match raw {
@@ -143,6 +316,21 @@ pub fn parse(data: &Value) -> Result<Exit, String> {
                 _ => None,
             }
         });
+    let is_broadcast = data["isBroadcast"]
+        .as_bool()
+        .or_else(|| data["is_broadcast"].as_bool());
+    let is_residential = data["isResidential"]
+        .as_bool()
+        .or_else(|| data["is_residential"].as_bool());
+    let subnet_proxy_count = data["subnet_proxy_count"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v <= 65_535);
+    let rir = data["rir"].as_str().and_then(normalize_rir);
+    let fraud_score = data["fraudScore"]
+        .as_u64()
+        .or_else(|| data["fraud_score"].as_u64())
+        .and_then(|v| u8::try_from(v.min(100)).ok());
     let mut exit = Exit {
         ip: ip.into(),
         country: country.into(),
@@ -158,13 +346,18 @@ pub fn parse(data: &Value) -> Result<Exit, String> {
         isp,
         asn,
         hosting,
+        is_broadcast,
+        is_residential,
+        subnet_proxy_count,
+        rir,
+        fraud_score,
         ..Default::default()
     };
     apply_builtin_classification(&mut exit);
     Ok(exit)
 }
 pub async fn probe(proxy: &str) -> Result<Exit, String> {
-    probe_with_classification(proxy, &SERVICES, Some(CLASSIFICATION_SERVICE)).await
+    probe_with_purity_services(proxy, &SERVICES, PurityServices::production()).await
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExitTrace {
@@ -272,19 +465,374 @@ pub(super) async fn probe_with_classification(
     services: &[&str],
     classification_service: Option<&str>,
 ) -> Result<Exit, String> {
+    probe_with_purity_services(
+        proxy,
+        services,
+        PurityServices {
+            classification: classification_service,
+            ippure: None,
+            ripe_rir: None,
+            ripe_netinfo: None,
+            proxycheck: None,
+        },
+    )
+    .await
+}
+
+fn build_probe_client(proxy: &str, connect_secs: u64, timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8));
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(timeout_secs));
     let normalized_proxy = super::config::normalize_reqwest_proxy(proxy);
     if !normalized_proxy.is_empty() {
         client = client.proxy(
             reqwest::Proxy::all(&normalized_proxy).map_err(|_| "代理格式无效。")?,
         );
     }
-    let client = client.build().map_err(|_| "无法建立出口检查。")?;
+    client.build().map_err(|_| "无法建立出口检查。".into())
+}
+
+async fn read_bounded_json(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    let mut resp = client.get(url).timeout(timeout).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 32_768 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+async fn fetch_ippure_purity(
+    client: &reqwest::Client,
+    expected_ip: std::net::IpAddr,
+    url: &str,
+) -> Option<(Option<bool>, Option<bool>, Option<u8>, Option<String>)> {
+    let data = read_bounded_json(client, url, Duration::from_secs(6)).await?;
+    if let Some(returned) = data.get("ip").and_then(Value::as_str) {
+        let actual = returned.trim().parse::<std::net::IpAddr>().ok()?;
+        if actual != expected_ip {
+            return None;
+        }
+    }
+    let is_residential = data
+        .get("isResidential")
+        .and_then(Value::as_bool)
+        .or_else(|| data.get("is_residential").and_then(Value::as_bool));
+    let is_broadcast = data
+        .get("isBroadcast")
+        .and_then(Value::as_bool)
+        .or_else(|| data.get("is_broadcast").and_then(Value::as_bool));
+    let fraud_score = data
+        .get("fraudScore")
+        .or_else(|| data.get("fraud_score"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v.min(100)).ok());
+    let asn = parse_asn_value(data.get("asn"));
+    if is_residential.is_none()
+        && is_broadcast.is_none()
+        && fraud_score.is_none()
+        && asn.is_none()
+    {
+        return None;
+    }
+    Some((is_residential, is_broadcast, fraud_score, asn))
+}
+
+async fn fetch_ripe_rir(
+    client: &reqwest::Client,
+    ip: &str,
+    base_url: &str,
+) -> Option<String> {
+    let data = read_bounded_json(client, &format!("{base_url}{ip}"), Duration::from_secs(6)).await?;
+    let rirs = data.get("data")?.get("rirs")?.as_array()?;
+    for entry in rirs {
+        if let Some(rir_raw) = entry.get("rir").and_then(Value::as_str) {
+            if let Some(norm) = normalize_rir(rir_raw) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_ripe_netinfo(
+    client: &reqwest::Client,
+    ip: &str,
+    base_url: &str,
+) -> Option<String> {
+    let data = read_bounded_json(client, &format!("{base_url}{ip}"), Duration::from_secs(6)).await?;
+    let asns = data.get("data")?.get("asns")?.as_array()?;
+    for entry in asns {
+        if let Some(asn) = parse_asn_value(Some(entry)) {
+            return Some(asn);
+        }
+    }
+    None
+}
+
+async fn fetch_proxycheck_purity(
+    client: &reqwest::Client,
+    expected_ip: std::net::IpAddr,
+    base_url: &str,
+) -> Option<(Option<u32>, Option<bool>, Option<bool>, Option<u8>, Option<String>)> {
+    let url = if base_url.contains('?') {
+        format!("{base_url}{expected_ip}")
+    } else {
+        format!("{base_url}{expected_ip}?vpn=3&asn=1&risk=1")
+    };
+    let data = read_bounded_json(client, &url, Duration::from_secs(6)).await?;
+    let obj = data.as_object()?;
+    if obj
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("denied"))
+    {
+        return None;
+    }
+    let entry = obj
+        .iter()
+        .find(|(k, v)| {
+            v.is_object()
+                && k.trim()
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|parsed| parsed == expected_ip)
+        })
+        .map(|(_, v)| v)?;
+    let subnet_count = entry
+        .get("devices")
+        .and_then(|d| d.get("subnet"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .and_then(|v| u32::try_from(v.min(65_535)).ok());
+    let is_proxy = entry
+        .get("proxy")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().eq_ignore_ascii_case("yes"));
+    let is_hosting_type = entry.get("type").and_then(Value::as_str).map(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "hosting" | "vpn" | "socks" | "socks4" | "socks5" | "http" | "compromised server"
+        ) || lower.contains("hosting")
+            || lower.contains("datacenter")
+            || lower.contains("vpn")
+    });
+    let risk = entry
+        .get("risk")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .and_then(|v| u8::try_from(v.min(100)).ok());
+    let asn = parse_asn_value(entry.get("asn"));
+    if subnet_count.is_none()
+        && is_proxy.is_none()
+        && is_hosting_type.is_none()
+        && risk.is_none()
+        && asn.is_none()
+    {
+        return None;
+    }
+    Some((subnet_count, is_proxy, is_hosting_type, risk, asn))
+}
+
+async fn probe_purity_with_services(
+    client: &reqwest::Client,
+    ip: &str,
+    services: PurityServices<'_>,
+) -> PuritySignals {
+    let Ok(parsed_ip) = ip.trim().parse::<std::net::IpAddr>() else {
+        return PuritySignals::default();
+    };
+    let ip_owned = ip.trim().to_string();
+    let h_ippure = services.ippure.map(|url| {
+        let c = client.clone();
+        let u = url.to_string();
+        tokio::spawn(async move { fetch_ippure_purity(&c, parsed_ip, &u).await })
+    });
+    let h_ripe_rir = services.ripe_rir.map(|url| {
+        let c = client.clone();
+        let u = url.to_string();
+        let ip_s = ip_owned.clone();
+        tokio::spawn(async move { fetch_ripe_rir(&c, &ip_s, &u).await })
+    });
+    let h_ripe_net = services.ripe_netinfo.map(|url| {
+        let c = client.clone();
+        let u = url.to_string();
+        let ip_s = ip_owned.clone();
+        tokio::spawn(async move { fetch_ripe_netinfo(&c, &ip_s, &u).await })
+    });
+    let h_pc = services.proxycheck.map(|url| {
+        let c = client.clone();
+        let u = url.to_string();
+        tokio::spawn(async move { fetch_proxycheck_purity(&c, parsed_ip, &u).await })
+    });
+    let ippure_res = match h_ippure {
+        Some(h) => h.await.ok().flatten(),
+        None => None,
+    };
+    let ripe_rir_res = match h_ripe_rir {
+        Some(h) => h.await.ok().flatten(),
+        None => None,
+    };
+    let ripe_net_res = match h_ripe_net {
+        Some(h) => h.await.ok().flatten(),
+        None => None,
+    };
+    let pc_res = match h_pc {
+        Some(h) => h.await.ok().flatten(),
+        None => None,
+    };
+
+    let mut signals = PuritySignals::default();
+    if let Some((is_res, is_bcast, fraud, asn)) = ippure_res {
+        signals.is_residential = is_res;
+        signals.is_broadcast = is_bcast;
+        signals.fraud_score = fraud;
+        if signals.fallback_asn.is_none() {
+            signals.fallback_asn = asn;
+        }
+        signals.sources_responded = signals.sources_responded.saturating_add(1);
+    }
+    if let Some(rir) = ripe_rir_res {
+        signals.rir = Some(rir);
+        signals.sources_responded = signals.sources_responded.saturating_add(1);
+    }
+    if let Some(bgp_asn) = ripe_net_res {
+        signals.bgp_asn = Some(bgp_asn);
+        signals.sources_responded = signals.sources_responded.saturating_add(1);
+    }
+    if let Some((subnet, is_proxy, is_hosting, risk, asn)) = pc_res {
+        signals.subnet_proxy_count = subnet;
+        signals.proxycheck_proxy = is_proxy;
+        signals.proxycheck_hosting = is_hosting;
+        if signals.fraud_score.is_none() {
+            signals.fraud_score = risk;
+        }
+        if signals.fallback_asn.is_none() {
+            signals.fallback_asn = asn;
+        }
+        signals.sources_responded = signals.sources_responded.saturating_add(1);
+    }
+    signals
+}
+
+pub fn merge_purity_signals(exit: &mut Exit, signals: &PuritySignals) {
+    if let Some(is_bcast) = signals.is_broadcast {
+        exit.is_broadcast = Some(is_bcast);
+    }
+    if let Some(is_res) = signals.is_residential {
+        exit.is_residential = Some(is_res);
+    }
+    if let Some(subnet) = signals.subnet_proxy_count {
+        exit.subnet_proxy_count = Some(subnet);
+    }
+    if let Some(ref rir) = signals.rir {
+        exit.rir = Some(rir.clone());
+    }
+    if let Some(score) = signals.fraud_score {
+        exit.fraud_score = Some(score);
+    }
+    if let Some(ref bgp_asn) = signals.bgp_asn {
+        if exit.asn.is_none() {
+            exit.asn = Some(bgp_asn.clone());
+        } else if let Some(num) = parse_asn_number(Some(bgp_asn)) {
+            if HOSTING_ASNS.contains(&num) {
+                exit.asn = Some(bgp_asn.clone());
+                exit.hosting = Some(true);
+            }
+        }
+    }
+    if exit.asn.is_none() {
+        if let Some(ref fallback_asn) = signals.fallback_asn {
+            exit.asn = Some(fallback_asn.clone());
+        }
+    }
+    if signals.proxycheck_proxy == Some(true) || signals.proxycheck_hosting == Some(true) {
+        exit.hosting = Some(true);
+        if exit.is_residential.is_none() {
+            exit.is_residential = Some(false);
+        }
+    }
+    if signals.sources_responded > 0 {
+        apply_builtin_classification(exit);
+        let has_report_evidence = exit.hosting.is_some()
+            || exit.is_residential.is_some()
+            || exit.is_broadcast.is_some()
+            || exit.subnet_proxy_count.is_some()
+            || exit.rir.is_some();
+        if has_report_evidence {
+            if exit.hosting_source.as_deref() == Some("ipquery") || signals.sources_responded >= 2 {
+                exit.hosting_source = Some("multi_source".into());
+            } else if signals.is_residential.is_some() || signals.is_broadcast.is_some() {
+                exit.hosting_source = Some("ippure".into());
+            } else if signals.subnet_proxy_count.is_some() || signals.proxycheck_proxy.is_some() {
+                exit.hosting_source = Some("proxycheck".into());
+            } else if signals.rir.is_some() || signals.bgp_asn.is_some() {
+                exit.hosting_source = Some("ripe".into());
+            }
+        }
+    } else {
+        apply_builtin_classification(exit);
+    }
+    if exit.hosting.is_some() {
+        exit.hosting_error = None;
+    }
+}
+
+static PURITY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, PuritySignals)>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) async fn probe_purity_for_ip(proxy: &str, ip: &str) -> PuritySignals {
+    const CACHE_TTL: Duration = Duration::from_secs(15);
+    let cache_key = (
+        super::config::normalize_reqwest_proxy(proxy),
+        ip.trim().to_string(),
+    );
+    let cache = PURITY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+        if let Some((_, cached)) = guard.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+    let Ok(client) = build_probe_client(proxy, 4, 7) else {
+        return PuritySignals::default();
+    };
+    let signals = probe_purity_with_services(&client, ip, PurityServices::production()).await;
+    if signals.sources_responded > 0 {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (std::time::Instant::now(), signals.clone()));
+        }
+    }
+    signals
+}
+
+pub(crate) async fn probe_with_purity_services(
+    proxy: &str,
+    services: &[&str],
+    purity_services: PurityServices<'_>,
+) -> Result<Exit, String> {
+    let client = build_probe_client(proxy, 5, 8)?;
+    let classification_service = purity_services.classification;
     let classification_origin = classification_service
         .and_then(|s| reqwest::Url::parse(s).ok())
         .map(|u| u.origin().ascii_serialization());
@@ -349,20 +897,48 @@ pub(super) async fn probe_with_classification(
                         exit.hosting_source = Some("ipquery".into());
                     }
                 }
-                if exit.hosting.is_none() {
-                    if let Some(service) = classification_service {
-                        if let Some(err) = prior_classification_error {
-                            exit.hosting_error = Some(err.into());
-                        } else {
-                            match supplement_hosting(&client, &exit.ip, service).await {
-                                Ok(hosting) => {
-                                    exit.hosting = Some(hosting);
-                                    exit.hosting_source = Some("ipquery".into());
-                                }
-                                Err(error) => exit.hosting_error = Some(error.into()),
-                            }
-                        }
+                let has_extra_purity = purity_services.ippure.is_some()
+                    || purity_services.ripe_rir.is_some()
+                    || purity_services.ripe_netinfo.is_some()
+                    || purity_services.proxycheck.is_some();
+                let need_ipquery_supp = exit.hosting.is_none()
+                    && classification_service.is_some()
+                    && prior_classification_error.is_none();
+                if exit.hosting.is_none() && classification_service.is_some() {
+                    if let Some(err) = prior_classification_error {
+                        exit.hosting_error = Some(err.into());
                     }
+                }
+                let supp_handle = if need_ipquery_supp {
+                    let c = client.clone();
+                    let ip_s = exit.ip.clone();
+                    let cls_url = classification_service.unwrap().to_string();
+                    Some(tokio::spawn(async move {
+                        supplement_hosting(&c, &ip_s, &cls_url).await
+                    }))
+                } else {
+                    None
+                };
+                let purity_signals = if has_extra_purity {
+                    Some(probe_purity_with_services(&client, &exit.ip, purity_services).await)
+                } else {
+                    None
+                };
+                let supp_res = match supp_handle {
+                    Some(h) => h.await.ok(),
+                    None => None,
+                };
+                if let Some(supp) = supp_res {
+                    match supp {
+                        Ok(hosting) => {
+                            exit.hosting = Some(hosting);
+                            exit.hosting_source = Some("ipquery".into());
+                        }
+                        Err(error) => exit.hosting_error = Some(error.into()),
+                    }
+                }
+                if let Some(signals) = purity_signals {
+                    merge_purity_signals(&mut exit, &signals);
                 }
                 return Ok(exit);
             }
@@ -613,8 +1189,30 @@ impl Report {
                         && x.asn.as_ref().map(|a| a.len() < 80).unwrap_or(true)
                         && x.hosting_source
                             .as_deref()
-                            .map(|source| source == "ipquery" && x.hosting.is_some())
+                            .map(|source| {
+                                matches!(
+                                    source,
+                                    "ipquery" | "ippure" | "ripe" | "proxycheck" | "multi_source"
+                                ) && (x.hosting.is_some()
+                                    || x.is_residential.is_some()
+                                    || x.is_broadcast.is_some()
+                                    || x.subnet_proxy_count.is_some()
+                                    || x.rir.is_some())
+                            })
                             .unwrap_or(true)
+                        && x.rir
+                            .as_deref()
+                            .map(|r| {
+                                matches!(
+                                    r,
+                                    "ARIN" | "RIPE" | "RIPENCC" | "APNIC" | "LACNIC" | "AFRINIC"
+                                )
+                            })
+                            .unwrap_or(true)
+                        && x.subnet_proxy_count
+                            .map(|count| count <= 65_535)
+                            .unwrap_or(true)
+                        && x.fraud_score.map(|score| score <= 100).unwrap_or(true)
                         && x.hosting_error
                             .as_deref()
                             .map(|error| {
@@ -643,7 +1241,7 @@ pub enum ExitKind {
     Unknown,
 }
 
-fn parse_asn_number(raw: Option<&str>) -> Option<u32> {
+pub(crate) fn parse_asn_number(raw: Option<&str>) -> Option<u32> {
     let s = raw?.trim();
     if s.is_empty() {
         return None;
@@ -683,13 +1281,21 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
 const HOSTING_ASNS: &[u32] = &[
     174,    // Cogent
     906,    // DMIT
+    1299,   // Arelion / Twelve99 / Telia Carrier (Tier-1 backbone)
+    2914,   // NTT America / NTT Global IP Network (Tier-1 backbone)
     3214,   // xTom
+    3257,   // GTT Communications (Tier-1 backbone)
+    3356,   // Lumen / Level 3 (Tier-1 backbone)
+    3491,   // PCCW Global (Tier-1 / commercial transit)
     4785,   // xTom
+    6453,   // Tata Communications (Tier-1 backbone)
+    6762,   // Telecom Italia Sparkle / Seabone (Tier-1 backbone)
     6939,   // Hurricane Electric
     8068,   // Microsoft
     8075,   // Microsoft Azure
     8100,   // QuadraNet
     8987,   // Amazon AWS
+    9002,   // RETN (commercial transit backbone)
     9009,   // M247
     11854,  // Internap
     11878,  // Tzulo
@@ -749,7 +1355,6 @@ const RESIDENTIAL_ASNS: &[u32] = &[
     209,    // CenturyLink / Quantum Fiber / Qwest
     577,    // Bell Canada
     701,    // Verizon / Fios / MCI residential
-    702,    // Verizon Business / UUNET residential EMEA
     812,    // Rogers
     852,    // Telus
     2516,   // KDDI
@@ -819,7 +1424,31 @@ const RESIDENTIAL_ASNS: &[u32] = &[
     394925, // Starry
 ];
 
-pub fn is_hosting_exit(exit: &Exit) -> bool {
+pub fn has_rir_geo_conflict(country: &str, rir: Option<&str>) -> bool {
+    let Some(norm_rir) = rir.and_then(normalize_rir) else {
+        return false;
+    };
+    let cc = country.trim().to_ascii_uppercase();
+    if cc.len() != 2 {
+        return false;
+    }
+    let expected = match cc.as_str() {
+        "US" | "CA" => Some("ARIN"),
+        "GB" | "UK" | "DE" | "FR" | "NL" | "IE" | "ES" | "IT" | "SE" | "NO" | "FI" | "DK"
+        | "CH" | "AT" | "BE" | "PL" | "CZ" | "PT" | "RO" | "BG" | "GR" | "HU" | "SK" | "HR"
+        | "SI" | "LT" | "LV" | "EE" | "LU" | "IS" | "UA" | "TR" | "IL" | "AE" => Some("RIPE"),
+        "JP" | "SG" | "AU" | "NZ" | "TW" | "KR" | "HK" | "MO" | "CN" | "MY" | "TH" | "VN"
+        | "ID" | "PH" | "IN" => Some("APNIC"),
+        "BR" | "MX" | "AR" | "CL" | "CO" | "PE" | "UY" | "EC" | "VE" | "CR" | "PA" => {
+            Some("LACNIC")
+        }
+        "ZA" | "NG" | "KE" | "EG" | "MA" | "GH" | "TZ" => Some("AFRINIC"),
+        _ => None,
+    };
+    expected.is_some_and(|exp| exp != norm_rir.as_str())
+}
+
+pub fn is_hard_datacenter_exit(exit: &Exit) -> bool {
     let asn_num = parse_asn_number(exit.asn.as_deref()).or_else(|| parse_asn_number(Some(&exit.isp)));
     if let Some(num) = asn_num {
         if HOSTING_ASNS.contains(&num) {
@@ -832,11 +1461,11 @@ pub fn is_hosting_exit(exit: &Exit) -> bool {
         exit.asn.as_deref().unwrap_or("").to_ascii_lowercase()
     );
     let is_google_fiber = asn_num == Some(16591) || text.contains("google fiber") || contains_ascii_word(&text, "gfiber");
-    const WORD_KEYWORDS: [&str; 17] = [
+    const WORD_KEYWORDS: [&str; 20] = [
         "aws", "gcp", "azure", "ovh", "m247", "vps", "idc", "xtom", "dmit", "cera", "kurun",
-        "nocix", "buyvm", "v.ps", "tzulo", "cogent", "ec2",
+        "nocix", "buyvm", "v.ps", "tzulo", "cogent", "ec2", "ipxo", "netutils", "abuseradar",
     ];
-    const SUBSTRING_KEYWORDS: [&str; 44] = [
+    const SUBSTRING_KEYWORDS: [&str; 45] = [
         "amazon",
         "google cloud",
         "microsoft",
@@ -877,6 +1506,7 @@ pub fn is_hosting_exit(exit: &Exit) -> bool {
         "hostwinds",
         "racknerd",
         "wholesale internet",
+        "internet utilities",
         "data center",
         "cloud network",
         "hosting network",
@@ -907,17 +1537,47 @@ pub fn is_hosting_exit(exit: &Exit) -> bool {
     exit.hosting == Some(true)
 }
 
+pub fn exit_purity_risk_reason(exit: &Exit) -> Option<&'static str> {
+    if exit.is_broadcast == Some(true) {
+        return Some("broadcast");
+    }
+    if exit.is_residential == Some(false) {
+        return Some("non_residential");
+    }
+    if exit.subnet_proxy_count.is_some_and(|n| n > 0) {
+        return Some("dirty_subnet");
+    }
+    if has_rir_geo_conflict(&exit.country, exit.rir.as_deref()) {
+        return Some("rir_geo_mismatch");
+    }
+    if is_hard_datacenter_exit(exit) {
+        return Some("hosting");
+    }
+    None
+}
+
+pub fn is_hosting_exit(exit: &Exit) -> bool {
+    exit_purity_risk_reason(exit).is_some()
+}
+
 pub fn is_residential_isp_exit(exit: &Exit) -> bool {
     if is_hosting_exit(exit) {
         return false;
     }
     let asn_num = parse_asn_number(exit.asn.as_deref()).or_else(|| parse_asn_number(Some(&exit.isp)));
+    let text = format!(" {} ", exit.isp.to_ascii_lowercase());
+    if text.contains("verizon-business") || text.contains("verizon business") {
+        let is_fios_dba = asn_num == Some(701)
+            && (text.contains("mci communications") || contains_ascii_word(&text, "fios"));
+        if !is_fios_dba {
+            return false;
+        }
+    }
     if let Some(num) = asn_num {
         if RESIDENTIAL_ASNS.contains(&num) {
             return true;
         }
     }
-    let text = format!(" {} ", exit.isp.to_ascii_lowercase());
     const RES_WORDS: &[&str] = &[
         "rcn",
         "astound",
@@ -925,10 +1585,8 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "xfinity",
         "charter",
         "spectrum",
-        "verizon",
         "fios",
         "cellco",
-        "uunet",
         "cox",
         "optimum",
         "altice",
@@ -948,6 +1606,7 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "fidium",
         "brightspeed",
         "midco",
+        "midcontinent",
         "armstrong",
         "altafiber",
         "metronet",
@@ -956,7 +1615,6 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "chunghwa",
         "netvigator",
         "hkbn",
-        "pccw",
         "hkt",
         "kddi",
         "softbank",
@@ -976,8 +1634,13 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "time warner cable",
         "bright house",
         "at&t",
+        "at & t",
+        "att internet",
+        "att services",
+        "att mobility",
         "bellsouth",
         "sbc internet",
+        "verizon fios",
         "quantum fiber",
         "atlantic broadband",
         "wow! internet",
@@ -998,6 +1661,7 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "t-mobile",
         "ntt communications",
         "ntt docomo",
+        "ntt ocn",
         "so-net",
         "british telecom",
         "bt group",
@@ -1005,6 +1669,8 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         "sky broadband",
         "sky uk",
         "deutsche telekom",
+        "orange s.a.",
+        "orange sa",
         "free sas",
         "proxad",
         "bell canada",
@@ -1013,11 +1679,15 @@ pub fn is_residential_isp_exit(exit: &Exit) -> bool {
         || RES_PHRASES.iter().any(|kw| contains_ascii_word(&text, kw))
 }
 
+pub fn is_confirmed_residential_exit(exit: &Exit) -> bool {
+    !is_hosting_exit(exit) && (exit.is_residential == Some(true) || is_residential_isp_exit(exit))
+}
+
 #[cfg(test)]
 pub fn classify_exit(exit: &Exit) -> ExitKind {
     if is_hosting_exit(exit) {
         ExitKind::Hosting
-    } else if is_residential_isp_exit(exit) || exit.hosting == Some(false) {
+    } else if is_confirmed_residential_exit(exit) {
         ExitKind::ResidentialIsp
     } else {
         ExitKind::Unknown
@@ -1044,7 +1714,12 @@ fn canonical_residential_alias(isp_lower: &str, asn_num: Option<u32>) -> Option<
     {
         return Some("Spectrum");
     }
-    if asn_num == Some(701) && isp_lower.contains("verizon") && !isp_lower.contains("fios") {
+    if asn_num == Some(701)
+        && isp_lower.contains("verizon")
+        && !isp_lower.contains("fios")
+        && !isp_lower.contains("verizon-business")
+        && (!isp_lower.contains("verizon business") || isp_lower.contains("mci communications"))
+    {
         return Some("Fios");
     }
     None
@@ -1059,7 +1734,11 @@ pub fn format_exit_isp_label(exit: &Exit) -> String {
         .filter(|s| !s.is_empty());
     let asn_num = parse_asn_number(asn_clean).or_else(|| parse_asn_number(Some(base)));
     let padded_lower = format!(" {} ", base.to_ascii_lowercase());
-    let alias = canonical_residential_alias(&padded_lower, asn_num);
+    let alias = if is_hosting_exit(exit) {
+        None
+    } else {
+        canonical_residential_alias(&padded_lower, asn_num)
+    };
     let has_asn_in_base = asn_clean.is_some_and(|a| {
         base.to_ascii_uppercase()
             .contains(&a.to_ascii_uppercase())
@@ -1137,7 +1816,7 @@ pub fn apply_builtin_classification(exit: &mut Exit) {
         exit.hosting = Some(true);
         exit.hosting_error = None;
         exit.isp = format_exit_isp_label(exit);
-    } else if is_residential_isp_exit(exit) {
+    } else if is_confirmed_residential_exit(exit) {
         if exit.hosting.is_none() {
             exit.hosting = Some(false);
             exit.hosting_error = None;
@@ -1348,9 +2027,9 @@ pub fn checks(
             "防封特征与出口纯净度",
             report.and_then(|r| {
                 let exit = r.exit.as_ref()?;
-                let isp_ok = if exit.hosting == Some(true) || is_hosting_exit(exit) {
+                let isp_ok = if is_hosting_exit(exit) {
                     Some(false)
-                } else if exit.hosting == Some(false) || is_residential_isp_exit(exit) {
+                } else if is_confirmed_residential_exit(exit) {
                     Some(true)
                 } else {
                     None
@@ -1377,14 +2056,24 @@ pub fn checks(
             }),
             if let Some(r) = report {
                 if let Some(exit) = r.exit.as_ref() {
-                    let isp_tag = if exit.hosting == Some(true) || is_hosting_exit(exit) {
-                        "IDC 机房（高风控）"
-                    } else if is_residential_isp_exit(exit) {
-                        "住宅宽带 ISP"
-                    } else if exit.hosting == Some(false) {
-                        "分类数据源未标记为机房"
-                    } else {
-                        "运营商未知"
+                    let isp_tag = match exit_purity_risk_reason(exit) {
+                        Some("broadcast") => "广播/租赁 IP（高风控）".to_string(),
+                        Some("non_residential") => "非住宅/商业 IP（高风控）".to_string(),
+                        Some("dirty_subnet") => format!(
+                            "同网段共享代理（{} 台，高风控）",
+                            exit.subnet_proxy_count.unwrap_or(1)
+                        ),
+                        Some("rir_geo_mismatch") => format!(
+                            "RIR（{}）与地区（{}）冲突（高风控）",
+                            exit.rir.as_deref().unwrap_or("?"),
+                            exit.country
+                        ),
+                        Some(_) => "IDC 机房 / 骨干中转（高风控）".to_string(),
+                        None if is_confirmed_residential_exit(exit) => "住宅宽带 ISP".to_string(),
+                        None if exit.hosting == Some(false) => {
+                            "单源未标机房，未获多源住宅确认（建议复核）".to_string()
+                        }
+                        None => "运营商未知".to_string(),
                     };
                     let probes_tag = if r.tz_offset_ok == Some(false)
                         || r.media_fingerprint_ok == Some(false)

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/MCP 供应链审计与 Mihomo Sift/Hexagon/Telemetry 规则标志 has_sift_rules / has_telemetry_rules）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
- * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]` 与 Sift/Hexagon `[data-risk-sift-rules]` 分流规则对齐指示）、带分组标头的双层三列静态/动态核验矩阵与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
+ * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]` 与项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
  * [POS]: 风控验证主页面；零上游凭据读取、零临时口令落盘、严格拦截非 RFC1918 内网暴露，所有修复通过可审计 AI 提示词或用户显式下载完成。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -609,6 +609,15 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                 ) : (
                   <small>—</small>
                 )}
+                {cliSec?.project_proxy_conflicts && cliSec.project_proxy_conflicts.length > 0 && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-project-proxy-conflicts={cliSec.project_proxy_conflicts.length}
+                    title={cliSec.project_proxy_conflicts.map(c => `${c.project_label}/.claude/${c.file_name} (${c.reason})`).join('; ')}
+                  >
+                    {t('risk.cliSecurity.projectProxyConflictsWarn', {count: cliSec.project_proxy_conflicts.length})}
+                  </span>
+                )}
               </div>
               {cliSec?.non_english_language && (
                 <small data-risk-cli-language="non-english" title={t('risk.cliSecurity.languageWarnHint')}>
@@ -637,6 +646,17 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
           {(inspectError || probeError) && (
             <div role="alert" className="system-feedback error risk-inline-alert">
               <p>{t(probeError || inspectError)}</p>
+            </div>
+          )}
+
+          {cliSec?.project_proxy_conflicts && cliSec.project_proxy_conflicts.length > 0 && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-project-conflicts-list>
+              <strong>{t('risk.cliSecurity.projectProxyConflictsTitle')}</strong>
+              <p>
+                {cliSec.project_proxy_conflicts
+                  .map(c => `${c.project_label}/.claude/${c.file_name} [${c.reason}]`)
+                  .join(' · ')}
+              </p>
             </div>
           )}
         </section>
@@ -691,6 +711,59 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
               </article>
             ))}
           </div>
+
+          {probe && (probe.dns_resolver?.checked || (probe.slot_audits && probe.slot_audits.length > 0)) && (
+            <div className="risk-panoramic-audit" data-risk-panoramic-audit>
+              <strong className="risk-panoramic-title">{t('risk.panoramic.title')}</strong>
+              {probe.dns_resolver?.checked && (
+                <p
+                  className="risk-panoramic-dns"
+                  data-risk-dns-resolver={
+                    probe.dns_resolver.leaked_restricted_region
+                      ? 'fail'
+                      : probe.dns_resolver.error
+                        ? 'warn'
+                        : 'ok'
+                  }
+                >
+                  {t('risk.panoramic.dnsResolverLabel')}{' '}
+                  {probe.dns_resolver.leaked_restricted_region
+                    ? t('risk.panoramic.dnsResolverLeaked', {country: probe.dns_resolver.resolver_country || '?'})
+                    : probe.dns_resolver.error
+                      ? t('risk.panoramic.dnsResolverFallback', {country: probe.dns_resolver.resolver_country || '?'})
+                      : t('risk.panoramic.dnsResolverOk', {country: probe.dns_resolver.resolver_country || '?'})}
+                  {probe.dns_resolver.resolver_geo ? ` (${probe.dns_resolver.resolver_geo})` : ''}
+                  {probe.dns_resolver.resolver_ip ? ` · ${maskIpAddress(probe.dns_resolver.resolver_ip, privacyMask)}` : ''}
+                </p>
+              )}
+              {probe.slot_audits && probe.slot_audits.length > 0 && (
+                <div className="risk-panoramic-slots" data-risk-slot-audits>
+                  <small>{t('risk.panoramic.slotAuditsTitle', {count: probe.slot_audits.length})}</small>
+                  <ul>
+                    {probe.slot_audits.map(slot => (
+                      <li key={`${slot.slot_label}:${slot.proxy_port ?? 'direct'}`} data-slot-audit-status={!slot.ok ? 'fail' : !slot.purity_risk ? 'ok' : slot.purity_risk === 'unverified' ? 'warn' : 'fail'}>
+                        <code>{slot.slot_label}</code>
+                        {slot.proxy_port ? ` :${slot.proxy_port}` : ''} ·{' '}
+                        {slot.ok ? (
+                          <>
+                            {slot.country || '?'}{slot.city ? `/${slot.city}` : ''} · {maskIpAddress(slot.ip, privacyMask)} ·{' '}
+                            {slot.asn || slot.isp || '—'}{slot.rir ? ` (${slot.rir})` : ''} ·{' '}
+                            {!slot.purity_risk
+                              ? t('risk.panoramic.slotStatusOk')
+                              : slot.purity_risk === 'unverified'
+                                ? t('risk.panoramic.slotStatusUnverified')
+                                : t('risk.panoramic.slotStatusRisk', {reason: slot.purity_risk})}
+                          </>
+                        ) : (
+                          `${t('risk.panoramic.slotStatusFailed')} (${slot.error || 'error'})`
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="risk-remediation-bar">
             <p>{t('risk.audit.remediationHint')}</p>

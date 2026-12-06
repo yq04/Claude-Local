@@ -1,5 +1,5 @@
 // [INPUT]: 只读有界身份摘要、打包起始页、随机会话令牌与机器上下文。
-// [OUTPUT]: 仅 `127.0.0.1:{port}` 精确 Host/Origin 的起始页与观测接口；严格校验唯一 Host/Origin/Content-Type/Content-Length、拒绝冒号前空白与 Transfer-Encoding，有界并发及时限，静态资源限定在打包目录。
+// [OUTPUT]: 仅 `127.0.0.1:{port}` 精确 Host/Origin 的起始页、同源 `/purity?ip=<ip>` 多源验纯与观测接口（`POST /report` 首次落盘洁净出口基线）；严格校验唯一 Host/Origin/Content-Type/Content-Length、拒绝冒号前空白与 Transfer-Encoding，有界并发及时限，静态资源限定在打包目录。
 // [POS]: 伴生浏览器起始页与回环自检观测服务；不开放 `localhost` 或 `port == 0` 宽松匹配，不包含额度回传路由。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{network::Report, Browser, Context};
@@ -344,6 +344,47 @@ fn handle(
         );
         return;
     }
+    if method == "GET" && path.starts_with("purity?ip=") {
+        let raw_ip = path
+            .strip_prefix("purity?ip=")
+            .unwrap_or("")
+            .replace("%3A", ":")
+            .replace("%3a", ":");
+        let Ok(parsed_ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+            answer(stream, "400 Bad Request", "text/plain", b"Invalid IP");
+            return;
+        };
+        let effective_proxy = if !context.config.proxy.trim().is_empty() {
+            context.config.proxy.clone()
+        } else {
+            super::config::machine()
+                .ok()
+                .map(|m| m.system_proxy)
+                .unwrap_or_default()
+        };
+        let ip_str = parsed_ip.to_string();
+        let signals = tauri::async_runtime::block_on(async move {
+            tokio::time::timeout(
+                Duration::from_millis(4500),
+                super::network::probe_purity_for_ip(&effective_proxy, &ip_str),
+            )
+            .await
+            .unwrap_or_default()
+        });
+        let browser = app.state::<Browser>();
+        let session = browser.session.lock().unwrap();
+        if !current_session(&session, token) {
+            answer(stream, "410 Gone", "text/plain", b"Session expired");
+            return;
+        }
+        answer(
+            stream,
+            "200 OK",
+            "application/json",
+            &serde_json::to_vec(&signals).unwrap(),
+        );
+        return;
+    }
     if method == "POST" && path == "report" {
         let is_json = parsed
             .content_type
@@ -395,6 +436,28 @@ fn handle(
             let slot = s.slot.clone();
             let cfg = s.config.clone();
             drop(session);
+            if let Some(ref exit) = report.exit {
+                if !super::network::is_hosting_exit(exit)
+                    && !crate::regions::is_unsupported_exit_country(&exit.country)
+                    && super::network::is_confirmed_residential_exit(exit)
+                {
+                    if let Ok(browser_root) = super::root(&app) {
+                        if let Ok(scope) = super::workspaces::slot_path(&browser_root, &slot) {
+                            if super::workspaces::load_slot_exit_baseline(&browser_root, &scope)
+                                .is_none()
+                            {
+                                let baseline =
+                                    super::network::ExitBaseline::from_exit(exit, now / 1000);
+                                let _ = super::workspaces::save_slot_exit_baseline(
+                                    &browser_root,
+                                    &scope,
+                                    &baseline,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             state.last_observations.lock().unwrap().insert(
                 slot,
                 super::CachedObservation {

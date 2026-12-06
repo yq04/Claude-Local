@@ -1,5 +1,5 @@
 // [INPUT]: 平台内嵌 claude-cli.sh/ps1、用户手动更新检查、固定公开版本元数据、事务锁及真实进度通道。
-// [OUTPUT]: CLI 本地安装/运行状态、真实最新版本对比及原安装方式的一键更新；运行中拒绝修改，不结束 Claude 会话。
+// [OUTPUT]: CLI 本地安装/运行状态、优先读取当前活跃 CLI 账号代理并注入全套 8 项大小写代理与完整 RFC1918/`.local` `NO_PROXY` 的真实最新版本对比及原安装方式一键更新；运行中拒绝修改，不结束 Claude 会话。
 // [POS]: 本机程序安装边界；Windows 子进程丢弃继承的 PSModulePath，避免 PowerShell 7 模块污染 5.1；固定动作/事务锁限制修改，输出只含脱敏协议，测试替身仅在 cfg(test) 中注入。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use crate::{
@@ -253,25 +253,55 @@ pub async fn claude_cli_read() -> Result<CliStatus, String> {
     .await
     .map_err(|_| "Claude Code 安装任务被中断。".to_string())?
 }
+fn resolve_active_cli_proxy(app: &tauri::AppHandle) -> String {
+    if let Some(cli_proxy) = crate::identities::resolve_active_cli_http_proxy(app) {
+        if !cli_proxy.trim().is_empty() {
+            return cli_proxy;
+        }
+    }
+    crate::browser::configured_or_system_proxy(app)
+}
+
+fn apply_cli_proxy_env(cmd: &mut Command, raw_proxy: &str) {
+    let trimmed = raw_proxy.trim();
+    if !trimmed.is_empty() {
+        let effective = crate::identities::orchestrator::config::normalize_proxy_to_http(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "GRPC_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "grpc_proxy",
+        ] {
+            cmd.env(key, &effective);
+        }
+    }
+    cmd.env("NO_PROXY", crate::identities::FULL_SAFE_NO_PROXY)
+        .env("no_proxy", crate::identities::FULL_SAFE_NO_PROXY);
+}
+
 #[tauri::command]
 pub async fn claude_cli_check(app: tauri::AppHandle) -> Result<ClaudeCliUpdateStatus, String> {
     let current = claude_cli_read().await?;
     if current.method.is_empty() {
         return Err("cli.error.notInstalled".into());
     }
-    let proxy = tauri::async_runtime::spawn_blocking(move || {
-        crate::browser::configured_or_system_proxy(&app)
-    })
-    .await
-    .map_err(|_| "cli.error.checkFailed")?;
+    let proxy = tauri::async_runtime::spawn_blocking(move || resolve_active_cli_proxy(&app))
+        .await
+        .map_err(|_| "cli.error.checkFailed")?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12));
-    if !proxy.trim().is_empty() {
-        builder =
-            builder.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|_| "cli.error.checkFailed")?);
+    let normalized = crate::browser::config::normalize_reqwest_proxy(&proxy);
+    if !normalized.is_empty() {
+        builder = builder
+            .proxy(reqwest::Proxy::all(&normalized).map_err(|_| "cli.error.checkFailed")?);
     }
     let client = builder.build().map_err(|_| "cli.error.checkFailed")?;
     let latest_version = latest_release(
@@ -308,11 +338,8 @@ pub async fn claude_cli_manage(
                 return Err("cli.error.running".into());
             }
             let mut cmd = command(&action)?;
-            let proxy = crate::browser::configured_or_system_proxy(&app_for_task);
-            if !proxy.trim().is_empty() {
-                cmd.env("HTTPS_PROXY", proxy.trim())
-                    .env("HTTP_PROXY", proxy.trim());
-            }
+            let proxy = resolve_active_cli_proxy(&app_for_task);
+            apply_cli_proxy_env(&mut cmd, &proxy);
             execute(cmd, log.clone(), 600)
         })();
         if let Err(error) = &result {
@@ -595,5 +622,58 @@ mod update_tests {
             }
         });
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proxy_env_tests {
+    use super::*;
+
+    #[test]
+    fn apply_cli_proxy_env_sets_all_case_variants_and_full_rfc1918_no_proxy() {
+        let mut cmd = Command::new("claude");
+        apply_cli_proxy_env(&mut cmd, "http://127.0.0.1:7901");
+        let envs: std::collections::BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                let key = k.to_string_lossy().into_owned();
+                #[cfg(windows)]
+                let key = key.to_ascii_uppercase();
+                Some((key, v?.to_string_lossy().into_owned()))
+            })
+            .collect();
+        #[cfg(windows)]
+        let expected_proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY"];
+        #[cfg(not(windows))]
+        let expected_proxy_keys = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "GRPC_PROXY",
+            "grpc_proxy",
+        ];
+        for key in expected_proxy_keys {
+            assert_eq!(
+                envs.get(key).map(String::as_str),
+                Some("http://127.0.0.1:7901"),
+                "missing proxy var {key}"
+            );
+        }
+        #[cfg(windows)]
+        let expected_no_proxy_keys = ["NO_PROXY"];
+        #[cfg(not(windows))]
+        let expected_no_proxy_keys = ["NO_PROXY", "no_proxy"];
+        for np in expected_no_proxy_keys {
+            let val = envs.get(np).expect("missing NO_PROXY");
+            assert!(
+                val.contains("localhost")
+                    && val.contains("127.0.0.1")
+                    && val.contains("192.168.0.0/16")
+                    && val.contains("*.local")
+            );
+        }
     }
 }

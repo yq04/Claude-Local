@@ -10,6 +10,7 @@ import {setLocale,useI18n} from "./i18n";
 import { createRoot } from 'react-dom/client';
 import {
   classifyBrowserExitIsp,
+  getExitPurityRiskReason,
   type BrowserContext,
   type CrossContextCellStatus,
   type CrossContextEvaluation,
@@ -18,9 +19,10 @@ import {
   type CrossContextSnapshot,
   type Exit,
   type NativeIntegrityResult,
+  type PuritySignals,
   type Report,
 } from './browser-model';
-import { probeBrowserExit } from './browser-network';
+import { mergeExitPuritySignals, probeBrowserExit } from './browser-network';
 import {probeWebRtcLocalCandidates,type WebRtcPeer,type WebRtcProbeResult} from './browser-webrtc';
 import {
   evaluateCrossContextConsistency,
@@ -33,9 +35,9 @@ import './index.css';
 import './style.css';
 import './browser-start.css';
 
-async function api<T>(route: string, body?: unknown): Promise<T> {
+async function api<T>(route: string, body?: unknown, timeoutMs = 3000): Promise<T> {
     const response = await fetch(new URL(route, location.href), {
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(timeoutMs),
         cache: 'no-store',
         credentials: 'omit',
         redirect: 'error',
@@ -748,6 +750,16 @@ function Start() {
                 exitPromise,
             ]);
             exit = exitResult;
+            if (exit && context.exit_purity_path) {
+                const purity = await api<PuritySignals>(
+                    `${context.exit_purity_path}?ip=${encodeURIComponent(exit.ip)}`,
+                    undefined,
+                    5000,
+                ).catch(() => null);
+                if (purity) {
+                    exit = mergeExitPuritySignals(exit, purity);
+                }
+            }
             const graphics = probeGraphics();
             const resolvedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
             const tzOffset = probeTimezoneOffset(resolvedTz);
@@ -926,7 +938,10 @@ function Start() {
         <div><span>{t('国家 / 城市')}</span><strong>{report.exit.country} / {report.exit.city||'—'}</strong></div>
         <div><span>{t('browserVerify.ispAndAsn')}</span><strong>{[report.exit.asn, report.exit.isp].filter(Boolean).join(' · ') || '—'}</strong></div>
         {report.exit.hosting_source==='ipquery'&&<div><span>{t('browserVerify.classificationSource')}</span><strong>{t('browserVerify.ipquerySource')}</strong></div>}
-        {ispKind !== 'unknown' && <div><span>{t('browserVerify.ipAttribute')}</span><strong>{ispKind === 'hosting' ? t('browserVerify.ispHosting') : t('browserVerify.ispResidential')}</strong></div>}
+        {(report.exit.hosting_source==='multi_source'||report.exit.hosting_source==='ippure'||report.exit.hosting_source==='ripe'||report.exit.hosting_source==='proxycheck')&&<div><span>{t('browserVerify.classificationSource')}</span><strong>{t('browserVerify.multiSourcePurity')}</strong></div>}
+        {report.exit.rir&&<div><span>RIR</span><strong>{report.exit.rir}</strong></div>}
+        {typeof report.exit.subnet_proxy_count==='number'&&report.exit.subnet_proxy_count>0&&<div><span>{t('browserVerify.subnetProxyLabel')}</span><strong>{report.exit.subnet_proxy_count}</strong></div>}
+        {ispKind !== 'unknown' && <div><span>{t('browserVerify.ipAttribute')}</span><strong>{getExitPurityRiskReason(report.exit) === 'broadcast' ? t('browserVerify.purityBroadcast') : getExitPurityRiskReason(report.exit) === 'non_residential' ? t('browserVerify.purityNonResidential') : getExitPurityRiskReason(report.exit) === 'dirty_subnet' ? t('browserVerify.purityDirtySubnet') : getExitPurityRiskReason(report.exit) === 'rir_geo_mismatch' ? t('browserVerify.purityRirMismatch') : ispKind === 'hosting' ? t('browserVerify.ispHosting') : t('browserVerify.ispResidential')}</strong></div>}
        </section>
       )}
       <footer className="verification-footer"><span className={linked?'connected':'disconnected'}>{t(linked?'已连接 Claude-Local':'主应用未连接')}</span><time>{reportedAt ? (isStale ? (t('browserSafety.staleResult', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') }) || `结果已过时（>10分钟）· 测于 ${new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}`) : t('结果回传成功 {v0}', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })) : t('等待检测回传')}</time></footer>

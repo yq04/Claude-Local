@@ -18,7 +18,7 @@ import type {
   Report,
 } from './browser-model';
 const context:BrowserContext={ui_language:'zh',exit_services:[],region:{id:'us-la',label:'LA',country:'US',language:'en-US',locale:'en_US',timezone:'America/Los_Angeles'},config:{seed:1,proxy:'',follow_machine:false,language:'en-US',timezone:'America/Los_Angeles',native_graphics:true},machine:{platform:'windows',version:'10.0.26100',cores:8,timezone:'America/Los_Angeles',languages:['en-US'],locale:'en_US',locale_country:'US',location_enabled:false,timezones:[]},engine_version:'148.0.7778.215'};
-const report:Report={schema_version:1,language:'en-US',languages:['en-US'],timezone:'America/Los_Angeles',platform:'Win32',platform_version:'10.0.26100',cores:8,user_agent:'fixture',browser_version:'148.0.7778.215',geolocation:'denied',exit:{ip:'203.0.113.1',country:'US',city:'LA',timezone:'America/Los_Angeles',isp:'fixture',hosting:false},error:'',webrtc_ok:true,webrtc_detail:'local candidates observed',webdriver:false,graphics_ok:true,webgl_renderer:'WebGL device',tz_offset_ok:true,tz_offset_detail:'offset available',media_fingerprint_ok:true,media_fingerprint_detail:'Canvas + AudioContext capability',client_hints_ok:true,client_hints_detail:'desktop hints'};
+const report:Report={schema_version:1,language:'en-US',languages:['en-US'],timezone:'America/Los_Angeles',platform:'Win32',platform_version:'10.0.26100',cores:8,user_agent:'fixture',browser_version:'148.0.7778.215',geolocation:'denied',exit:{ip:'203.0.113.1',country:'US',city:'LA',timezone:'America/Los_Angeles',isp:'Comcast Cable',asn:'AS7922',hosting:false},error:'',webrtc_ok:true,webrtc_detail:'local candidates observed',webdriver:false,graphics_ok:true,webgl_renderer:'WebGL device',tz_offset_ok:true,tz_offset_detail:'offset available',media_fingerprint_ok:true,media_fingerprint_detail:'Canvas + AudioContext capability',client_hints_ok:true,client_hints_detail:'desktop hints'};
 test('只有全部实测匹配且回传连接有效时才变绿，重测立即变黄',()=>{
  expect(verifyBrowser(context,report,true,'',false).phase).toBe('passed');
  expect(verifyBrowser(context,report,true,'',true).phase).toBe('checking');
@@ -128,7 +128,7 @@ test('fixed required IDs block missing, legacy, and unknown results while full c
  const old=verifyBrowser(context,{...report,schema_version:undefined},true,'',false);
  expect(old.phase).toBe('failed');
  expect(old.checks.find(x=>x.id==='probe.webrtc')?.ok).toBeNull();
- const unknownIsp=verifyBrowser(context,{...report,exit:{...report.exit!,hosting:undefined,isp:'Unlisted carrier'}},true,'',false);
+ const unknownIsp=verifyBrowser(context,{...report,exit:{...report.exit!,hosting:undefined,asn:undefined,isp:'Unlisted carrier'}},true,'',false);
  expect(unknownIsp.phase).toBe('incomplete');
  expect(unknownIsp.checks.find(x=>x.id==='exit.provider')?.ok).toBeNull();
  const noProbes=verifyBrowser(context,{...report,webrtc_ok:undefined,webdriver:undefined,graphics_ok:undefined,tz_offset_ok:undefined,media_fingerprint_ok:undefined,client_hints_ok:undefined},true,'',false);
@@ -139,7 +139,7 @@ test('fixed required IDs block missing, legacy, and unknown results while full c
 test('20 checks with 18 passed and 2 unknown produces incomplete neutral phase without turning green or red', () => {
  const userScenario = verifyBrowser(context, {
   ...report,
-  exit: {...report.exit!, hosting: undefined, isp: 'Unknown ISP'},
+  exit: {...report.exit!, hosting: undefined, asn: undefined, isp: 'Unknown ISP'},
   webrtc_ok: null,
   webrtc_detail: '候选收集未完成或接口失败，结果未知',
  }, true, '', false);
@@ -152,7 +152,7 @@ test('20 checks with 18 passed and 2 unknown produces incomplete neutral phase w
  const realFail = verifyBrowser(context, {
   ...report,
   cores: 4,
-  exit: {...report.exit!, hosting: undefined, isp: 'Unknown ISP'},
+  exit: {...report.exit!, hosting: undefined, asn: undefined, isp: 'Unknown ISP'},
   webrtc_ok: null,
   webrtc_detail: '候选收集未完成或接口失败，结果未知',
  }, true, '', false);
@@ -452,4 +452,37 @@ test('超过 140 字符的一致 WebGL 渲染器不误报 ctx.offscreen-webgl �
   expect(evalRes.blocking).toBe(false);
   expect(evalRes.mismatches).toHaveLength(0);
   expect(new TextEncoder().encode(truncateUtf8Bytes(longRenderer, 280)).length).toBeLessThan(300);
+});
+
+test('P0-1 浏览器实测核验严拒广播段/非住宅/脏子网/RIR冲突且单源 hosting=false 保持 incomplete', () => {
+  const singleSourceUnverified = verifyBrowser(
+    context,
+    {...report, exit: {ip: '203.0.113.1', country: 'US', city: 'LA', timezone: 'America/Los_Angeles', isp: 'Unlisted carrier', hosting: false}},
+    true,
+    '',
+    false,
+  );
+  expect(singleSourceUnverified.phase).toBe('incomplete');
+  expect(singleSourceUnverified.checks.find(r => r.id === 'exit.provider')?.ok).toBeNull();
+
+  const broadcastBlocked = verifyBrowser(
+    context,
+    {...report, exit: {ip: '198.51.100.79', country: 'US', city: 'LA', timezone: 'America/Los_Angeles', isp: 'VERIZON-BUSINESS', asn: 'AS2914', hosting: false, is_broadcast: true, is_residential: false, subnet_proxy_count: 12, rir: 'RIPE'}},
+    true,
+    '',
+    false,
+  );
+  expect(broadcastBlocked.phase).toBe('failed');
+  expect(broadcastBlocked.checks.find(r => r.id === 'exit.provider')?.ok).toBe(false);
+  expect(broadcastBlocked.checks.length).toBe(REQUIRED_CHECK_IDS.length);
+
+  const rirMismatchBlocked = verifyBrowser(
+    context,
+    {...report, exit: {...report.exit!, rir: 'RIPE'}},
+    true,
+    '',
+    false,
+  );
+  expect(rirMismatchBlocked.phase).toBe('failed');
+  expect(rirMismatchBlocked.checks.find(r => r.id === 'exit.provider')?.ok).toBe(false);
 });

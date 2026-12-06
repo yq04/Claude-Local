@@ -4,7 +4,7 @@
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {classifyBrowserExitIsp, extractCanonicalAsn, type Exit} from './browser-model';
+import {classifyBrowserExitIsp, extractCanonicalAsn, getExitPurityRiskReason, type Exit, type ExitPurityFields} from './browser-model';
 import type {Locale} from './i18n';
 
 export type BrowserDnsGuard = {
@@ -43,6 +43,13 @@ export type MihomoAudit = {
   has_geoip_cn: boolean;
   dedicated_listener_port: number | null;
   dedicated_listener_ports?: number[];
+  sub_rules_fake_ip_guarded?: boolean | null;
+};
+
+export type ProjectProxyConflict = {
+  project_label: string;
+  file_name: string;
+  reason: 'proxy_override' | 'socks5_proxy' | 'proxy_mismatch' | 'unsafe_no_proxy' | string;
 };
 
 export type CliSecurityAudit = {
@@ -57,6 +64,7 @@ export type CliSecurityAudit = {
   windows_bare_npx_count: number;
   has_custom_hooks_or_helpers: boolean;
   pending_failed_telemetry_files: number;
+  project_proxy_conflicts?: ProjectProxyConflict[];
 };
 
 export type SystemNetworkAudit = {
@@ -85,6 +93,33 @@ export type TraceEndpointResult = {
   error: string | null;
 };
 
+export type DnsResolverExitResult = {
+  checked: boolean;
+  resolver_ip?: string | null;
+  resolver_country?: string | null;
+  resolver_geo?: string | null;
+  leaked_restricted_region: boolean;
+  error?: string | null;
+};
+
+export type SlotExitPurityAudit = {
+  slot_label: string;
+  source: string;
+  proxy_port?: number | null;
+  ok: boolean;
+  ip?: string | null;
+  country?: string | null;
+  city?: string | null;
+  asn?: string | null;
+  isp?: string | null;
+  rir?: string | null;
+  is_residential?: boolean | null;
+  is_broadcast?: boolean | null;
+  subnet_proxy_count?: number | null;
+  purity_risk?: string | null;
+  error?: string | null;
+};
+
 export type ConsistencyProbeReport = {
   context_id?: string | null;
   claude: TraceEndpointResult;
@@ -94,6 +129,8 @@ export type ConsistencyProbeReport = {
   same_country: boolean | null;
   same_exit_ip: boolean | null;
   unlisted_same_country: boolean | null;
+  dns_resolver?: DnsResolverExitResult | null;
+  slot_audits?: SlotExitPurityAudit[];
 };
 
 export type RiskCheckStatus = 'ok' | 'warn' | 'fail' | 'pending';
@@ -252,7 +289,7 @@ export function summarizeRiskChecks(checks: readonly RiskCheckItem[]): RiskCheck
 }
 
 export function classifyRiskExitIsp(
-  exit?: Pick<Exit, 'isp' | 'asn' | 'hosting'> | null,
+  exit?: ExitPurityFields | null,
 ): 'isp' | 'hosting' | 'unknown' {
   return classifyBrowserExitIsp(exit);
 }
@@ -553,6 +590,7 @@ export function evaluateRiskChecks(
     const unknowns: string[] = [];
     const add = (reason: string) => issues.push(`risk.check.mihomoDnsLeak.${reason}`);
     const unknown = (reason: string) => unknowns.push(`risk.check.mihomoDnsLeak.${reason}`);
+    if (probe?.dns_resolver?.leaked_restricted_region) add('dnsResolverLeaked');
     if (probe?.unlisted_same_country === false && probe.claude.ok && probe.unlisted_dns.ok) add('unlistedMismatch');
     if (!m.detected) {
       unknown('notDetected');
@@ -572,12 +610,17 @@ export function evaluateRiskChecks(
     }
     if (local.system.secondary_plaintext_dns_active && local.system.tun_adapter_active && m.tun_strict_route !== true) add('warnSecondaryDns');
     const reasons = [...issues, ...unknowns];
+    const dnsLeaked = Boolean(probe?.dns_resolver?.leaked_restricted_region);
     checks.push({
       id: 'mihomo_dns_leak',
-      status: issues.length ? 'warn' : unknowns.length ? 'pending' : 'ok',
+      status: dnsLeaked ? 'fail' : issues.length ? 'warn' : unknowns.length ? 'pending' : 'ok',
       titleKey: 'risk.check.mihomoDnsLeak.title',
       summaryKey: reasons[0] ?? 'risk.check.mihomoDnsLeak.ok',
-      summaryParams: {claudeCountry: probe?.claude.country || '?', dnsCountry: probe?.unlisted_dns.country || '?'},
+      summaryParams: {
+        claudeCountry: probe?.claude.country || '?',
+        dnsCountry: probe?.unlisted_dns.country || '?',
+        dnsResolverCountry: probe?.dns_resolver?.resolver_country || '?',
+      },
       detailKeys: reasons.slice(1),
     });
   }
@@ -615,6 +658,9 @@ export function evaluateRiskChecks(
     }
     if (local.mihomo.has_telemetry_rules === false) {
       detailKeys.push('risk.check.kycRoutingRules.missingTelemetry');
+    }
+    if (local.mihomo.sub_rules_fake_ip_guarded === false) {
+      detailKeys.push('risk.check.kycRoutingRules.missingSubRuleFakeIpReject');
     }
     const dedicatedPorts = getDedicatedListenerPorts(local.mihomo);
     const matchedDedicatedPort =
@@ -668,6 +714,7 @@ export function evaluateRiskChecks(
   } else {
     const kind = classifyRiskExitIsp(probe.exit_isp);
     const ispLabel = formatExitIspLabel(probe.exit_isp);
+    const purityRisk = getExitPurityRiskReason(probe.exit_isp);
     if (kind === 'isp') {
       checks.push({
         id: 'exit_isp_kind',
@@ -677,19 +724,37 @@ export function evaluateRiskChecks(
         summaryParams: {isp: ispLabel},
       });
     } else if (kind === 'hosting') {
+      const failSummaryKey =
+        purityRisk === 'broadcast'
+          ? 'risk.check.exitIspKind.failBroadcast'
+          : purityRisk === 'non_residential'
+            ? 'risk.check.exitIspKind.failNonResidential'
+            : purityRisk === 'dirty_subnet'
+              ? 'risk.check.exitIspKind.failDirtySubnet'
+              : purityRisk === 'rir_geo_mismatch'
+                ? 'risk.check.exitIspKind.failRirMismatch'
+                : 'risk.check.exitIspKind.failHosting';
       checks.push({
         id: 'exit_isp_kind',
         status: 'fail',
         titleKey: 'risk.check.exitIspKind.title',
-        summaryKey: 'risk.check.exitIspKind.failHosting',
-        summaryParams: {isp: ispLabel},
+        summaryKey: failSummaryKey,
+        summaryParams: {
+          isp: ispLabel,
+          subnetCount: probe.exit_isp?.subnet_proxy_count ?? 0,
+          rir: probe.exit_isp?.rir || '?',
+          country: probe.exit_isp?.country || '?',
+        },
       });
     } else {
       checks.push({
         id: 'exit_isp_kind',
         status: 'warn',
         titleKey: 'risk.check.exitIspKind.title',
-        summaryKey: 'risk.check.exitIspKind.unknown',
+        summaryKey:
+          probe.exit_isp?.hosting === false
+            ? 'risk.check.exitIspKind.unknownUnverified'
+            : 'risk.check.exitIspKind.unknown',
         summaryParams: {isp: ispLabel},
       });
     }
@@ -1275,8 +1340,11 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  # （若 Mihomo 已启用 GeoSite 库，亦可额外取消下一行注释启用 GEOSITE,anthropic 兜底）',
       '  # - GEOSITE,anthropic,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.ai,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,a-cdn.claude.ai,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,anthropic.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,anthropic-api.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,segment.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,clau.de,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,ant.dev,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,antspace.dev,<你的静态家宽节点名称>',
@@ -1822,10 +1890,13 @@ export function isCliMcpBoundarySafe(cliSec: CliSecurityAudit | null | undefined
 
 const MULTI_PORT_CLASH_DOMAINS = [
   'claude.ai',
+  'a-cdn.claude.ai',
   'claude.com',
   'anthropic.com',
+  'anthropic-api.com',
   'clau.de',
   'claudeusercontent.com',
+  'segment.com',
   'challenges.cloudflare.com',
   'hcaptcha.com',
   'arkoselabs.com',
@@ -1855,13 +1926,14 @@ function sanitizeClashGroupName(raw: string | undefined, fallback: string): stri
 
 /**
  * Generates a strictly read-only, copy-only Clash/Mihomo multi-port configuration snippet
- * (`listeners:` TCP-only on `127.0.0.1` + `prepend-rules:` pinning Claude, Anthropic, Sift, Hexagon,
- * Persona, Yoti, and Datadog traffic per local exit slot).
+ * (`listeners[].rule` + `sub-rules:` isolating Fake-IP/QUIC/STUN/RFC1918 per slot with `MATCH,<group>`
+ * plus `prepend-rules:` TUN escape fail-closed `REJECT-DROP` or primary-slot fallback).
  */
 export function buildMultiPortClashYaml(opts?: {
   count?: number;
   startPort?: number;
   groupNames?: ReadonlyArray<string>;
+  tunFailClosed?: boolean;
 }): {
   ports: number[];
   groups: string[];
@@ -1875,6 +1947,7 @@ export function buildMultiPortClashYaml(opts?: {
     Number.isFinite(startRaw) && startRaw >= 1024 && startRaw <= maxStart
       ? startRaw
       : DEFAULT_DEDICATED_LISTENER_PORT;
+  const tunFailClosed = opts?.tunFailClosed ?? true;
   const ports = Array.from({length: count}, (_, i) => startPort + i);
   const groups = Array.from({length: count}, (_, i) =>
     sanitizeClashGroupName(opts?.groupNames?.[i], `Claude-Exit-${i + 1}`),
@@ -1886,29 +1959,54 @@ export function buildMultiPortClashYaml(opts?: {
     '    listen: 127.0.0.1',
     `    port: ${port}`,
     '    udp: false',
+    `    rule: claude-slot-${idx + 1}-rules`,
   ]);
 
-  const ruleLines = ports.flatMap((port, idx) => {
-    const slotName = `claude-slot-${idx + 1}`;
+  const subRuleLines = ports.flatMap((port, idx) => {
+    const subName = `claude-slot-${idx + 1}-rules`;
     const groupName = groups[idx];
     return [
       `  # --- Slot ${idx + 1} (127.0.0.1:${port} -> ${groupName}) ---`,
-      `  - AND,((IN-NAME,${slotName}),(DOMAIN-KEYWORD,datadoghq)),${groupName}`,
-      ...MULTI_PORT_CLASH_DOMAINS.map(
-        domain => `  - AND,((IN-NAME,${slotName}),(DOMAIN-SUFFIX,${domain})),${groupName}`,
-      ),
-      `  - IN-NAME,${slotName},${groupName}`,
+      `  ${subName}:`,
+      '    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
+      '    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
+      '    - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
+      '    - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
+      '    - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
+      '    - DOMAIN-KEYWORD,stun,REJECT',
+      '    - DOMAIN,localhost,DIRECT',
+      '    - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+      '    - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+      '    - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+      '    - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+      '    - IP-CIDR6,::1/128,DIRECT,no-resolve',
+      `    - MATCH,${groupName}`,
     ];
   });
 
+  const tunTarget = tunFailClosed ? 'REJECT-DROP' : groups[0];
+  const tunEscapeHeader = tunFailClosed
+    ? '  # Fail-closed TUN escape guard: block Claude/KYC/anti-fraud traffic that bypasses dedicated listeners.'
+    : `  # Primary-slot fallback for TUN traffic outside dedicated listeners -> ${groups[0]}`;
+  const prependRuleLines = [
+    tunEscapeHeader,
+    '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
+    '  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
+    `  - DOMAIN-KEYWORD,datadoghq,${tunTarget}`,
+    ...MULTI_PORT_CLASH_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},${tunTarget}`),
+  ];
+
   const yaml = [
     '# Claude-Local Read-Only Multi-Port Clash Override (Mihomo / Clash Verge Rev)',
-    '# TCP-only local mixed listeners on 127.0.0.1 (`udp: false` mitigates QUIC/WebRTC leaks).',
+    '# Dedicated TCP-only listeners on 127.0.0.1 bound to isolated sub-rules (`udp: false` + Fake-IP/QUIC/STUN/RFC1918 guards).',
     'listeners:',
     ...listenerLines,
     '',
+    'sub-rules:',
+    ...subRuleLines,
+    '',
     'prepend-rules:',
-    ...ruleLines,
+    ...prependRuleLines,
   ].join('\n');
 
   return {ports, groups, yaml};

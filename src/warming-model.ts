@@ -4,6 +4,7 @@
  * [POS]: Identity warming presentation model; never contains CLI credentials or proxy values.
  * [PROTOCOL]: Update this header and src/CLAUDE.md when changing contracts.
  */
+import type {ExitBaseline} from './browser-model';
 import type {IdentitySubscriptionMetadata} from './identity-model';
 
 export const warmingStages = ['unregistered', 'kyc_passed', 'warming_free', 'pro_ready'] as const;
@@ -21,6 +22,7 @@ export type WarmingCard = IdentitySubscriptionMetadata & {
   last_probe_country?: string | null;
   last_probe_timezone?: string | null;
   last_probe_at?: number | null;
+  exit_baseline?: ExitBaseline | null;
 };
 export type WarmingFields = {
   name: string;

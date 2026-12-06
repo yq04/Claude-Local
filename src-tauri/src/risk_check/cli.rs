@@ -1,8 +1,8 @@
 // [INPUT]: 主配置根目录 `.claude/settings(.local).json`、`.claude.json`、`.claude/.mcp.json` 与 `.claude/telemetry/1p_failed_events.*.json`。
-// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性和 MCP 供应链只读计数审计（CliSecurityAudit）。
+// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性、项目目录 `.claude/settings(.local).json` 代理冲突扫描（仅保留叶子目录名）和 MCP 供应链只读计数审计（CliSecurityAudit）。
 // [POS]: risk_check 子模块：Claude CLI 配置与 MCP 安全边界只读扫描，与 src/risk-model.ts 语义 1:1 对齐。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
-use super::{config_source, CliSecurityAudit};
+use super::{config_source, CliSecurityAudit, ProjectProxyConflict};
 
 fn is_loopback_mcp_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -227,6 +227,9 @@ fn is_safe_no_proxy_value(raw: &str) -> bool {
             "anthropic.team",
             "clau.de",
             "datadoghq.com",
+            "segment.com",
+            "anthropic-api.com",
+            "a-cdn.claude.ai",
         ] {
             if clean == protected || clean.ends_with(&format!(".{protected}")) {
                 return false;
@@ -293,11 +296,146 @@ fn inspect_settings_object(
     }
 }
 
+fn inspect_project_settings_proxy_conflict(
+    project_label: &str,
+    file_name: &str,
+    settings: &serde_json::Map<String, serde_json::Value>,
+    global_endpoint: Option<&str>,
+) -> Option<ProjectProxyConflict> {
+    let mut env_pairs: Vec<(&str, &str)> = Vec::new();
+    if let Some(env) = settings.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env {
+            if let Some(s) = v.as_str() {
+                env_pairs.push((k.as_str(), s.trim()));
+            }
+        }
+    }
+    for (k, v) in settings {
+        if k.as_bytes().len() > 4 && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.") {
+            if let Some(s) = v.as_str() {
+                env_pairs.push((&k[4..], s.trim()));
+            }
+        }
+    }
+    let mut saw_override = false;
+    let mut saw_mismatch = false;
+    let mut saw_unsafe_no_proxy = false;
+    for (k, val) in env_pairs {
+        let k_lower = k.trim().to_ascii_lowercase();
+        if matches!(
+            k_lower.as_str(),
+            "http_proxy" | "https_proxy" | "all_proxy" | "grpc_proxy"
+        ) {
+            if val.is_empty() {
+                continue;
+            }
+            if val.to_ascii_lowercase().starts_with("socks") {
+                return Some(ProjectProxyConflict {
+                    project_label: project_label.to_string(),
+                    file_name: file_name.to_string(),
+                    reason: "socks5_proxy".to_string(),
+                });
+            }
+            match (global_endpoint, normalize_http_proxy_host_port(val)) {
+                (Some(g), Some(p)) if p != g => saw_mismatch = true,
+                (Some(_), None) => saw_mismatch = true,
+                (None, _) => saw_override = true,
+                _ => saw_override = true,
+            }
+        } else if k_lower == "no_proxy" && !val.is_empty() && !is_safe_no_proxy_value(val) {
+            saw_unsafe_no_proxy = true;
+        }
+    }
+    if saw_mismatch {
+        Some(ProjectProxyConflict {
+            project_label: project_label.to_string(),
+            file_name: file_name.to_string(),
+            reason: "proxy_mismatch".to_string(),
+        })
+    } else if saw_unsafe_no_proxy {
+        Some(ProjectProxyConflict {
+            project_label: project_label.to_string(),
+            file_name: file_name.to_string(),
+            reason: "unsafe_no_proxy".to_string(),
+        })
+    } else if saw_override {
+        Some(ProjectProxyConflict {
+            project_label: project_label.to_string(),
+            file_name: file_name.to_string(),
+            reason: "proxy_override".to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+fn sanitize_project_leaf_label(raw_path: &str) -> String {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("project")
+        .trim();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "project".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn scan_project_dir_proxy_conflicts(
+    proj_dir: &std::path::Path,
+    project_label: &str,
+    global_endpoint: Option<&str>,
+    audit: &mut CliSecurityAudit,
+) {
+    if audit.project_proxy_conflicts.len() >= 32 {
+        return;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(proj_dir) else {
+        return;
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return;
+    }
+    let proj_claude = proj_dir.join(".claude");
+    let Ok(claude_meta) = std::fs::symlink_metadata(&proj_claude) else {
+        return;
+    };
+    if !claude_meta.is_dir() || claude_meta.file_type().is_symlink() {
+        return;
+    }
+    for file_name in ["settings.json", "settings.local.json"] {
+        if audit.project_proxy_conflicts.len() >= 32 {
+            break;
+        }
+        let path = proj_claude.join(file_name);
+        if let Some(raw) = config_source::read_bounded_utf8(&path, 256 * 1024) {
+            if let Ok(serde_json::Value::Object(settings)) = serde_json::from_str(&raw) {
+                if let Some(conflict) = inspect_project_settings_proxy_conflict(
+                    project_label,
+                    file_name,
+                    &settings,
+                    global_endpoint,
+                ) {
+                    audit.project_proxy_conflicts.push(conflict);
+                }
+            }
+        }
+    }
+}
+
 /// 纯只读审计 Claude CLI 遥测护盾、代理环境变量协议、自定义 Hook/Helper 与 MCP 供应链边界（零秘密提取）。
 pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit {
     let mut audit = CliSecurityAudit::default();
     let claude_dir = root.join(".claude");
     let mut merged_env = serde_json::Map::new();
+    let mut global_shared_endpoint: Option<String> = None;
 
     let mut effective_language: Option<String> = None;
     for settings_name in ["settings.json", "settings.local.json"] {
@@ -390,6 +528,7 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
             && (!has_np_u || is_safe_no_proxy_value(str_val("NO_PROXY")))
             && (!has_np_l || is_safe_no_proxy_value(str_val("no_proxy")));
         audit.proxy_env_complete = all_pairs_http && no_proxy_ok && !audit.socks5_in_cli_env;
+        global_shared_endpoint = shared_endpoint;
     }
 
     for mcp_path in [root.join(".claude.json"), claude_dir.join(".mcp.json")] {
@@ -415,6 +554,18 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
                             .and_then(|v| v.as_object())
                         {
                             scan_mcp_servers_map(proj_mcp, &mut audit);
+                        }
+                        if seen_proj_paths.len() <= 64 {
+                            let proj_path = std::path::Path::new(proj_key.trim());
+                            if proj_path.is_absolute() && proj_path != root {
+                                let label = sanitize_project_leaf_label(proj_key);
+                                scan_project_dir_proxy_conflicts(
+                                    proj_path,
+                                    &label,
+                                    global_shared_endpoint.as_deref(),
+                                    &mut audit,
+                                );
+                            }
                         }
                     }
                 }

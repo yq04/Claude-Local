@@ -964,6 +964,7 @@ fn refreshed_context_recomputes_target_from_effective_machine_country() {
         ui_language: "zh".into(),
         exit_services: &network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
+        exit_purity_path: None,
         config: Config::default(),
         region: None,
         machine: machine(),
@@ -2766,4 +2767,416 @@ fn quota_bridge_revision_hash_is_deterministic_and_triggers_drift_on_change_or_l
     }
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn p0_1_multi_source_purity_consensus_blocks_leased_broadcast_and_degrades_gracefully() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body) = if path.starts_with("/geo-leased") {
+                (
+                    "200 OK",
+                    r#"{"ip":"198.51.100.79","country_code":"US","city":"Los Angeles","timezone":"America/Los_Angeles","org":"VERIZON-BUSINESS","risk":{"is_datacenter":false}}"#,
+                )
+            } else if path.starts_with("/ippure") {
+                (
+                    "200 OK",
+                    r#"{"ip":"198.51.100.79","isResidential":false,"isBroadcast":true,"fraudScore":68,"asn":2914}"#,
+                )
+            } else if path.starts_with("/ripe-rir") {
+                (
+                    "200 OK",
+                    r#"{"data":{"rirs":[{"rir":"RIPE NCC","country":"DE"}]}}"#,
+                )
+            } else if path.starts_with("/ripe-net") {
+                ("200 OK", r#"{"data":{"asns":["2914"]}}"#)
+            } else if path.starts_with("/proxycheck") {
+                (
+                    "200 OK",
+                    r#"{"status":"ok","198.51.100.79":{"proxy":"yes","type":"Business","risk":66,"devices":{"subnet":12}}}"#,
+                )
+            } else if path.starts_with("/geo-clean") {
+                (
+                    "200 OK",
+                    r#"{"ip":"203.0.113.42","country_code":"US","city":"San Jose","timezone":"America/Los_Angeles","isp":{"asn":"AS7922","org":"Comcast Cable"},"risk":{"is_datacenter":false}}"#,
+                )
+            } else if path.starts_with("/ippure-fail") {
+                ("503 Service Unavailable", "overloaded")
+            } else {
+                ("200 OK", r#"{"data":{"rirs":[{"rir":"ARIN"}]}}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Exact :7901-style RIPE IPXO / Verizon-Business / AS2914 broadcast exit MUST be blocked despite single-source is_datacenter=false.
+    let leased_geo = format!("http://{addr}/geo-leased");
+    let ippure_url = format!("http://{addr}/ippure");
+    let ripe_rir_url = format!("http://{addr}/ripe-rir?resource=");
+    let ripe_net_url = format!("http://{addr}/ripe-net?resource=");
+    let pc_url = format!("http://{addr}/proxycheck/");
+    let leased_exit = rt
+        .block_on(network::probe_with_purity_services(
+            "",
+            &[leased_geo.as_str()],
+            network::PurityServices {
+                classification: None,
+                ippure: Some(&ippure_url),
+                ripe_rir: Some(&ripe_rir_url),
+                ripe_netinfo: Some(&ripe_net_url),
+                proxycheck: Some(&pc_url),
+            },
+        ))
+        .unwrap();
+    assert_eq!(leased_exit.is_broadcast, Some(true));
+    assert_eq!(leased_exit.is_residential, Some(false));
+    assert_eq!(leased_exit.subnet_proxy_count, Some(12));
+    assert_eq!(leased_exit.rir.as_deref(), Some("RIPE"));
+    assert_eq!(leased_exit.asn.as_deref(), Some("AS2914"));
+    assert!(network::is_hosting_exit(&leased_exit));
+    assert_eq!(network::exit_purity_risk_reason(&leased_exit), Some("broadcast"));
+    assert_eq!(network::classify_exit(&leased_exit), network::ExitKind::Hosting);
+
+    // 2. Partial source failure (ippure 503) degrades gracefully and still merges RIR.
+    let clean_geo = format!("http://{addr}/geo-clean");
+    let ippure_fail = format!("http://{addr}/ippure-fail");
+    let ripe_arin = format!("http://{addr}/ripe-arin?resource=");
+    let clean_exit = rt
+        .block_on(network::probe_with_purity_services(
+            "",
+            &[clean_geo.as_str()],
+            network::PurityServices {
+                classification: None,
+                ippure: Some(&ippure_fail),
+                ripe_rir: Some(&ripe_arin),
+                ripe_netinfo: None,
+                proxycheck: None,
+            },
+        ))
+        .unwrap();
+    assert_eq!(clean_exit.rir.as_deref(), Some("ARIN"));
+    assert!(!network::is_hosting_exit(&clean_exit));
+    assert!(network::is_confirmed_residential_exit(&clean_exit));
+    assert_eq!(
+        network::classify_exit(&clean_exit),
+        network::ExitKind::ResidentialIsp
+    );
+    server.join().unwrap();
+
+    // 3. Single-source hosting=false without residential ASN/ISP MUST NOT greenwash.
+    let unlisted = network::Exit {
+        ip: "203.0.113.88".into(),
+        country: "US".into(),
+        city: "Los Angeles".into(),
+        timezone: "America/Los_Angeles".into(),
+        isp: "Unlisted Transit Corp".into(),
+        asn: Some("AS64512".into()),
+        hosting: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(network::classify_exit(&unlisted), network::ExitKind::Unknown);
+
+    // 4. Tier-1 backbone ASNs and commercial lease keywords are hard-blocked; tightened whitelist rejects bare NTT/Verizon-Business/UUNET/PCCW.
+    for asn in ["AS2914", "AS3356", "AS1299", "AS6453", "AS3257", "AS6762", "AS3491", "AS9002"] {
+        let e = network::Exit {
+            ip: "198.51.100.1".into(),
+            country: "US".into(),
+            isp: "NTT America".into(),
+            asn: Some(asn.into()),
+            hosting: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(network::classify_exit(&e), network::ExitKind::Hosting, "{asn}");
+    }
+    for isp in ["IPXO LLC", "NetUtils Corp", "Internet Utilities Inc", "AbuseRadar"] {
+        let e = network::Exit {
+            ip: "198.51.100.2".into(),
+            country: "US".into(),
+            isp: isp.into(),
+            asn: Some("AS64512".into()),
+            hosting: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(network::classify_exit(&e), network::ExitKind::Hosting, "{isp}");
+    }
+    for rejected_isp in ["VERIZON-BUSINESS", "UUNET Technologies", "NTT America, Inc.", "PCCW Global"] {
+        let e = network::Exit {
+            ip: "198.51.100.3".into(),
+            country: "US".into(),
+            isp: rejected_isp.into(),
+            asn: Some("AS64512".into()),
+            hosting: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(network::classify_exit(&e), network::ExitKind::Unknown, "{rejected_isp}");
+    }
+
+    // 5. Report::valid() accepts clean purity fields and rejects invalid RIR / fraud_score / subnet_proxy_count.
+    let mut rep = Report {
+        schema_version: Some(1),
+        language: "en-US".into(),
+        languages: vec!["en-US".into()],
+        timezone: "America/Los_Angeles".into(),
+        platform: "Win32".into(),
+        cores: 8,
+        user_agent: "Mozilla/5.0".into(),
+        platform_version: "15.0.0".into(),
+        browser_version: "148.0.0.0".into(),
+        geolocation: "denied".into(),
+        exit: Some(leased_exit.clone()),
+        error: String::new(),
+        webrtc_ok: Some(true),
+        webrtc_detail: Some("ok".into()),
+        webrtc_reason: Some("complete".into()),
+        webrtc_elapsed_ms: Some(12),
+        webdriver: Some(false),
+        graphics_ok: Some(true),
+        webgl_renderer: Some("ANGLE".into()),
+        tz_offset_ok: Some(true),
+        tz_offset_detail: Some("ok".into()),
+        media_fingerprint_ok: Some(true),
+        media_fingerprint_detail: Some("ok".into()),
+        client_hints_ok: Some(true),
+        client_hints_detail: Some("ok".into()),
+    };
+    assert!(rep.valid());
+    rep.exit.as_mut().unwrap().rir = Some("INVALID_RIR".into());
+    assert!(!rep.valid());
+    rep.exit.as_mut().unwrap().rir = Some("ARIN".into());
+    rep.exit.as_mut().unwrap().fraud_score = Some(101);
+    assert!(!rep.valid());
+    rep.exit.as_mut().unwrap().fraud_score = Some(15);
+    rep.exit.as_mut().unwrap().subnet_proxy_count = Some(70_000);
+    assert!(!rep.valid());
+}
+
+#[test]
+fn p1_2_exit_baseline_persistence_and_proxy_migration_guard() {
+    let dir = sample();
+    let root = dir.join("browser");
+    let scope = root.join("contexts/0123456789abcdef0123456789abcdef");
+    crate::identities::private::directory(&scope).unwrap();
+
+    let base_exit = network::Exit {
+        ip: "203.0.113.10".into(),
+        country: "US".into(),
+        city: "San Jose".into(),
+        timezone: "America/Los_Angeles".into(),
+        isp: "Comcast Cable".into(),
+        asn: Some("AS7922".into()),
+        hosting: Some(false),
+        is_residential: Some(true),
+        is_broadcast: Some(false),
+        rir: Some("ARIN".into()),
+        ..Default::default()
+    };
+    let baseline = network::ExitBaseline::from_exit(&base_exit, 1_700_000_000);
+    workspaces::save_slot_exit_baseline(&root, &scope, &baseline).unwrap();
+    let loaded = workspaces::load_slot_exit_baseline(&root, &scope).unwrap();
+    assert_eq!(loaded.ip, "203.0.113.10");
+    assert_eq!(loaded.asn.as_deref(), Some("AS7922"));
+    assert_eq!(loaded.city.as_deref(), Some("San Jose"));
+    assert_eq!(loaded.country.as_deref(), Some("US"));
+    assert_eq!(loaded.rir.as_deref(), Some("ARIN"));
+
+    // Clean same-city/same-ASN target requires NO confirmation.
+    let same_carrier = network::Exit {
+        ip: "203.0.113.11".into(),
+        ..base_exit.clone()
+    };
+    let ok_assess = evaluate_proxy_migration_guard(Some(&loaded), &same_carrier);
+    assert!(!ok_assess.requires_confirmation);
+    assert!(ok_assess.reasons.is_empty());
+
+    // Cross-city + cross-ASN + broadcast + non-residential + dirty subnet + RIR conflict triggers ALL guard reasons.
+    let bad_target = network::Exit {
+        ip: "198.51.100.79".into(),
+        country: "US".into(),
+        city: "Los Angeles".into(),
+        timezone: "America/Los_Angeles".into(),
+        isp: "VERIZON-BUSINESS".into(),
+        asn: Some("AS2914".into()),
+        hosting: Some(false),
+        is_broadcast: Some(true),
+        is_residential: Some(false),
+        subnet_proxy_count: Some(12),
+        rir: Some("RIPE".into()),
+        ..Default::default()
+    };
+    let risky = evaluate_proxy_migration_guard(Some(&loaded), &bad_target);
+    assert!(risky.requires_confirmation);
+    for reason in [
+        "exit_broadcast",
+        "exit_non_residential",
+        "exit_dirty_subnet",
+        "exit_rir_conflict",
+        "exit_hosting",
+        "cross_asn",
+        "cross_city",
+    ] {
+        assert!(
+            risky.reasons.iter().any(|r| r == reason),
+            "missing guard reason {reason}: {:?}",
+            risky.reasons
+        );
+    }
+
+    workspaces::clear_slot_exit_baseline(&root, &scope).unwrap();
+    assert!(workspaces::load_slot_exit_baseline(&root, &scope).is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn p0_1_verizon_business_as701_and_merge_purity_report_valid_regressions() {
+    // 1. Bare VERIZON-BUSINESS / Verizon Business on AS701 MUST NOT be classified as residential or labeled "Fios".
+    for org in ["VERIZON-BUSINESS", "Verizon Business"] {
+        let e = network::Exit {
+            ip: "198.51.100.81".into(),
+            country: "US".into(),
+            city: "Ashburn".into(),
+            timezone: "America/New_York".into(),
+            isp: org.into(),
+            asn: Some("AS701".into()),
+            hosting: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(network::classify_exit(&e), network::ExitKind::Unknown, "{org}");
+        let label = network::format_exit_isp_label(&e);
+        assert!(!label.contains("Fios"), "unexpected Fios alias in label: {label}");
+    }
+    // Blocked AS701 exit (is_residential=false) MUST NOT receive a residential "Fios" display alias.
+    let blocked_as701 = network::Exit {
+        ip: "198.51.100.82".into(),
+        country: "US".into(),
+        isp: "MCI Communications Services, Inc. d/b/a Verizon Business".into(),
+        asn: Some("AS701".into()),
+        hosting: Some(true),
+        is_residential: Some(false),
+        ..Default::default()
+    };
+    assert!(!network::format_exit_isp_label(&blocked_as701).contains("Fios"));
+
+    // Genuine ARIN Verizon FiOS DBA on AS701 and synced residential phrases still pass.
+    for (isp, asn) in [
+        ("MCI Communications Services, Inc. d/b/a Verizon Business", "AS701"),
+        ("Orange S.A.", "AS64512"),
+        ("ATT Internet Services", "AS64512"),
+        ("Midcontinent Communications", "AS64512"),
+    ] {
+        let e = network::Exit {
+            ip: "203.0.113.83".into(),
+            country: "US".into(),
+            isp: isp.into(),
+            asn: Some(asn.into()),
+            hosting: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(network::classify_exit(&e), network::ExitKind::ResidentialIsp, "{isp}");
+    }
+
+    // 2. merge_purity_signals clears hosting_error when hosting becomes Some(true) and overrides AS701 with Tier-1 bgp_asn so Report::valid() passes.
+    let mut exit_err = network::Exit {
+        ip: "198.51.100.79".into(),
+        country: "US".into(),
+        city: "Los Angeles".into(),
+        timezone: "America/Los_Angeles".into(),
+        isp: "VERIZON-BUSINESS".into(),
+        asn: Some("AS701".into()),
+        hosting: None,
+        hosting_error: Some("rate_limited".into()),
+        ..Default::default()
+    };
+    network::merge_purity_signals(
+        &mut exit_err,
+        &network::PuritySignals {
+            is_broadcast: Some(true),
+            is_residential: Some(false),
+            bgp_asn: Some("AS2914".into()),
+            sources_responded: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(exit_err.asn.as_deref(), Some("AS2914"));
+    assert_eq!(exit_err.hosting, Some(true));
+    assert_eq!(exit_err.hosting_error, None);
+    assert_eq!(exit_err.hosting_source.as_deref(), Some("multi_source"));
+
+    // 3. Sparse bgp_asn-only / proxycheck_proxy:false-only signals MUST NOT set hosting_source without Report::valid() purity fields.
+    let mut exit_sparse = network::Exit {
+        ip: "203.0.113.84".into(),
+        country: "US".into(),
+        city: "San Jose".into(),
+        timezone: "America/Los_Angeles".into(),
+        isp: "Unlisted Regional Net".into(),
+        asn: Some("AS64512".into()),
+        ..Default::default()
+    };
+    network::merge_purity_signals(
+        &mut exit_sparse,
+        &network::PuritySignals {
+            bgp_asn: Some("AS64512".into()),
+            proxycheck_proxy: Some(false),
+            sources_responded: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(exit_sparse.hosting, None);
+    assert_eq!(exit_sparse.hosting_source, None);
+
+    for exit in [exit_err, exit_sparse] {
+        let rep = Report {
+            schema_version: Some(1),
+            language: "en-US".into(),
+            languages: vec!["en-US".into()],
+            timezone: "America/Los_Angeles".into(),
+            platform: "Win32".into(),
+            cores: 8,
+            user_agent: "Mozilla/5.0".into(),
+            platform_version: "15.0.0".into(),
+            browser_version: "148.0.0.0".into(),
+            geolocation: "denied".into(),
+            exit: Some(exit),
+            error: String::new(),
+            webrtc_ok: Some(true),
+            webrtc_detail: Some("ok".into()),
+            webrtc_reason: Some("complete".into()),
+            webrtc_elapsed_ms: Some(12),
+            webdriver: Some(false),
+            graphics_ok: Some(true),
+            webgl_renderer: Some("ANGLE".into()),
+            tz_offset_ok: Some(true),
+            tz_offset_detail: Some("ok".into()),
+            media_fingerprint_ok: Some(true),
+            media_fingerprint_detail: Some("ok".into()),
+            client_hints_ok: Some(true),
+            client_hints_detail: Some("ok".into()),
+        };
+        assert!(rep.valid(), "Report::valid() must accept merged exit: {:?}", rep.exit);
+    }
 }

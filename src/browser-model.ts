@@ -16,10 +16,14 @@ export interface KillSwitchState {
 }
 export type Machine={platform:string;version:string;cores:number;timezone:string;languages:string[];locale:string;locale_country?:string;location_enabled:boolean|null;timezones:string[]};
 export type HostingError='rate_limited'|'timeout'|'http_error'|'network_error'|'invalid_response'|'ip_mismatch'|'response_too_large';
-export type Exit={ip:string;country:string;city:string;timezone:string;isp:string;asn?:string;hosting?:boolean;hosting_source?:'ipquery'|'asn_catalog'|'geo_api'|string;hosting_error?:HostingError};
+export type ExitPurityRiskReason='broadcast'|'non_residential'|'dirty_subnet'|'rir_geo_mismatch'|'hosting';
+export type Exit={ip:string;country:string;city:string;timezone:string;isp:string;asn?:string;hosting?:boolean;hosting_source?:'ipquery'|'ippure'|'ripe'|'proxycheck'|'multi_source'|'asn_catalog'|'geo_api'|string;hosting_error?:HostingError;is_broadcast?:boolean;is_residential?:boolean;subnet_proxy_count?:number;rir?:string;fraud_score?:number};
+export type ExitBaseline={ip:string;asn?:string|null;city?:string|null;country?:string|null;rir?:string|null;is_residential?:boolean|null;is_broadcast?:boolean|null;subnet_proxy_count?:number|null;observed_at?:number|null};
+export type PuritySignals={is_broadcast?:boolean;is_residential?:boolean;subnet_proxy_count?:number;rir?:string;fraud_score?:number;bgp_asn?:string;proxycheck_proxy?:boolean;proxycheck_hosting?:boolean;fallback_asn?:string;sources_responded?:number};
+export type ProxyMigrationAssessment={proxy_changed:boolean;requires_confirmation:boolean;reasons:string[];previous_baseline?:ExitBaseline|null;target_exit?:Exit|null;probe_error?:string|null};
 export type Report={schema_version?:number;language:string;languages:string[];timezone:string;platform:string;cores:number;user_agent:string;platform_version:string;browser_version:string;geolocation:string;exit:Exit|null;error:string;webrtc_ok?:boolean|null;webrtc_detail?:string;webrtc_reason?:'complete'|'non_local_candidate'|'constructor_error'|'setup_error'|'offer_error'|'description_error'|'negotiation_timeout'|'gathering_timeout';webrtc_elapsed_ms?:number;webdriver?:boolean;graphics_ok?:boolean;webgl_renderer?:string;tz_offset_ok?:boolean|null;tz_offset_detail?:string;media_fingerprint_ok?:boolean|null;media_fingerprint_detail?:string;client_hints_ok?:boolean|null;client_hints_detail?:string};
 export type BrowserIdentity={linked:boolean;status:'linked'|'draft'|'empty'|'unlinked'|'mismatch'|'unknown'|'warming';name:string|null;email:string|null;organization:string|null;cli_proxy?:string|null};
-export type BrowserContext={identity?:BrowserIdentity;ui_language:'zh'|'en';exit_services:string[];exit_classification_service?:string;region:{id:string;label:string;country:string;language:string;locale:string;timezone:string}|null;config:BrowserConfig;machine:Machine;engine_version:string};
+export type BrowserContext={identity?:BrowserIdentity;ui_language:'zh'|'en';exit_services:string[];exit_classification_service?:string;exit_purity_path?:string;region:{id:string;label:string;country:string;language:string;locale:string;timezone:string}|null;config:BrowserConfig;machine:Machine;engine_version:string};
 export type BrowserState=BrowserContext&{engine_ready:boolean;running:boolean;profile:string;active_browser_slot?:string;cli_identity?:BrowserIdentity|null;cli_expected_identity?:string|null;identity_linked?:boolean;cache:{path:string;bytes:number;login:boolean}[];cache_error:string;report:Report|null;report_received_at:number|null;machine_exit:Exit|null;checks:{id:string;title:string;status:'ok'|'mismatch'|'pending';detail:string}[]};
 
 export type CrossContextKind =
@@ -135,8 +139,9 @@ export interface CrossContextEvaluation {
 }
 
 const DATACENTER_ASNS = new Set([
-    'AS174', 'AS906', 'AS3214', 'AS4785', 'AS6939', 'AS8068', 'AS8075', 'AS8100',
-    'AS8987', 'AS9009', 'AS11854', 'AS11878', 'AS12876', 'AS13335', 'AS14061', 'AS14618',
+    'AS174', 'AS906', 'AS1299', 'AS2914', 'AS3214', 'AS3257', 'AS3356', 'AS3491',
+    'AS4785', 'AS6453', 'AS6762', 'AS6939', 'AS8068', 'AS8075', 'AS8100', 'AS8987',
+    'AS9002', 'AS9009', 'AS11854', 'AS11878', 'AS12876', 'AS13335', 'AS14061', 'AS14618',
     'AS15169', 'AS16265', 'AS16276', 'AS16509', 'AS16625', 'AS20473', 'AS20940', 'AS21859',
     'AS24940', 'AS25820', 'AS28753', 'AS30633', 'AS31898', 'AS32097', 'AS33387', 'AS35916',
     'AS36007', 'AS36351', 'AS36352', 'AS37963', 'AS38895', 'AS40021', 'AS40065', 'AS40676',
@@ -146,7 +151,7 @@ const DATACENTER_ASNS = new Set([
 ]);
 
 const RESIDENTIAL_ASNS = new Set([
-    'AS209', 'AS577', 'AS701', 'AS702', 'AS812', 'AS852', 'AS2516', 'AS2527',
+    'AS209', 'AS577', 'AS701', 'AS812', 'AS852', 'AS2516', 'AS2527',
     'AS2856', 'AS3215', 'AS3320', 'AS3462', 'AS3758', 'AS4181', 'AS4657', 'AS4713',
     'AS4760', 'AS5089', 'AS5607', 'AS5650', 'AS6079', 'AS6128', 'AS6167', 'AS6389',
     'AS7015', 'AS7016', 'AS7018', 'AS7029', 'AS7473', 'AS7843', 'AS7922', 'AS8047',
@@ -157,9 +162,41 @@ const RESIDENTIAL_ASNS = new Set([
     'AS33363', 'AS33651', 'AS33657', 'AS33668', 'AS40127', 'AS46375', 'AS394925',
 ]);
 
-const HOSTING_ISP_RE = /(?:^|[^a-z0-9])(amazon|aws|ec2|google\s*cloud|gcp|microsoft|azure|digitalocean|linode|akamai|vultr|choopa|constant\s*company|hetzner|ovh|m247|contabo|leaseweb|datacamp|cdn77|cloudflare|fastly|oracle\s*cloud|alibaba|aliyun|tencent|zenlayer|sharktech|multacom|psychz|quadranet|colocrossing|velocity\s*servers?|tzulo|hostpapa|hostinger|cogent|hurricane\s*electric|softlayer|ibm\s*cloud|nocix|wholesale\s*internet|scaleway|online\s*s\.?a\.?s|upcloud|kamatera|bandwagon|it7\s*networks?|hostwinds|racknerd|buyvm|frantech|dmit|cloudie|v\.ps|xtom|kurun|cera|ceranetworks|glesys|internap|datacenter|data\s*center|hosting(?:\s*networks?)?|vps|idc|colocation|(?:cloud|dedicated)\s*(?:servers?|networks?)|servers?)(?=$|[^a-z0-9])/i;
+const HOSTING_ISP_RE = /(?:^|[^a-z0-9])(amazon|aws|ec2|google\s*cloud|gcp|microsoft|azure|digitalocean|linode|akamai|vultr|choopa|constant\s*company|hetzner|ovh|m247|contabo|leaseweb|datacamp|cdn77|cloudflare|fastly|oracle\s*cloud|alibaba|aliyun|tencent|zenlayer|sharktech|multacom|psychz|quadranet|colocrossing|velocity\s*servers?|tzulo|hostpapa|hostinger|cogent|hurricane\s*electric|softlayer|ibm\s*cloud|nocix|wholesale\s*internet|scaleway|online\s*s\.?a\.?s|upcloud|kamatera|bandwagon|it7\s*networks?|hostwinds|racknerd|buyvm|frantech|dmit|cloudie|v\.ps|xtom|kurun|cera|ceranetworks|glesys|internap|ipxo|netutils|internet\s+utilities|abuseradar|datacenter|data\s*center|hosting(?:\s*networks?)?|vps|idc|colocation|(?:cloud|dedicated)\s*(?:servers?|networks?)|servers?)(?=$|[^a-z0-9])/i;
 
-const RESIDENTIAL_ISP_RE = /(?:^|[^a-z0-9])(rcn(?:\s+(?:corporation|telecom))?|astound(?:\s+broadband)?|wave\s+broadband|grande\s+communications|comcast|xfinity|charter(?:\s+communications)?|spectrum|time\s+warner\s+cable|bright\s+house|at\s*&\s*t|att\s+(?:internet|services|mobility)|sbc\s+internet|bellsouth|verizon|fios|cellco|uunet|mci\s+communications|cox(?:\s+communications)?|optimum|altice|cablevision|suddenlink|frontier(?:\s+communications)?|centurylink|quantum\s+fiber|qwest|windstream|kinetic(?:\s+by\s+windstream)?|mediacom|breezeline|atlantic\s+broadband|wideopenwest|wow!\s+internet|knology|sparklight|cable\s+one|ziply(?:\s+fiber)?|google\s+fiber|sonic(?:\.net|\s+telecom)|consolidated\s+communications|fidium|tds\s+telecom|brightspeed|midco(?:ntinent)?|armstrong(?:\s+(?:cable|utilities|telephone))?|altafiber|cincinnati\s+bell|metronet|starry|ting\s+(?:fiber|internet)|hawaiian\s+telcom|general\s+communication|gci\s+communications?|t-mobile|starlink|ntt(?:\s+communications|\s+docomo)?|ocn|kddi|softbank|so-net|chunghwa(?:\s+telecom)?|hinet|pccw|hkt|hkbn|netvigator|british\s+telecom|bt\s+group|virgin\s+media|sky\s+(?:broadband|uk)|deutsche\s+telekom|orange\s+s\.?a\.?|free\s+sas|proxad|bell\s+canada|rogers(?:\s+communications)?|telus(?:\s+communications)?|singtel|starhub)(?=$|[^a-z0-9])/i;
+const RESIDENTIAL_ISP_RE = /(?:^|[^a-z0-9])(rcn(?:\s+(?:corporation|telecom))?|astound(?:\s+broadband)?|wave\s+broadband|grande\s+communications|comcast|xfinity|charter(?:\s+communications)?|spectrum|time\s+warner\s+cable|bright\s+house|at\s*&\s*t|att\s+(?:internet|services|mobility)|sbc\s+internet|bellsouth|verizon\s+fios|fios|cellco|mci\s+communications|cox(?:\s+communications)?|optimum|altice|cablevision|suddenlink|frontier(?:\s+communications)?|centurylink|quantum\s+fiber|qwest|windstream|kinetic(?:\s+by\s+windstream)?|mediacom|breezeline|atlantic\s+broadband|wideopenwest|wow!\s+internet|knology|sparklight|cable\s+one|ziply(?:\s+fiber)?|google\s+fiber|sonic(?:\.net|\s+telecom)|consolidated\s+communications|fidium|tds\s+telecom|brightspeed|midco(?:ntinent)?|armstrong(?:\s+(?:cable|utilities|telephone))?|altafiber|cincinnati\s+bell|metronet|starry|ting\s+(?:fiber|internet)|hawaiian\s+telcom|general\s+communication|gci\s+communications?|t-mobile|starlink|ntt\s+(?:communications|docomo|ocn)|ocn|kddi|softbank|so-net|chunghwa(?:\s+telecom)?|hinet|hkt|hkbn|netvigator|british\s+telecom|bt\s+group|virgin\s+media|sky\s+(?:broadband|uk)|deutsche\s+telekom|orange\s+s\.?a\.?|free\s+sas|proxad|bell\s+canada|rogers(?:\s+communications)?|telus(?:\s+communications)?|singtel|starhub)(?=$|[^a-z0-9])/i;
+
+const RIR_EXPECTED_BY_COUNTRY: Record<string, 'ARIN' | 'RIPE' | 'APNIC' | 'LACNIC' | 'AFRINIC'> = {
+    US: 'ARIN', CA: 'ARIN',
+    GB: 'RIPE', UK: 'RIPE', DE: 'RIPE', FR: 'RIPE', NL: 'RIPE', IE: 'RIPE', ES: 'RIPE', IT: 'RIPE',
+    SE: 'RIPE', NO: 'RIPE', FI: 'RIPE', DK: 'RIPE', CH: 'RIPE', AT: 'RIPE', BE: 'RIPE', PL: 'RIPE',
+    CZ: 'RIPE', PT: 'RIPE', RO: 'RIPE', BG: 'RIPE', GR: 'RIPE', HU: 'RIPE', SK: 'RIPE', HR: 'RIPE',
+    SI: 'RIPE', LT: 'RIPE', LV: 'RIPE', EE: 'RIPE', LU: 'RIPE', IS: 'RIPE', UA: 'RIPE', TR: 'RIPE',
+    IL: 'RIPE', AE: 'RIPE',
+    JP: 'APNIC', SG: 'APNIC', AU: 'APNIC', NZ: 'APNIC', TW: 'APNIC', KR: 'APNIC', HK: 'APNIC',
+    MO: 'APNIC', CN: 'APNIC', MY: 'APNIC', TH: 'APNIC', VN: 'APNIC', ID: 'APNIC', PH: 'APNIC', IN: 'APNIC',
+    BR: 'LACNIC', MX: 'LACNIC', AR: 'LACNIC', CL: 'LACNIC', CO: 'LACNIC', PE: 'LACNIC', UY: 'LACNIC',
+    EC: 'LACNIC', VE: 'LACNIC', CR: 'LACNIC', PA: 'LACNIC',
+    ZA: 'AFRINIC', NG: 'AFRINIC', KE: 'AFRINIC', EG: 'AFRINIC', MA: 'AFRINIC', GH: 'AFRINIC', TZ: 'AFRINIC',
+};
+
+export function normalizeRir(raw?: string | null): 'ARIN' | 'RIPE' | 'APNIC' | 'LACNIC' | 'AFRINIC' | null {
+    const clean = (raw || '').trim().toUpperCase();
+    if (clean === 'ARIN') return 'ARIN';
+    if (clean === 'RIPE' || clean === 'RIPENCC' || clean === 'RIPE NCC' || clean === 'RIPE-NCC') return 'RIPE';
+    if (clean === 'APNIC') return 'APNIC';
+    if (clean === 'LACNIC') return 'LACNIC';
+    if (clean === 'AFRINIC') return 'AFRINIC';
+    return null;
+}
+
+export function hasRirGeoConflict(country?: string | null, rir?: string | null): boolean {
+    const normRir = normalizeRir(rir);
+    const cc = (country || '').trim().toUpperCase();
+    if (!normRir || cc.length !== 2) return false;
+    const expected = RIR_EXPECTED_BY_COUNTRY[cc];
+    return Boolean(expected && expected !== normRir);
+}
 
 export function extractCanonicalAsn(exit?: Pick<Exit, 'isp' | 'asn'> | null): string | null {
     if (!exit) return null;
@@ -168,11 +205,16 @@ export function extractCanonicalAsn(exit?: Pick<Exit, 'isp' | 'asn'> | null): st
     return match ? `AS${match[1]}` : null;
 }
 
+export function isDatacenterAsn(raw?: string | null): boolean {
+    const asn = extractCanonicalAsn({ asn: raw || undefined, isp: '' });
+    return Boolean(asn && DATACENTER_ASNS.has(asn));
+}
+
 function isGoogleFiberExit(combined: string, asn: string | null): boolean {
     return asn === 'AS16591' || /\bgoogle\s+fiber\b|\bgfiber\b/i.test(combined);
 }
 
-function isHardHostingExit(exit: Pick<Exit, 'isp' | 'asn' | 'hosting'>): boolean {
+function isHardDatacenterExit(exit: Pick<Exit, 'isp' | 'asn' | 'hosting'>): boolean {
     if (exit.hosting === true) return true;
     const asn = extractCanonicalAsn(exit);
     if (asn && DATACENTER_ASNS.has(asn)) return true;
@@ -183,21 +225,47 @@ function isHardHostingExit(exit: Pick<Exit, 'isp' | 'asn' | 'hosting'>): boolean
     return false;
 }
 
-export function classifyExitIsp(exit?: Pick<Exit, 'isp' | 'asn' | 'hosting'> | null): 'isp' | 'hosting' | 'unknown' {
-    if (!exit) return 'unknown';
-    if (isHardHostingExit(exit)) return 'hosting';
-    return exit.hosting === false ? 'isp' : 'unknown';
+export type ExitPurityFields = Pick<
+    Exit,
+    'isp' | 'asn' | 'hosting' | 'is_broadcast' | 'is_residential' | 'subnet_proxy_count' | 'rir'
+> & { country?: string };
+
+export function getExitPurityRiskReason(exit?: ExitPurityFields | null): ExitPurityRiskReason | null {
+    if (!exit) return null;
+    if (exit.is_broadcast === true) return 'broadcast';
+    if (exit.is_residential === false) return 'non_residential';
+    if (typeof exit.subnet_proxy_count === 'number' && exit.subnet_proxy_count > 0) return 'dirty_subnet';
+    if (hasRirGeoConflict(exit.country, exit.rir)) return 'rir_geo_mismatch';
+    if (isHardDatacenterExit(exit)) return 'hosting';
+    return null;
 }
 
-export function classifyBrowserExitIsp(exit?: Pick<Exit, 'isp' | 'asn' | 'hosting'> | null): 'isp' | 'hosting' | 'unknown' {
-    if (!exit) return 'unknown';
-    if (isHardHostingExit(exit)) return 'hosting';
+function matchesResidentialCatalog(exit: Pick<Exit, 'isp' | 'asn'>): boolean {
     const asn = extractCanonicalAsn(exit);
-    const combined = `${exit.isp || ''} ${exit.asn || ''}`.trim();
-    if ((asn && RESIDENTIAL_ASNS.has(asn)) || (combined && RESIDENTIAL_ISP_RE.test(combined))) {
-        return 'isp';
+    const isp = (exit.isp || '').trim();
+    if (/verizon[\s-]+business/i.test(isp)) {
+        const isFiosDba = asn === 'AS701' && /(?:mci\s+communications|\bfios\b)/i.test(isp);
+        if (!isFiosDba) return false;
     }
-    return exit.hosting === false ? 'isp' : 'unknown';
+    if (asn && RESIDENTIAL_ASNS.has(asn)) return true;
+    if (!isp) return false;
+    return RESIDENTIAL_ISP_RE.test(isp);
+}
+
+export function classifyExitIsp(exit?: ExitPurityFields | null): 'isp' | 'hosting' | 'unknown' {
+    if (!exit) return 'unknown';
+    if (getExitPurityRiskReason(exit) !== null) return 'hosting';
+    if (exit.is_residential === true) return 'isp';
+    if (exit.hosting === false && matchesResidentialCatalog(exit)) return 'isp';
+    return 'unknown';
+}
+
+export function classifyBrowserExitIsp(exit?: ExitPurityFields | null): 'isp' | 'hosting' | 'unknown' {
+    if (!exit) return 'unknown';
+    if (getExitPurityRiskReason(exit) !== null) return 'hosting';
+    if (exit.is_residential === true) return 'isp';
+    if (matchesResidentialCatalog(exit)) return 'isp';
+    return 'unknown';
 }
 
 export function effectiveBrowserTarget({config, machine}: Pick<BrowserContext, 'config' | 'machine'>) {

@@ -1314,6 +1314,8 @@ function Get-InitialSessionArg {
 function Split-RelayClaudeArgs {
     param([string[]]$ArgList)
     $persistent = New-Object System.Collections.Generic.List[string]
+    $persistentNoSettings = New-Object System.Collections.Generic.List[string]
+    $userSettingsArgs = New-Object System.Collections.Generic.List[string]
     $hasPrint = $false
     $printFlag = ''
     $hasSettings = $false
@@ -1324,14 +1326,16 @@ function Split-RelayClaudeArgs {
 
     if ($null -eq $ArgList -or $ArgList.Count -eq 0) {
         return @{
-            BasePersistentArgs  = [string[]]@()
-            HasPrint            = $false
-            PrintFlag           = ''
-            HasSettings         = $false
-            HasAgents           = $false
-            HasModel            = $false
-            HasEffort           = $false
-            HadResumeOrContinue = $false
+            BasePersistentArgs           = [string[]]@()
+            BasePersistentArgsNoSettings = [string[]]@()
+            UserSettingsArgs             = [string[]]@()
+            HasPrint                     = $false
+            PrintFlag                    = ''
+            HasSettings                  = $false
+            HasAgents                    = $false
+            HasModel                     = $false
+            HasEffort                    = $false
+            HadResumeOrContinue          = $false
         }
     }
 
@@ -1363,7 +1367,16 @@ function Split-RelayClaudeArgs {
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
         $a = $ArgList[$i]
         if ($a -eq '--') { break }
-        if ($a -eq '--settings' -or $a -like '--settings=*') { $hasSettings = $true }
+        if ($a -eq '--settings' -or $a -like '--settings=*') {
+            $hasSettings = $true
+            if ($a -like '--settings=*') {
+                [void]$userSettingsArgs.Add($a.Substring('--settings='.Length))
+            } elseif (($i + 1 -lt $ArgList.Count) -and ($ArgList[$i + 1] -ne '--')) {
+                [void]$userSettingsArgs.Add($ArgList[$i + 1])
+            } else {
+                [void]$userSettingsArgs.Add('')
+            }
+        }
         if ($a -eq '--agents' -or $a -like '--agents=*') { $hasAgents = $true }
         if ($a -eq '-m' -or $a -eq '--model' -or $a -like '-m=*' -or $a -like '--model=*') { $hasModel = $true }
         if ($a -eq '--effort' -or $a -like '--effort=*') { $hasEffort = $true }
@@ -1397,7 +1410,9 @@ function Split-RelayClaudeArgs {
             continue
         }
 
+        $isSettingsFlag = ($a -eq '--settings' -or $a -like '--settings=*')
         [void]$persistent.Add($a)
+        if (-not $isSettingsFlag) { [void]$persistentNoSettings.Add($a) }
         if ($a.Contains('=')) {
             continue
         }
@@ -1405,6 +1420,7 @@ function Split-RelayClaudeArgs {
             if (($i + 1 -lt $ArgList.Count) -and ($ArgList[$i + 1] -ne '--')) {
                 $i++
                 [void]$persistent.Add($ArgList[$i])
+                if (-not $isSettingsFlag) { [void]$persistentNoSettings.Add($ArgList[$i]) }
             }
             continue
         }
@@ -1412,6 +1428,7 @@ function Split-RelayClaudeArgs {
             while (($i + 1 -lt $ArgList.Count) -and (-not $ArgList[$i + 1].StartsWith('-'))) {
                 $i++
                 [void]$persistent.Add($ArgList[$i])
+                [void]$persistentNoSettings.Add($ArgList[$i])
             }
             continue
         }
@@ -1419,6 +1436,7 @@ function Split-RelayClaudeArgs {
             if (($i + 1 -lt $ArgList.Count) -and (-not $ArgList[$i + 1].StartsWith('-')) -and ($ArgList[$i + 1] -notmatch '\s')) {
                 $i++
                 [void]$persistent.Add($ArgList[$i])
+                [void]$persistentNoSettings.Add($ArgList[$i])
             }
             continue
         }
@@ -1427,15 +1445,233 @@ function Split-RelayClaudeArgs {
     }
 
     return @{
-        BasePersistentArgs  = [string[]]$persistent.ToArray()
-        HasPrint            = $hasPrint
-        PrintFlag           = $printFlag
-        HasSettings         = $hasSettings
-        HasAgents           = $hasAgents
-        HasModel            = $hasModel
-        HasEffort           = $hasEffort
-        HadResumeOrContinue = $hadResumeOrContinue
+        BasePersistentArgs           = [string[]]$persistent.ToArray()
+        BasePersistentArgsNoSettings = [string[]]$persistentNoSettings.ToArray()
+        UserSettingsArgs             = [string[]]$userSettingsArgs.ToArray()
+        HasPrint                     = $hasPrint
+        PrintFlag                    = $printFlag
+        HasSettings                  = $hasSettings
+        HasAgents                    = $hasAgents
+        HasModel                     = $hasModel
+        HasEffort                    = $hasEffort
+        HadResumeOrContinue          = $hadResumeOrContinue
     }
+}
+
+$script:RelayFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+
+function Remove-SettingsFlagFromArgs {
+    param([string[]]$ArgList)
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $ArgList) { return ,([string[]]@()) }
+    for ($i = 0; $i -lt $ArgList.Count; $i++) {
+        $a = $ArgList[$i]
+        if ($a -eq '--') {
+            for ($j = $i; $j -lt $ArgList.Count; $j++) { [void]$out.Add($ArgList[$j]) }
+            break
+        }
+        if ($a -like '--settings=*') { continue }
+        if ($a -eq '--settings') {
+            if (($i + 1 -lt $ArgList.Count) -and ($ArgList[$i + 1] -ne '--')) { $i++ }
+            continue
+        }
+        [void]$out.Add($a)
+    }
+    return ,([string[]]$out.ToArray())
+}
+
+function ConvertTo-RelayOrderedObject {
+    param($Node)
+    if ($null -eq $Node) { return $null }
+    if ($Node -is [System.Collections.IDictionary]) {
+        $map = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+        foreach ($k in $Node.Keys) {
+            $map[[string]$k] = ConvertTo-RelayOrderedObject $Node[$k]
+        }
+        return $map
+    }
+    if ($Node -is [System.Management.Automation.PSCustomObject]) {
+        $map = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+        foreach ($prop in $Node.PSObject.Properties) {
+            $map[[string]$prop.Name] = ConvertTo-RelayOrderedObject $prop.Value
+        }
+        return $map
+    }
+    if (($Node -is [System.Collections.IEnumerable]) -and (-not ($Node -is [string]))) {
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Node) {
+            [void]$list.Add((ConvertTo-RelayOrderedObject $item))
+        }
+        return ,($list.ToArray())
+    }
+    return $Node
+}
+
+function Test-RelayNoProxySafe {
+    param([string]$Raw)
+    $trimmed = if ($Raw) { $Raw.Trim() } else { '' }
+    if (-not $trimmed) { return $false }
+    $protected = @(
+        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
+        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
+        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
+        'claudestudio.com', 'ant.dev', 'antspace.dev', 'anthropic.dev',
+        'anthropic.team', 'clau.de', 'datadoghq.com', 'segment.com',
+        'anthropic-api.com', 'a-cdn.claude.ai'
+    )
+    foreach ($part in ($trimmed -split ',')) {
+        $tok = $part.Trim().ToLowerInvariant()
+        if (-not $tok) { continue }
+        if ($tok -eq '*') { return $false }
+        $hostPart = if ($tok.StartsWith('[')) { ($tok -split '\]')[0].TrimStart('[') } else { ($tok -split ':')[0] }
+        $clean = $hostPart.TrimStart('*').TrimStart('.')
+        foreach ($p in $protected) {
+            if ($clean -eq $p -or $clean.EndsWith('.' + $p)) { return $false }
+        }
+    }
+    return $true
+}
+
+function ConvertFrom-RelayJsonObject {
+    param([string]$RawJson)
+    $cleanJson = if ($RawJson) { $RawJson.TrimStart([char]0xFEFF) } else { '' }
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        return ($cleanJson | ConvertFrom-Json -AsHashtable)
+    }
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = 8388608
+    return $serializer.DeserializeObject($cleanJson)
+}
+
+function Merge-RelaySafeNoProxy {
+    param([string[]]$ExistingValues)
+    $tokens = New-Object System.Collections.Generic.List[string]
+    foreach ($baseTok in ($script:RelayFullNoProxy -split ',')) {
+        $bt = $baseTok.Trim()
+        if ($bt) { [void]$tokens.Add($bt) }
+    }
+    $protected = @(
+        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
+        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
+        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
+        'claudestudio.com', 'ant.dev', 'antspace.dev', 'anthropic.dev',
+        'anthropic.team', 'clau.de', 'datadoghq.com', 'segment.com',
+        'anthropic-api.com', 'a-cdn.claude.ai'
+    )
+    foreach ($rawVal in @($ExistingValues)) {
+        if (-not $rawVal) { continue }
+        foreach ($part in ($rawVal -split ',')) {
+            $trimmed = $part.Trim()
+            if (-not $trimmed -or $trimmed -eq '*') { continue }
+            $lower = $trimmed.ToLowerInvariant()
+            $hostPart = if ($lower.StartsWith('[')) { ($lower -split '\]')[0].TrimStart('[') } else { ($lower -split ':')[0] }
+            $clean = $hostPart.TrimStart('*').TrimStart('.')
+            $isProtected = $false
+            foreach ($p in $protected) {
+                if ($clean -eq $p -or $clean.EndsWith('.' + $p)) { $isProtected = $true; break }
+            }
+            if ($isProtected) { continue }
+            $exists = $false
+            foreach ($t in $tokens) {
+                if ($t.Equals($trimmed, [System.StringComparison]::OrdinalIgnoreCase)) { $exists = $true; break }
+            }
+            if (-not $exists) { [void]$tokens.Add($trimmed) }
+        }
+    }
+    return ($tokens -join ',')
+}
+
+function Read-MergedUserSettingsForProxy {
+    param(
+        [string[]]$UserSettingsArgs,
+        [string]$NormalizedProxy
+    )
+    if ($null -eq $UserSettingsArgs -or $UserSettingsArgs.Count -eq 0) {
+        return (New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal))
+    }
+    if ($UserSettingsArgs.Count -gt 1) {
+        throw 'Refusing to start: multiple --settings arguments cannot be safely merged under proxy pinning.'
+    }
+    $rawSrc = if ($UserSettingsArgs[0]) { $UserSettingsArgs[0].Trim() } else { '' }
+    if (-not $rawSrc) {
+        throw 'Refusing to start: empty --settings argument cannot be merged under proxy pinning.'
+    }
+    $rawJson = ''
+    if ($rawSrc.StartsWith('{')) {
+        $rawJson = $rawSrc
+    } elseif (Test-Path -LiteralPath $rawSrc -PathType Leaf) {
+        $fi = Get-Item -LiteralPath $rawSrc -Force -ErrorAction Stop
+        if (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Refusing to start: --settings file must not be a symlink or reparse point.'
+        }
+        $rawJson = Get-Content -LiteralPath $rawSrc -Raw -Encoding UTF8
+    } else {
+        throw ("Refusing to start: user --settings source is missing or unreadable ({0})." -f $rawSrc)
+    }
+    $parsed = $null
+    try {
+        $parsed = ConvertFrom-RelayJsonObject $rawJson
+    } catch {
+        throw ("Refusing to start: user --settings contains invalid JSON ({0})." -f $_.Exception.Message)
+    }
+    if ($null -eq $parsed -or ($parsed -is [string]) -or ($parsed -is [System.Array]) -or (-not ($parsed -is [System.Management.Automation.PSCustomObject] -or $parsed -is [System.Collections.IDictionary]))) {
+        throw 'Refusing to start: user --settings must be a JSON object.'
+    }
+    $obj = ConvertTo-RelayOrderedObject $parsed
+    $proxyKeySet = @('http_proxy', 'https_proxy', 'all_proxy', 'grpc_proxy')
+    $dottedToRemove = New-Object System.Collections.Generic.List[string]
+    foreach ($topKey in @($obj.Keys)) {
+        $tkLower = ([string]$topKey).ToLowerInvariant()
+        if ($tkLower -like 'env.*') {
+            $subKey = $tkLower.Substring(4)
+            if ($proxyKeySet -contains $subKey) {
+                $valStr = ([string]$obj[$topKey]).Trim()
+                if ($valStr) {
+                    if ($valStr.ToLowerInvariant().StartsWith('socks')) {
+                        throw ("Refusing to start: user --settings defines SOCKS proxy key '{0}' conflicting with HTTP proxy pinning." -f $topKey)
+                    }
+                    $userNorm = Normalize-HttpProxyUri $valStr
+                    if ((-not $userNorm) -or ($NormalizedProxy -and ($userNorm -ine $NormalizedProxy))) {
+                        throw ("Refusing to start: user --settings proxy '{0}' conflicts with active slot proxy '{1}'." -f $valStr, $NormalizedProxy)
+                    }
+                }
+                [void]$dottedToRemove.Add([string]$topKey)
+            } elseif ($subKey -eq 'no_proxy') {
+                $npStr = ([string]$obj[$topKey]).Trim()
+                if ($npStr -and (-not (Test-RelayNoProxySafe $npStr))) {
+                    throw 'Refusing to start: user --settings defines unsafe NO_PROXY bypassing protected domains.'
+                }
+                [void]$dottedToRemove.Add([string]$topKey)
+            }
+        }
+    }
+    foreach ($rk in $dottedToRemove) { $obj.Remove($rk) }
+
+    if ($obj.Contains('env') -and ($obj['env'] -is [System.Collections.IDictionary])) {
+        $uEnv = $obj['env']
+        foreach ($ek in @($uEnv.Keys)) {
+            $ekLower = ([string]$ek).ToLowerInvariant()
+            if ($proxyKeySet -contains $ekLower) {
+                $valStr = ([string]$uEnv[$ek]).Trim()
+                if ($valStr) {
+                    if ($valStr.ToLowerInvariant().StartsWith('socks')) {
+                        throw ("Refusing to start: user --settings env.{0} defines SOCKS proxy conflicting with HTTP proxy pinning." -f $ek)
+                    }
+                    $userNorm = Normalize-HttpProxyUri $valStr
+                    if ((-not $userNorm) -or ($NormalizedProxy -and ($userNorm -ine $NormalizedProxy))) {
+                        throw ("Refusing to start: user --settings env.{0} ('{1}') conflicts with active slot proxy '{2}'." -f $ek, $valStr, $NormalizedProxy)
+                    }
+                }
+            } elseif ($ekLower -eq 'no_proxy') {
+                $npStr = ([string]$uEnv[$ek]).Trim()
+                if ($npStr -and (-not (Test-RelayNoProxySafe $npStr))) {
+                    throw 'Refusing to start: user --settings env.NO_PROXY bypasses protected domains.'
+                }
+            }
+        }
+    }
+    return $obj
 }
 
 function Write-RelayAtomicJsonFile {
@@ -1454,26 +1690,71 @@ function Write-RelayAtomicJsonFile {
 function Write-EphemeralHookSettings {
     param(
         [string]$SettingsPath,
-        [string]$HookCommand,
-        [bool]$RegisterStopHook
+        [string]$HookCommand = '',
+        [bool]$RegisterStopHook = $false,
+        [string]$ResolvedProxy = '',
+        [string[]]$UserSettingsArgs = @()
     )
-    if (-not $SettingsPath -or -not $HookCommand) { return }
+    if (-not $SettingsPath) { return }
+    $normProxy = Normalize-HttpProxyUri $ResolvedProxy
+    if ((-not $HookCommand) -and (-not $normProxy) -and ($null -eq $UserSettingsArgs -or $UserSettingsArgs.Count -eq 0)) { return }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $hooksMap = [ordered]@{
-        StopFailure = @(
-            @{
-                hooks = @(
-                    @{
-                        type    = 'command'
-                        command = ($HookCommand + ' StopFailure')
-                    }
-                )
+    $settingsObj = Read-MergedUserSettingsForProxy -UserSettingsArgs $UserSettingsArgs -NormalizedProxy $normProxy
+
+    $envMap = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+    $existingNoProxyVals = New-Object System.Collections.Generic.List[string]
+    $proxyLowerKeys = @('http_proxy', 'https_proxy', 'all_proxy', 'grpc_proxy')
+    if ($settingsObj.Contains('env') -and ($settingsObj['env'] -is [System.Collections.IDictionary])) {
+        foreach ($ek in $settingsObj['env'].Keys) {
+            $ekStr = [string]$ek
+            $ekLower = $ekStr.ToLowerInvariant()
+            if ($proxyLowerKeys -contains $ekLower) {
+                continue
             }
-        )
+            if ($ekLower -eq 'no_proxy') {
+                $npVal = ([string]$settingsObj['env'][$ek]).Trim()
+                if ($npVal) { [void]$existingNoProxyVals.Add($npVal) }
+                continue
+            }
+            $envMap[$ekStr] = $settingsObj['env'][$ek]
+        }
     }
-    if ($RegisterStopHook) {
-        $hooksMap['Stop'] = @(
-            @{
+    if ($normProxy) {
+        foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
+            $envMap[$pk] = $normProxy
+        }
+    }
+    $mergedNoProxy = Merge-RelaySafeNoProxy -ExistingValues ([string[]]$existingNoProxyVals.ToArray())
+    $envMap['NO_PROXY'] = $mergedNoProxy
+    $envMap['no_proxy'] = $mergedNoProxy
+    $envMap['DISABLE_TELEMETRY'] = '1'
+    $envMap['DISABLE_ERROR_REPORTING'] = '1'
+    $envMap['DO_NOT_TRACK'] = '1'
+    $settingsObj['env'] = $envMap
+
+    if ($HookCommand) {
+        $hooksMap = [ordered]@{}
+        if ($settingsObj.Contains('hooks') -and ($settingsObj['hooks'] -is [System.Collections.IDictionary])) {
+            foreach ($hk in $settingsObj['hooks'].Keys) {
+                $hooksMap[[string]$hk] = $settingsObj['hooks'][$hk]
+            }
+        }
+        $stopFailureEntry = @{
+            hooks = @(
+                @{
+                    type    = 'command'
+                    command = ($HookCommand + ' StopFailure')
+                }
+            )
+        }
+        $sfList = New-Object System.Collections.Generic.List[object]
+        if ($hooksMap.Contains('StopFailure') -and $null -ne $hooksMap['StopFailure']) {
+            foreach ($exItem in @($hooksMap['StopFailure'])) { [void]$sfList.Add($exItem) }
+        }
+        [void]$sfList.Add($stopFailureEntry)
+        $hooksMap['StopFailure'] = $sfList.ToArray()
+        if ($RegisterStopHook) {
+            $stopEntry = @{
                 hooks = @(
                     @{
                         type    = 'command'
@@ -1481,9 +1762,7 @@ function Write-EphemeralHookSettings {
                     }
                 )
             }
-        )
-        $hooksMap['PostToolUse'] = @(
-            @{
+            $postToolEntry = @{
                 hooks = @(
                     @{
                         type    = 'command'
@@ -1491,10 +1770,23 @@ function Write-EphemeralHookSettings {
                     }
                 )
             }
-        )
+            $stopList = New-Object System.Collections.Generic.List[object]
+            if ($hooksMap.Contains('Stop') -and $null -ne $hooksMap['Stop']) {
+                foreach ($exItem in @($hooksMap['Stop'])) { [void]$stopList.Add($exItem) }
+            }
+            [void]$stopList.Add($stopEntry)
+            $hooksMap['Stop'] = $stopList.ToArray()
+            $ptList = New-Object System.Collections.Generic.List[object]
+            if ($hooksMap.Contains('PostToolUse') -and $null -ne $hooksMap['PostToolUse']) {
+                foreach ($exItem in @($hooksMap['PostToolUse'])) { [void]$ptList.Add($exItem) }
+            }
+            [void]$ptList.Add($postToolEntry)
+            $hooksMap['PostToolUse'] = $ptList.ToArray()
+        }
+        $settingsObj['hooks'] = $hooksMap
     }
-    $settingsObj = @{ hooks = $hooksMap }
-    $settingsJson = ($settingsObj | ConvertTo-Json -Depth 10) -replace "`r`n", "`n"
+
+    $settingsJson = ($settingsObj | ConvertTo-Json -Depth 14) -replace "`r`n", "`n"
     $tmpSettings = $SettingsPath + '.' + $PID + '.tmp'
     [System.IO.File]::WriteAllText($tmpSettings, $settingsJson + "`n", $utf8NoBom)
     Move-Item -LiteralPath $tmpSettings -Destination $SettingsPath -Force
@@ -2158,6 +2450,8 @@ if ($effectiveEvent -eq 'Stop') {
         SettingsPath       = $settingsPath
         HookCommand        = $hookCommand
         StopHookEnabled    = $RegisterStopHook
+        AppliedProxy       = ''
+        SettingsDirty      = $true
         AgentsInlineJson   = $agentsInlineJson
     }
 }
@@ -2610,20 +2904,28 @@ function Test-HasLiveChildShellOrWork {
 function Stop-ClaudeDaemonIfAlive {
     param(
         [string]$ClaudeExe,
-        [string]$ResolvedProxy = ''
+        [string]$ResolvedProxy = '',
+        [string]$ClaudeDir = '',
+        [string]$AppDataDir = '',
+        [string]$ActiveRecordId = ''
     )
     if (-not $ClaudeExe) { return }
-    $hasDaemon = $false
+    $daemonPids = New-Object System.Collections.Generic.List[int]
     $procs = Get-Win32ProcessSnapshot
     foreach ($p in $procs) {
         $pName = [string]$p.Name
         $pCmd = [string]$p.CommandLine
         if ($pName -match '^(?i)claude(\.exe)?$' -and ($pCmd -match '(?i)\bdaemon\b') -and ($pCmd -notmatch '(?i)--bg-pty-host')) {
-            $hasDaemon = $true
-            break
+            if ($null -ne $p.ProcessId -and ([int]$p.ProcessId -gt 0)) {
+                [void]$daemonPids.Add([int]$p.ProcessId)
+            }
         }
     }
-    if (-not $hasDaemon) { return }
+    if ($daemonPids.Count -eq 0) { return }
+
+    if ((-not $ResolvedProxy) -and $ClaudeDir) {
+        $ResolvedProxy = Resolve-RelayProxyEndpoint -ClaudeDir $ClaudeDir -AppDataDir $AppDataDir -ActiveRecordId $ActiveRecordId
+    }
 
     $scrubKeys = @(
         'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
@@ -2637,7 +2939,12 @@ function Stop-ClaudeDaemonIfAlive {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     if ($ClaudeExe -match '\.(cmd|bat)$') {
         $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-        $psi.Arguments = '/d /s /c "' + (Format-WinCmdArg $ClaudeExe) + ' daemon stop --any"'
+        $inner = (Format-WinCmdArg $ClaudeExe) + ' daemon stop --any'
+        $psi.Arguments = '/d /s /c "' + $inner + '"'
+    } elseif ($ClaudeExe -match '\.ps1$') {
+        $psHost = (Get-Process -Id $PID).Path
+        $psi.FileName = if ($psHost) { $psHost } else { 'powershell.exe' }
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + (Format-WinCmdArg $ClaudeExe) + ' daemon stop --any'
     } else {
         $psi.FileName = $ClaudeExe
         $psi.Arguments = 'daemon stop --any'
@@ -2653,8 +2960,8 @@ function Stop-ClaudeDaemonIfAlive {
     if ($normProxy) {
         foreach ($pk in $proxyEnvKeys) { $psi.Environment[$pk] = $normProxy }
     }
-    $psi.Environment['NO_PROXY'] = 'localhost,127.0.0.1,::1'
-    $psi.Environment['no_proxy'] = 'localhost,127.0.0.1,::1'
+    $psi.Environment['NO_PROXY'] = $script:RelayFullNoProxy
+    $psi.Environment['no_proxy'] = $script:RelayFullNoProxy
     $psi.Environment['DISABLE_TELEMETRY'] = '1'
     $psi.Environment['DISABLE_ERROR_REPORTING'] = '1'
     $psi.Environment['DO_NOT_TRACK'] = '1'
@@ -2664,11 +2971,30 @@ function Stop-ClaudeDaemonIfAlive {
         $dProc = [System.Diagnostics.Process]::Start($psi)
         if ($null -ne $dProc) {
             try { $dProc.StandardInput.Close() } catch {}
-            $null = $dProc.WaitForExit(4000)
+            try { $dProc.BeginOutputReadLine() } catch {}
+            try { $dProc.BeginErrorReadLine() } catch {}
+            $exited = $dProc.WaitForExit(4000)
+            if (-not $exited) {
+                try { $dProc.Kill() } catch {}
+                try { $null = $dProc.WaitForExit(1000) } catch {}
+            }
         }
     } catch {
     } finally {
         if ($null -ne $dProc) { $dProc.Dispose() }
+    }
+
+    # Verify daemon actually exited so stale daemons never retain an outgoing account's proxy port.
+    Start-Sleep -Milliseconds 150
+    $afterProcs = Get-Win32ProcessSnapshot
+    foreach ($ap in $afterProcs) {
+        $apId = if ($null -ne $ap.ProcessId) { [int]$ap.ProcessId } else { 0 }
+        if ($apId -le 0 -or (-not $daemonPids.Contains($apId))) { continue }
+        $apName = [string]$ap.Name
+        $apCmd = [string]$ap.CommandLine
+        if ($apName -match '^(?i)claude(\.exe)?$' -and ($apCmd -match '(?i)\bdaemon\b') -and ($apCmd -notmatch '(?i)--bg-pty-host')) {
+            try { Stop-Process -Id $apId -Force -ErrorAction SilentlyContinue } catch {}
+        }
     }
 }
 
@@ -3633,8 +3959,8 @@ function Invoke-ClaudeRelayChild {
             $psi.Environment[$pKey] = $normalizedProxy
         }
     }
-    $psi.Environment['NO_PROXY'] = 'localhost,127.0.0.1,::1'
-    $psi.Environment['no_proxy'] = 'localhost,127.0.0.1,::1'
+    $psi.Environment['NO_PROXY'] = $script:RelayFullNoProxy
+    $psi.Environment['no_proxy'] = $script:RelayFullNoProxy
     $psi.Environment['DISABLE_TELEMETRY'] = '1'
     $psi.Environment['DISABLE_ERROR_REPORTING'] = '1'
     $psi.Environment['DO_NOT_TRACK'] = '1'
@@ -4405,7 +4731,9 @@ $userHome = Get-UserHomeDir
 $claudeDir = Join-Path $userHome '.claude'
 $rawInitialArgs = if ($ClaudeArgs) { [string[]]$ClaudeArgs } else { [string[]]@() }
 $cliSplit = Split-RelayClaudeArgs $rawInitialArgs
+$rawInitialArgsNoSettings = Remove-SettingsFlagFromArgs $rawInitialArgs
 $basePersistentArgs = [string[]]$cliSplit.BasePersistentArgs
+$basePersistentArgsNoSettings = [string[]]$cliSplit.BasePersistentArgsNoSettings
 $isInteractiveSession = (-not [bool]$cliSplit.HasPrint)
 $knownSessionId = Get-InitialSessionArg $rawInitialArgs
 $fastTurnStreak = 0
@@ -4436,12 +4764,9 @@ if ($PSScriptRoot -and ($env:PATH -notlike "*$PSScriptRoot*")) {
 }
 Clear-StaleRelayTempDirs
 
-$relayTempDir = ''
-$ephemeral = @{ TriggerPath = ''; TurnEndPath = ''; ProactiveStatePath = ''; ThresholdArmedPath = ''; SettingsPath = ''; HookCommand = ''; StopHookEnabled = $false; AgentsInlineJson = '' }
-if ($isInteractiveSession) {
-    $relayTempDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-relay-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $relayTempDir -Force | Out-Null
-}
+$relayTempDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-relay-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $relayTempDir -Force | Out-Null
+$ephemeral = @{ TriggerPath = ''; TurnEndPath = ''; ProactiveStatePath = ''; ThresholdArmedPath = ''; SettingsPath = ''; HookCommand = ''; StopHookEnabled = $false; AppliedProxy = ''; SettingsDirty = $true; AgentsInlineJson = '' }
 
 $activeRecordId = [string](Get-SafeProp $preStatus @('active') '')
 $bannerStandby = '(none)'
@@ -4517,6 +4842,7 @@ try {
 
         $resolvedRelayProxy = Resolve-RelayProxyEndpoint -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
         Assert-LocalProxyReachable $resolvedRelayProxy
+        $normalizedProxy = Normalize-HttpProxyUri $resolvedRelayProxy
 
         foreach ($epFile in @($ephemeral.TriggerPath, $ephemeral.TurnEndPath, $ephemeral.ProactiveStatePath, $ephemeral.ThresholdArmedPath)) {
             if ($epFile -and (Test-Path -LiteralPath $epFile -PathType Leaf)) {
@@ -4525,9 +4851,81 @@ try {
         }
 
         $monitorAutoExit = $isInteractiveSession -and $effectiveAutoContinue
-        if ($ephemeral.SettingsPath -and $ephemeral.HookCommand -and ([bool]$ephemeral.StopHookEnabled -ne $monitorAutoExit)) {
-            Write-EphemeralHookSettings -SettingsPath $ephemeral.SettingsPath -HookCommand $ephemeral.HookCommand -RegisterStopHook $monitorAutoExit
+        $useProxySettingsLock = [bool]$normalizedProxy
+        if ($useProxySettingsLock) {
+            if (-not $ephemeral.SettingsPath) {
+                $ephemeral.SettingsPath = Join-Path $relayTempDir 'ephemeral-settings.json'
+                $ephemeral.SettingsDirty = $true
+            }
+            $basePersistentArgs = $basePersistentArgsNoSettings
+            $ephemeralExtraArgs = Build-RelayExtraArgs `
+                -SettingsPath $ephemeral.SettingsPath `
+                -AgentsInlineJson $ephemeral.AgentsInlineJson `
+                -HasExplicitModel ([bool]$cliSplit.HasModel) `
+                -HasExplicitEffort ([bool]$cliSplit.HasEffort) `
+                -DefaultModel $cfgDefaultModel `
+                -DefaultEffort $cfgDefaultEffort
+            $hasInjectedSettingsInEffective = $false
+            for ($eaIdx = 0; $eaIdx -lt $effectiveArgs.Count; $eaIdx++) {
+                if ($effectiveArgs[$eaIdx] -eq '--') { break }
+                if (($effectiveArgs[$eaIdx] -eq '--settings') -and ($eaIdx + 1 -lt $effectiveArgs.Count) -and ($effectiveArgs[$eaIdx + 1] -eq $ephemeral.SettingsPath)) {
+                    $hasInjectedSettingsInEffective = $true
+                    break
+                }
+            }
+            if (-not $hasInjectedSettingsInEffective) {
+                $strippedEffective = Remove-SettingsFlagFromArgs $effectiveArgs
+                $effectiveArgs = Merge-RelayArgsBeforeDoubleDash -PrimaryArgs $strippedEffective -ExtraFlags @('--settings', $ephemeral.SettingsPath)
+            }
+        } elseif ((-not $ephemeral.HookCommand) -and $ephemeral.SettingsPath) {
+            # Switching from a proxied slot to an unproxied/TUN slot in -p or user-settings mode:
+            # drop stale proxy-only ephemeral settings so the incoming slot never inherits the outgoing port.
+            if (Test-Path -LiteralPath $ephemeral.SettingsPath -PathType Leaf) {
+                Remove-Item -LiteralPath $ephemeral.SettingsPath -Force -ErrorAction SilentlyContinue
+            }
+            $ephemeral.SettingsPath = ''
+            $ephemeral.AppliedProxy = ''
+            $ephemeral.SettingsDirty = $false
+            $basePersistentArgs = [string[]]$cliSplit.BasePersistentArgs
+            $ephemeralExtraArgs = Build-RelayExtraArgs `
+                -SettingsPath '' `
+                -AgentsInlineJson $ephemeral.AgentsInlineJson `
+                -HasExplicitModel ([bool]$cliSplit.HasModel) `
+                -HasExplicitEffort ([bool]$cliSplit.HasEffort) `
+                -DefaultModel $cfgDefaultModel `
+                -DefaultEffort $cfgDefaultEffort
+            $strippedEffective = Remove-SettingsFlagFromArgs $effectiveArgs
+            if ([bool]$cliSplit.HasSettings -and $cliSplit.UserSettingsArgs.Count -gt 0) {
+                $restoreUserFlags = New-Object System.Collections.Generic.List[string]
+                foreach ($uArg in @($cliSplit.UserSettingsArgs)) {
+                    [void]$restoreUserFlags.Add('--settings')
+                    [void]$restoreUserFlags.Add([string]$uArg)
+                }
+                $effectiveArgs = Merge-RelayArgsBeforeDoubleDash -PrimaryArgs $strippedEffective -ExtraFlags ([string[]]$restoreUserFlags.ToArray())
+            } else {
+                $effectiveArgs = $strippedEffective
+            }
+        }
+        $activeUserSettingsForMerge = if ($useProxySettingsLock -and [bool]$cliSplit.HasSettings) {
+            [string[]]$cliSplit.UserSettingsArgs
+        } else {
+            [string[]]@()
+        }
+        if ($ephemeral.SettingsPath -and (
+                [bool]$ephemeral.SettingsDirty -or
+                (-not (Test-Path -LiteralPath $ephemeral.SettingsPath -PathType Leaf)) -or
+                ([string]$ephemeral.AppliedProxy -ne [string]$normalizedProxy) -or
+                ($ephemeral.HookCommand -and ([bool]$ephemeral.StopHookEnabled -ne $monitorAutoExit))
+            )) {
+            Write-EphemeralHookSettings `
+                -SettingsPath $ephemeral.SettingsPath `
+                -HookCommand $ephemeral.HookCommand `
+                -RegisterStopHook $monitorAutoExit `
+                -ResolvedProxy $normalizedProxy `
+                -UserSettingsArgs $activeUserSettingsForMerge
             $ephemeral.StopHookEnabled = $monitorAutoExit
+            $ephemeral.AppliedProxy = $normalizedProxy
+            $ephemeral.SettingsDirty = $false
         }
 
         $preRunOffsets = Get-JsonlByteOffsets $claudeDir
@@ -4597,7 +4995,7 @@ try {
         }
 
         if ($rateLimited -or $hasBgWork) {
-            Stop-ClaudeDaemonIfAlive -ClaudeExe $claudeExe -ResolvedProxy $resolvedRelayProxy
+            Stop-ClaudeDaemonIfAlive -ClaudeExe $claudeExe -ResolvedProxy $resolvedRelayProxy -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
         }
 
         $postStatus = Invoke-Orchestrate $claudeLocalExe (Build-StatusRequest $Strategy $ThresholdPct)
@@ -4786,7 +5184,8 @@ try {
         }
 
         if (($relayCount -eq 0) -and (-not $parentSessionId) -and (-not $continuedSessionId) -and (-not [bool]$cliSplit.HadResumeOrContinue) -and ($rawInitialArgs.Count -gt 0)) {
-            $effectiveArgs = Merge-RelayArgsBeforeDoubleDash -PrimaryArgs $rawInitialArgs -ExtraFlags $ephemeralExtraArgs
+            $retryBaseArgs = if ($ephemeral.SettingsPath -and [bool]$cliSplit.HasSettings) { $rawInitialArgsNoSettings } else { $rawInitialArgs }
+            $effectiveArgs = Merge-RelayArgsBeforeDoubleDash -PrimaryArgs $retryBaseArgs -ExtraFlags $ephemeralExtraArgs
             $lastRelayMeta = @{
                 Kind               = 'initial_retry'
                 ParentSessionId    = $parentSessionId

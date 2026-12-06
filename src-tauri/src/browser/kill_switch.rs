@@ -1,5 +1,5 @@
 // [INPUT]: 受管伴侣浏览器全部运行中资料目录（legacy/profile 与 contexts/*/profile）、各槽位独立 config.json 有效代理/预期国家、本机 TUN/DNS 快照及用户解警/开关动作。
-// [OUTPUT]: per-slot 独立追踪与探活的伴侣浏览器强熔断守护（消除跨槽位 120s 降级、消除第 0 秒/初始 !tun_active 盲窗并遍历所有待复核 TUN 槽位、首次基线 IP 与运行中 IP 跳变统一执行 `is_hosting_exit` + 国家复核且未核验通过前不置 `baseline_ip_verified`）；触发时按 `SlotGate(字典序) < Browser::gate` 关闭全部受管资料并在 `WM_CLOSE` 超时后升级至 5 重校验 `terminate_browser_profile_tree` 强杀兜底、禁止未确认全退出前调用 `tracker.reset()` 且维持 `triggered=true` 与 `failed_slots` 并在 `failed_slots` 非空时严格保持 3s 重杀；告警态重开经 `ensure_launch_route_healthy_when_triggered` 无条件核验 TUN 与真实出口健康（对齐 `evaluate_dismiss_probe` 含 `is_hosting_exit` 与 `expected_country`），健康探针绑定 `clear_alert()` 与 `browser_kill_switch_dismiss`（核验未通过返回 `triggered=true` 兼容前端契约）及全启动入口 `notify_browser_activity()`。
+// [OUTPUT]: per-slot 独立追踪、磁盘 `exit-baseline.json` 持久化水合与探活的伴侣浏览器强熔断守护（消除跨槽位 120s 降级、消除第 0 秒/初始 !tun_active 盲窗并遍历所有待复核 TUN 槽位、首次基线 IP 与运行中 IP 跳变统一执行多源纯净度与基线 ASN 复核 `classify_kill_switch_exit_violation`，覆盖 `exit_broadcast` / `exit_non_residential` / `exit_datacenter` / `exit_asn_drift` 且未核验通过前不置 `baseline_ip_verified`）；触发时按 `SlotGate(字典序) < Browser::gate` 关闭全部受管资料并在 `WM_CLOSE` 超时后升级至 5 重校验 `terminate_browser_profile_tree` 强杀兜底、禁止未确认全退出前调用 `tracker.reset()` 且维持 `triggered=true` 与 `failed_slots` 并在 `failed_slots` 非空时严格保持 3s 重杀；告警态重开经 `ensure_launch_route_healthy_when_triggered` 无条件核验 TUN 与真实出口健康（对齐 `evaluate_dismiss_probe` 含多源纯净度与 `expected_country`），健康探针绑定 `clear_alert()` 与 `browser_kill_switch_dismiss`（核验未通过返回 `triggered=true` 兼容前端契约）及全启动入口 `notify_browser_activity()`。
 // [POS]: 伴侣浏览器运行期强熔断守护；无受管浏览器运行时 60s 空闲退避并由活动信号即时唤醒，绝不触碰 claude.exe 或系统其他 Chrome。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use tauri::{Emitter, Manager};
 pub struct KillSwitchState {
     pub enabled: bool,
     pub triggered: bool,
-    pub reason_code: Option<String>, // "tun_dropped" | "country_drift" | "exit_datacenter"
+    pub reason_code: Option<String>, // "tun_dropped" | "country_drift" | "exit_datacenter" | "exit_broadcast" | "exit_non_residential" | "exit_asn_drift"
     pub expected_country: Option<String>,
     pub observed_country: Option<String>,
     pub triggered_at: Option<u64>,
@@ -197,10 +197,16 @@ pub(crate) fn evaluate_triggered_launch_route(
     }
     if !evaluate_dismiss_probe(false, tun_mode && !tun_active, exit_probe, expected_country) {
         if let Some(exit) = exit_probe {
-            if super::network::is_hosting_exit(exit) {
-                return Err(
-                    "断线保护处于告警状态，当前出口仍为机房/数据中心网络，已阻止启动。".into(),
-                );
+            if let Some(reason) = super::network::exit_purity_risk_reason(exit) {
+                return Err(match reason {
+                    "broadcast" => {
+                        "断线保护处于告警状态，当前出口仍为商业租赁/广播段 IP，已阻止启动。".into()
+                    }
+                    "non_residential" | "dirty_subnet" | "rir_geo_mismatch" => {
+                        "断线保护处于告警状态，当前出口未通过多源家宽纯净度核验，已阻止启动。".into()
+                    }
+                    _ => "断线保护处于告警状态，当前出口仍为机房/数据中心网络，已阻止启动。".into(),
+                });
             }
             let obs = exit.country.trim();
             if crate::regions::is_unsupported_exit_country(obs) {
@@ -506,6 +512,40 @@ pub struct SlotMonitorState {
     pub drift_streak: u32,
     pub baseline_ip: Option<String>,
     pub baseline_ip_verified: bool,
+    pub baseline_asn: Option<String>,
+    pub baseline_city: Option<String>,
+    pub baseline_country: Option<String>,
+    pub baseline_rir: Option<String>,
+    pub baseline_loaded_from_disk: bool,
+}
+
+pub fn classify_kill_switch_exit_violation(
+    exit: &super::network::Exit,
+    baseline: Option<&super::network::ExitBaseline>,
+) -> Option<&'static str> {
+    if exit.is_broadcast == Some(true) {
+        return Some("exit_broadcast");
+    }
+    if exit.is_residential == Some(false)
+        || exit.subnet_proxy_count.is_some_and(|n| n > 0)
+        || super::network::has_rir_geo_conflict(&exit.country, exit.rir.as_deref())
+    {
+        return Some("exit_non_residential");
+    }
+    if super::network::is_hard_datacenter_exit(exit) {
+        return Some("exit_datacenter");
+    }
+    if let Some(base) = baseline {
+        let base_asn = super::network::parse_asn_number(base.asn.as_deref());
+        let obs_asn = super::network::parse_asn_number(exit.asn.as_deref())
+            .or_else(|| super::network::parse_asn_number(Some(&exit.isp)));
+        if let (Some(b), Some(o)) = (base_asn, obs_asn) {
+            if b != o {
+                return Some("exit_asn_drift");
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -675,6 +715,51 @@ impl MonitorTracker {
         }
     }
 
+    pub fn hydrate_slot_baseline(
+        &mut self,
+        slot: &str,
+        baseline: &super::network::ExitBaseline,
+    ) {
+        let st = self.slot_states.entry(slot.to_string()).or_default();
+        if st.baseline_loaded_from_disk {
+            return;
+        }
+        st.baseline_loaded_from_disk = true;
+        if st.baseline_ip.is_none() && !baseline.ip.trim().is_empty() {
+            st.baseline_ip = Some(baseline.ip.trim().to_string());
+        }
+        if st.baseline_asn.is_none() {
+            st.baseline_asn = baseline.asn.clone();
+        }
+        if st.baseline_city.is_none() {
+            st.baseline_city = baseline.city.clone();
+        }
+        if st.baseline_country.is_none() {
+            st.baseline_country = baseline.country.clone();
+        }
+        if st.baseline_rir.is_none() {
+            st.baseline_rir = baseline.rir.clone();
+        }
+    }
+
+    pub fn slot_baseline(&self, slot: &str) -> Option<super::network::ExitBaseline> {
+        let st = self.slot_states.get(slot)?;
+        if st.baseline_ip.is_none() && st.baseline_asn.is_none() && st.baseline_country.is_none() {
+            return None;
+        }
+        Some(super::network::ExitBaseline {
+            ip: st.baseline_ip.clone().unwrap_or_default(),
+            asn: st.baseline_asn.clone(),
+            city: st.baseline_city.clone(),
+            country: st.baseline_country.clone(),
+            rir: st.baseline_rir.clone(),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            subnet_proxy_count: None,
+            observed_at: None,
+        })
+    }
+
     pub fn accept_slot_ip_verified(&mut self, slot: &str, ip: &str) {
         let trimmed = ip.trim();
         if !trimmed.is_empty() {
@@ -683,6 +768,27 @@ impl MonitorTracker {
             st.baseline_ip_verified = true;
             self.slot_baseline_ips
                 .insert(slot.to_string(), trimmed.to_string());
+        }
+    }
+
+    pub fn accept_slot_exit_verified(&mut self, slot: &str, exit: &super::network::Exit) {
+        let ip = exit.ip.trim();
+        if !ip.is_empty() {
+            self.accept_slot_ip_verified(slot, ip);
+        }
+        let base = super::network::ExitBaseline::from_exit(exit, now());
+        let st = self.slot_states.entry(slot.to_string()).or_default();
+        if st.baseline_asn.is_none() {
+            st.baseline_asn = base.asn;
+        }
+        if st.baseline_city.is_none() {
+            st.baseline_city = base.city;
+        }
+        if st.baseline_country.is_none() {
+            st.baseline_country = base.country;
+        }
+        if st.baseline_rir.is_none() {
+            st.baseline_rir = base.rir;
         }
     }
 
@@ -961,27 +1067,60 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
             }
 
             let snap_app = app.clone();
-            let Some((tun_active, secondary_dns, routes, running_count, host_restricted)) =
-                tauri::async_runtime::spawn_blocking(move || {
-                    let Ok(root) = super::root(&snap_app) else {
-                        return (false, false, Vec::new(), 0, false);
-                    };
-                    let profiles = running_managed_profiles(&root);
-                    if profiles.is_empty() {
-                        return (false, false, Vec::new(), 0, false);
+            let Some((
+                tun_active,
+                secondary_dns,
+                routes,
+                running_count,
+                host_restricted,
+                mut slot_baselines,
+            )) = tauri::async_runtime::spawn_blocking(move || {
+                let Ok(root) = super::root(&snap_app) else {
+                    return (
+                        false,
+                        false,
+                        Vec::new(),
+                        0,
+                        false,
+                        std::collections::BTreeMap::new(),
+                    );
+                };
+                let profiles = running_managed_profiles(&root);
+                if profiles.is_empty() {
+                    return (
+                        false,
+                        false,
+                        Vec::new(),
+                        0,
+                        false,
+                        std::collections::BTreeMap::new(),
+                    );
+                }
+                let (tun_active, secondary_dns) = crate::risk_check::system_tun_and_dns_status();
+                let machine = super::config::machine().ok();
+                let restricted = machine
+                    .as_ref()
+                    .is_some_and(super::config::machine_is_restricted_region);
+                let routes =
+                    inspect_slot_routes_for_profiles(&root, &profiles, machine.as_ref());
+                let mut baselines = std::collections::BTreeMap::new();
+                for (slot, profile_dir) in &profiles {
+                    let scope = profile_dir.parent().unwrap_or(&root);
+                    if let Some(base) = super::workspaces::load_slot_exit_baseline(&root, scope) {
+                        baselines.insert(slot.clone(), base);
                     }
-                    let (tun_active, secondary_dns) =
-                        crate::risk_check::system_tun_and_dns_status();
-                    let machine = super::config::machine().ok();
-                    let restricted = machine
-                        .as_ref()
-                        .is_some_and(super::config::machine_is_restricted_region);
-                    let routes =
-                        inspect_slot_routes_for_profiles(&root, &profiles, machine.as_ref());
-                    (tun_active, secondary_dns, routes, profiles.len(), restricted)
-                })
-                .await
-                .ok()
+                }
+                (
+                    tun_active,
+                    secondary_dns,
+                    routes,
+                    profiles.len(),
+                    restricted,
+                    baselines,
+                )
+            })
+            .await
+            .ok()
             else {
                 continue;
             };
@@ -990,6 +1129,9 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
             if routes.is_empty() {
                 tracker.reset();
                 continue;
+            }
+            for (slot, base) in &slot_baselines {
+                tracker.hydrate_slot_baseline(slot, base);
             }
 
             let pending_rekill = app.try_state::<super::Browser>().and_then(|s| {
@@ -1276,9 +1418,11 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                         }
                     }
                     let mut immediate_country_drift: Option<(Option<String>, String)> = None;
-                    let mut suspect_datacenter_slots: Vec<(String, Option<String>, String)> =
+                    let mut suspect_purity_slots: Vec<(String, Option<String>, String, &'static str)> =
                         Vec::new();
                     let mut suspect_country_slots: Vec<(String, String, String)> = Vec::new();
+                    let mut persist_baselines: Vec<(String, super::network::ExitBaseline)> =
+                        Vec::new();
 
                     for (slot, key, exp, observed_ip) in &ip_verify_slots {
                         match hosting_cache.get(key) {
@@ -1302,20 +1446,50 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                         continue;
                                     }
                                 }
-                                if super::network::is_hosting_exit(exit) {
-                                    suspect_datacenter_slots.push((
+                                let baseline = tracker.slot_baseline(slot);
+                                if let Some(reason) =
+                                    classify_kill_switch_exit_violation(exit, baseline.as_ref())
+                                {
+                                    suspect_purity_slots.push((
                                         slot.clone(),
                                         exp.clone(),
                                         observed_ip.clone(),
+                                        reason,
                                     ));
                                 } else {
-                                    tracker.accept_slot_ip_verified(slot, observed_ip);
+                                    tracker.accept_slot_exit_verified(slot, exit);
+                                    if !slot_baselines.contains_key(slot) {
+                                        let new_base =
+                                            super::network::ExitBaseline::from_exit(exit, now());
+                                        slot_baselines.insert(slot.clone(), new_base.clone());
+                                        persist_baselines.push((slot.clone(), new_base));
+                                    }
                                 }
                             }
                             Some(Err(_)) | None => {
                                 // 429/瞬态失败时不标记 baseline_ip_verified = true，留待下轮继续核验。
                             }
                         }
+                    }
+
+                    if !persist_baselines.is_empty() {
+                        let save_app = app.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(root) = super::root(&save_app) {
+                                for (slot, base) in persist_baselines {
+                                    if let Ok(scope) = super::workspaces::slot_path(&root, &slot) {
+                                        if super::workspaces::load_slot_exit_baseline(&root, &scope)
+                                            .is_none()
+                                        {
+                                            let _ = super::workspaces::save_slot_exit_baseline(
+                                                &root, &scope, &base,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .await;
                     }
 
                     if let Some((exp, obs)) = immediate_country_drift {
@@ -1331,7 +1505,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                         continue;
                     }
 
-                    if !suspect_country_slots.is_empty() || !suspect_datacenter_slots.is_empty() {
+                    if !suspect_country_slots.is_empty() || !suspect_purity_slots.is_empty() {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         let re_app = app.clone();
                         let Some((still_enabled, routes2)) =
@@ -1373,7 +1547,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                         > = std::collections::BTreeMap::new();
 
                         let mut confirmed_country: Option<(String, String)> = None;
-                        for (slot_name, expected_cc, observed_ip) in &suspect_country_slots {
+                        for (slot_name, expected_cc, _observed_ip) in &suspect_country_slots {
                             let Some(route2) = routes2.iter().find(|r| &r.slot == slot_name)
                             else {
                                 continue;
@@ -1391,8 +1565,11 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                     confirmed_country = Some((expected_cc.clone(), obs2));
                                     break;
                                 }
-                                if !super::network::is_hosting_exit(exit2) {
-                                    tracker.accept_slot_ip_verified(slot_name, observed_ip);
+                                let baseline = tracker.slot_baseline(slot_name);
+                                if classify_kill_switch_exit_violation(exit2, baseline.as_ref())
+                                    .is_none()
+                                {
+                                    tracker.accept_slot_exit_verified(slot_name, exit2);
                                 }
                             }
                         }
@@ -1409,8 +1586,9 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                             continue;
                         }
 
-                        let mut confirmed_datacenter: Option<(Option<String>, String)> = None;
-                        for (slot_name, exp, new_ip) in &suspect_datacenter_slots {
+                        let mut confirmed_violation: Option<(&'static str, Option<String>, String)> =
+                            None;
+                        for (slot_name, exp, _new_ip, _initial_reason) in &suspect_purity_slots {
                             let Some(route2) = routes2.iter().find(|r| &r.slot == slot_name)
                             else {
                                 continue;
@@ -1421,23 +1599,27 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                     .insert(key.clone(), super::network::probe(&key).await);
                             }
                             if let Some(Ok(exit2)) = rehosting_cache.get(&key) {
-                                if super::network::is_hosting_exit(exit2) {
-                                    confirmed_datacenter = Some((
+                                let baseline = tracker.slot_baseline(slot_name);
+                                if let Some(reason2) =
+                                    classify_kill_switch_exit_violation(exit2, baseline.as_ref())
+                                {
+                                    confirmed_violation = Some((
+                                        reason2,
                                         exp.clone().or_else(|| route2.expected_country.clone()),
                                         exit2.country.clone(),
                                     ));
                                     break;
                                 } else {
-                                    tracker.accept_slot_ip_verified(slot_name, new_ip);
+                                    tracker.accept_slot_exit_verified(slot_name, exit2);
                                 }
                             }
                         }
-                        if let Some((exp, obs_country)) = confirmed_datacenter {
+                        if let Some((reason_code, exp, obs_country)) = confirmed_violation {
                             execute_trigger(
                                 &app,
                                 &mut tracker,
                                 &mut next_interval,
-                                "exit_datacenter",
+                                reason_code,
                                 exp,
                                 Some(obs_country),
                             )
@@ -1978,6 +2160,7 @@ mod tests {
             hosting: None,
             hosting_source: None,
             hosting_error: None,
+            ..Default::default()
         };
         assert!(!evaluate_dismiss_probe(false, false, Some(&dc_exit), Some("US")));
         let res_exit = super::super::network::Exit {
@@ -1990,6 +2173,7 @@ mod tests {
             hosting: Some(false),
             hosting_source: Some("ipquery".into()),
             hosting_error: None,
+            ..Default::default()
         };
         assert!(!evaluate_dismiss_probe(true, false, Some(&res_exit), Some("US")));
         assert!(!evaluate_dismiss_probe(false, true, Some(&res_exit), Some("US")));
@@ -2038,6 +2222,7 @@ mod tests {
             hosting: Some(false),
             hosting_source: Some("ipquery".into()),
             hosting_error: None,
+            ..Default::default()
         };
         let dc_us = super::super::network::Exit {
             ip: "198.51.100.99".into(),
@@ -2049,6 +2234,7 @@ mod tests {
             hosting: Some(true),
             hosting_source: Some("ipquery".into()),
             hosting_error: None,
+            ..Default::default()
         };
         let res_jp = super::super::network::Exit {
             country: "JP".into(),
@@ -2183,5 +2369,91 @@ mod tests {
             true
         )
         .is_some());
+    }
+
+    #[test]
+    fn p1_2_kill_switch_persisted_baseline_hydration_and_purity_or_asn_drift_classification() {
+        let base = super::super::network::ExitBaseline {
+            ip: "203.0.113.10".into(),
+            asn: Some("AS7922".into()),
+            city: Some("San Jose".into()),
+            country: Some("US".into()),
+            rir: Some("ARIN".into()),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            subnet_proxy_count: Some(0),
+            observed_at: Some(1_700_000_000),
+        };
+        let mut tracker = MonitorTracker::default();
+        tracker.hydrate_slot_baseline("slot-a", &base);
+        let hydrated = tracker.slot_baseline("slot-a").unwrap();
+        assert_eq!(hydrated.asn.as_deref(), Some("AS7922"));
+        assert_eq!(hydrated.city.as_deref(), Some("San Jose"));
+
+        let clean = super::super::network::Exit {
+            ip: "203.0.113.10".into(),
+            country: "US".into(),
+            city: "San Jose".into(),
+            timezone: "America/Los_Angeles".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        assert_eq!(classify_kill_switch_exit_violation(&clean, Some(&hydrated)), None);
+
+        let bcast = super::super::network::Exit {
+            is_broadcast: Some(true),
+            ..clean.clone()
+        };
+        assert_eq!(
+            classify_kill_switch_exit_violation(&bcast, Some(&hydrated)),
+            Some("exit_broadcast")
+        );
+        assert!(!evaluate_dismiss_probe(false, false, Some(&bcast), Some("US")));
+
+        let non_res = super::super::network::Exit {
+            is_residential: Some(false),
+            ..clean.clone()
+        };
+        assert_eq!(
+            classify_kill_switch_exit_violation(&non_res, Some(&hydrated)),
+            Some("exit_non_residential")
+        );
+        let dirty_sub = super::super::network::Exit {
+            subnet_proxy_count: Some(5),
+            ..clean.clone()
+        };
+        assert_eq!(
+            classify_kill_switch_exit_violation(&dirty_sub, Some(&hydrated)),
+            Some("exit_non_residential")
+        );
+        let rir_bad = super::super::network::Exit {
+            rir: Some("RIPE".into()),
+            ..clean.clone()
+        };
+        assert_eq!(
+            classify_kill_switch_exit_violation(&rir_bad, Some(&hydrated)),
+            Some("exit_non_residential")
+        );
+
+        let asn_drifted = super::super::network::Exit {
+            isp: "AT&T Services".into(),
+            asn: Some("AS7018".into()),
+            ..clean.clone()
+        };
+        assert_eq!(
+            classify_kill_switch_exit_violation(&asn_drifted, Some(&hydrated)),
+            Some("exit_asn_drift")
+        );
+
+        let mut proxy_cfg = super::super::config::Config::default();
+        proxy_cfg.proxy = "socks5://127.0.0.1:7901".into();
+        let err = evaluate_triggered_launch_route(false, &proxy_cfg, true, Some(&bcast), Some("US"))
+            .unwrap_err();
+        assert!(err.contains("广播段"));
     }
 }

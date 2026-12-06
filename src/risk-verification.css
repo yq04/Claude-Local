@@ -1,6 +1,6 @@
 /**
  * [INPUT]: style.css 主题令牌、毛玻璃表面变量、.settings-card/.settings-group-heading 几何、共享 .env-telemetry-* 基座与 Cromma UI 基础控件。
- * [OUTPUT]: 基于 @container risk-env 的四模块风控工作台样式：态势条与可折行 4 栏遥测增量样式、双层 3 列边线核验矩阵与两段式修复栏、均衡双栏排布手机 KYC 桥接（148px 独立 QR）及 2x3 边线飞行清单（适配 Cromma Checkbox）。
+ * [OUTPUT]: 基于 @container risk-env 的四模块风控工作台样式：态势条与可折行 4 栏遥测增量样式、双层 3 列边线核验矩阵与两段式修复栏、独立纵向 .risk-panoramic-audit 全景出口/DNS 纯净度巡检卡片、均衡双栏排布手机 KYC 桥接（148px 独立 QR）及 2x3 边线飞行清单（适配 Cromma Checkbox）。
  * [POS]: 仅作用于 .risk-page 命名空间（及严格路由 Portal 弹窗内 .risk-strict-route-guide），全部选择器 >= (0,2,0) 保持明暗双主题、六色强调色与窄侧栏零横溢。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -311,6 +311,104 @@
   padding: 9px 16px;
   border-top: 1px solid var(--landing-line);
   background: color-mix(in srgb, var(--error-foreground) 8%, transparent);
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.risk-page .risk-inline-alert p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.risk-page .risk-panoramic-audit {
+  display: grid;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--landing-line);
+  background: color-mix(in srgb, var(--muted) 20%, transparent);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  min-width: 0;
+}
+
+.risk-page .risk-panoramic-title {
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.risk-page .risk-panoramic-dns {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.risk-page .risk-panoramic-dns[data-risk-dns-resolver="ok"] {
+  color: #15803d;
+}
+
+.risk-page .risk-panoramic-dns[data-risk-dns-resolver="warn"] {
+  color: #b45309;
+}
+
+.risk-page .risk-panoramic-dns[data-risk-dns-resolver="fail"] {
+  color: var(--error-foreground);
+  font-weight: 500;
+}
+
+:root.dark .risk-page .risk-panoramic-dns[data-risk-dns-resolver="ok"] {
+  color: #4ade80;
+}
+
+:root.dark .risk-page .risk-panoramic-dns[data-risk-dns-resolver="warn"] {
+  color: #fbbf24;
+}
+
+.risk-page .risk-panoramic-slots {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.risk-page .risk-panoramic-slots small {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.risk-page .risk-panoramic-slots ul {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 3px;
+}
+
+.risk-page .risk-panoramic-slots li {
+  overflow-wrap: anywhere;
+}
+
+.risk-page .risk-panoramic-slots li[data-slot-audit-status="ok"] {
+  color: #15803d;
+}
+
+.risk-page .risk-panoramic-slots li[data-slot-audit-status="warn"] {
+  color: #b45309;
+}
+
+.risk-page .risk-panoramic-slots li[data-slot-audit-status="fail"] {
+  color: var(--error-foreground);
+}
+
+:root.dark .risk-page .risk-panoramic-slots li[data-slot-audit-status="ok"] {
+  color: #4ade80;
+}
+
+:root.dark .risk-page .risk-panoramic-slots li[data-slot-audit-status="warn"] {
+  color: #fbbf24;
+}
+
+.risk-page .risk-panoramic-slots code {
+  font-size: 11px;
+  color: var(--foreground);
 }
 
 /* ==========================================================================

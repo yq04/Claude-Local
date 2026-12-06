@@ -1,9 +1,9 @@
 // [INPUT]: 本地 Mihomo/Clash 候选配置路径及 running_core 进程发现的受限只读 YAML 投影（最多 2 MiB）。
-// [OUTPUT]: Mihomo 布尔/多端口专属监听（`dedicated_listener_ports` 同时覆盖 `proxy:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由，保留 `dedicated_listener_port` 兼容）/DNS 投影与按生效顺序（prepend-rules -> rules -> append-rules）的 Claude/Persona/Yoti/Sift+Hexagon/Datadog 分流一致性结构诊断。
+// [OUTPUT]: Mihomo 布尔/多端口专属监听（`dedicated_listener_ports` 同时覆盖 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由，校验子规则 `198.18.0.0/15,REJECT` 防漏并保留 `dedicated_listener_port` 兼容）/DNS 投影与按生效顺序（prepend-rules -> rules -> append-rules）的 Claude/Persona/Yoti/Sift+Hexagon/Datadog 分流一致性结构诊断。
 // [POS]: risk_check 子模块：代理内核规则与 DNS 结构只读解析，显式跳过 proxies/authentication/secret 等敏感段落。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{config_source, MihomoAudit};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
@@ -108,6 +108,50 @@ fn project_resolvers(raw: &str, audit: &mut MihomoAudit) {
             audit.dns_projection_complete = false;
         }
     }
+}
+
+fn split_yaml_flow_sequence(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == Some('"') {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            if quote == Some(ch) {
+                quote = None;
+                continue;
+            }
+            if quote.is_none() && cur.trim().is_empty() {
+                cur.clear();
+                quote = Some(ch);
+                continue;
+            }
+        }
+        if ch == ',' && quote.is_none() {
+            let cleaned = cur.trim().trim_matches(['"', '\'']).trim();
+            if !cleaned.is_empty() {
+                items.push(cleaned.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    let cleaned = cur.trim().trim_matches(['"', '\'']).trim();
+    if !cleaned.is_empty() {
+        items.push(cleaned.to_string());
+    }
+    items
 }
 
 fn is_non_proxy_target(target: &str) -> bool {
@@ -218,6 +262,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         Tun,
         Dns,
         Listeners,
+        SubRules,
         PrependRules,
         Rules,
         AppendRules,
@@ -231,6 +276,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         has_proxy: bool,
         explicit_non_proxy: bool,
         is_proxy_type: bool,
+        rule: Option<String>,
     }
 
     let mut section = Section::Root;
@@ -240,6 +286,9 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     let mut tun_list_subkey = false;
     let mut listener_item_indent: Option<usize> = None;
     let mut listener_prop_indent: Option<usize> = None;
+    let mut sub_rule_name_indent: Option<usize> = None;
+    let mut current_sub_rule_name: Option<String> = None;
+    let mut parsed_sub_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut parsed_listeners: Vec<ParsedListener> = Vec::new();
     let mut current_listener: Option<ParsedListener> = None;
     let mut prepend_rule_lines: Vec<String> = Vec::new();
@@ -266,6 +315,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 }
             }
             "port" => cur.port = parse_yaml_u16(v),
+            "rule" if !v.is_empty() => cur.rule = Some(v.to_string()),
             "proxy" => {
                 if is_non_proxy_target(v) {
                     cur.has_proxy = false;
@@ -297,6 +347,8 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
             tun_list_subkey = false;
             listener_item_indent = None;
             listener_prop_indent = None;
+            sub_rule_name_indent = None;
+            current_sub_rule_name = None;
             if let Some((key, rest)) = line.split_once(':') {
                 let key = key.trim();
                 let rest = rest.trim();
@@ -330,6 +382,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                         }
                     }
                     "listeners" => section = Section::Listeners,
+                    "sub-rules" => section = Section::SubRules,
                     "prepend-rules" => section = Section::PrependRules,
                     "rules" => section = Section::Rules,
                     "append-rules" => section = Section::AppendRules,
@@ -470,6 +523,39 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                     parse_listener_kv(cur, k, v);
                 }
             }
+            Section::SubRules => {
+                if !line.starts_with('-') {
+                    if let Some((k, rest)) = line.split_once(':') {
+                        let name_indent = *sub_rule_name_indent.get_or_insert(indent);
+                        if indent == name_indent {
+                            let sub_name = k.trim().trim_matches(['"', '\'']).trim();
+                            if !sub_name.is_empty() {
+                                current_sub_rule_name = Some(sub_name.to_string());
+                                let entry =
+                                    parsed_sub_rules.entry(sub_name.to_string()).or_default();
+                                let trimmed_rest = rest.trim();
+                                if let Some(inner) = trimmed_rest
+                                    .strip_prefix('[')
+                                    .and_then(|s| s.strip_suffix(']'))
+                                {
+                                    for cleaned in split_yaml_flow_sequence(inner) {
+                                        entry.push(format!("- {cleaned}"));
+                                    }
+                                }
+                            } else {
+                                current_sub_rule_name = None;
+                            }
+                        }
+                    }
+                } else if let Some(ref sub_name) = current_sub_rule_name {
+                    if sub_rule_name_indent.is_none_or(|ni| indent >= ni) {
+                        parsed_sub_rules
+                            .entry(sub_name.clone())
+                            .or_default()
+                            .push(line.to_string());
+                    }
+                }
+            }
             Section::PrependRules => {
                 prepend_rule_lines.push(line.to_string());
             }
@@ -524,6 +610,11 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     let mut has_hexagon_domain = false;
     let mut has_datadog_logs_rule = false;
     let mut datadog_groups: Vec<String> = Vec::new();
+    let mut fail_closed_claude = false;
+    let mut fail_closed_persona = false;
+    let mut fail_closed_sift = false;
+    let mut fail_closed_hexagon = false;
+    let mut fail_closed_datadog = false;
 
     // Evaluate sections in Mihomo runtime precedence order (`prepend-rules` -> `rules` -> `append-rules`),
     // tracking unresolved IP-CIDR/GEOIP rules strictly in that effective order so later YAML sections
@@ -642,40 +733,133 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                             }
                             datadog_groups.push(target.to_string());
                         }
+                    } else if matches!(
+                        rtype.as_str(),
+                        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "GEOSITE"
+                    ) && target.eq_ignore_ascii_case("REJECT-DROP")
+                        && !seen_unresolved_ip_rule
+                    {
+                        if matches!(
+                            pattern.as_str(),
+                            "claude.ai" | "anthropic.com" | "claude.com" | "anthropic-api.com"
+                        ) || (matches!(rtype.as_str(), "DOMAIN-KEYWORD" | "GEOSITE")
+                            && matches!(pattern.as_str(), "claude" | "anthropic"))
+                        {
+                            fail_closed_claude = true;
+                        }
+                        if matches!(
+                            pattern.as_str(),
+                            "withpersona.com" | "persona.com" | "persona.org" | "yoti.com"
+                        ) || (rtype == "DOMAIN-KEYWORD"
+                            && matches!(pattern.as_str(), "withpersona" | "yoti"))
+                        {
+                            fail_closed_persona = true;
+                        }
+                        if (matches!(rtype.as_str(), "DOMAIN" | "DOMAIN-SUFFIX")
+                            && matches!(pattern.as_str(), "sift.com" | "siftscience.com"))
+                            || (rtype == "DOMAIN-KEYWORD" && pattern == "sift")
+                        {
+                            fail_closed_sift = true;
+                        }
+                        if (matches!(rtype.as_str(), "DOMAIN" | "DOMAIN-SUFFIX")
+                            && matches!(
+                                pattern.as_str(),
+                                "hexagon-cdn.com" | "hexagon-analytics.com"
+                            ))
+                            || (rtype == "DOMAIN-KEYWORD"
+                                && matches!(
+                                    pattern.as_str(),
+                                    "hexagon" | "hexagon-cdn" | "hexagon-analytics"
+                                ))
+                        {
+                            fail_closed_hexagon = true;
+                        }
+                        if (rtype == "DOMAIN-KEYWORD" && pattern == "datadoghq")
+                            || matches!(
+                                pattern.as_str(),
+                                "datadoghq.com" | "http-intake.logs.us5.datadoghq.com"
+                            )
+                        {
+                            fail_closed_datadog = true;
+                        }
                     }
                 }
             }
         }
     }
 
-    audit.has_claude_rules = claude_group.is_some();
-    audit.has_persona_rules = !kyc_groups.is_empty()
-        && match &claude_group {
-            Some(cg) => kyc_groups.iter().all(|kg| kg == cg),
-            None => {
-                let first = &kyc_groups[0];
-                kyc_groups.iter().all(|kg| kg == first)
+    #[derive(Default)]
+    struct SubRuleSummary {
+        routes_to_proxy: bool,
+        has_catchall_proxy: bool,
+        has_fake_ip_reject: bool,
+        has_quic_reject: bool,
+    }
+
+    let inspect_sub_rule_table = |lines: &[String]| -> SubRuleSummary {
+        let mut summary = SubRuleSummary::default();
+        let mut match_target: Option<String> = None;
+        let mut has_explicit_proxy_rule = false;
+        for line in lines {
+            let lower = line.to_ascii_lowercase();
+            if (lower.contains("443") && lower.contains("udp") && lower.contains("reject"))
+                || (lower.contains("quic") && lower.contains("reject"))
+            {
+                summary.has_quic_reject = true;
             }
-        };
-    audit.has_sift_rules = has_sift_domain
-        && has_hexagon_domain
-        && !sift_groups.is_empty()
-        && match &claude_group {
-            Some(cg) => sift_groups.iter().all(|sg| sg == cg),
-            None => {
-                let first = &sift_groups[0];
-                sift_groups.iter().all(|sg| sg == first)
+            let Some(rule_item) = line.strip_prefix('-') else {
+                continue;
+            };
+            let cleaned = rule_item.trim().trim_matches(['"', '\'']).trim();
+            let parts: Vec<&str> = cleaned.split(',').map(str::trim).collect();
+            if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("MATCH") {
+                match_target = Some(parts[1].to_string());
+                break;
             }
-        };
-    audit.has_telemetry_rules = has_datadog_logs_rule
-        && !datadog_groups.is_empty()
-        && match &claude_group {
-            Some(cg) => datadog_groups.iter().all(|dg| dg == cg),
-            None => {
-                let first = &datadog_groups[0];
-                datadog_groups.iter().all(|dg| dg == first)
+            if parts.len() >= 3 {
+                let rtype = parts[0].to_ascii_uppercase();
+                let pattern = parts[1].trim().to_ascii_lowercase();
+                let target = parts[2].trim();
+                if rtype == "IP-CIDR"
+                    && pattern == "198.18.0.0/15"
+                    && (target.eq_ignore_ascii_case("REJECT")
+                        || target.eq_ignore_ascii_case("REJECT-DROP")
+                        || target.eq_ignore_ascii_case("REJECT-NO-DROP"))
+                {
+                    summary.has_fake_ip_reject = true;
+                    continue;
+                }
+                if !is_non_proxy_target(target)
+                    && matches!(
+                        rtype.as_str(),
+                        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "GEOSITE" | "IP-CIDR" | "IP-CIDR6"
+                    )
+                {
+                    has_explicit_proxy_rule = true;
+                }
             }
-        };
+        }
+        if let Some(ref mt) = match_target {
+            if !is_non_proxy_target(mt) {
+                summary.has_catchall_proxy = true;
+                summary.routes_to_proxy = true;
+            } else {
+                summary.routes_to_proxy = has_explicit_proxy_rule;
+            }
+        } else {
+            summary.routes_to_proxy = has_explicit_proxy_rule;
+        }
+        summary
+    };
+
+    let sub_rule_summaries: BTreeMap<String, SubRuleSummary> = parsed_sub_rules
+        .iter()
+        .map(|(name, lines)| (name.clone(), inspect_sub_rule_table(lines)))
+        .collect();
+
+    let mut matched_sub_rule_count = 0usize;
+    let mut guarded_sub_rule_count = 0usize;
+    let mut has_catchall_sub_rule_listener = false;
 
     for listener in parsed_listeners {
         let Some(port) = listener.port else {
@@ -689,13 +873,72 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 .name
                 .as_deref()
                 .is_some_and(|n| in_name_routed_listeners.contains(n));
-        if (listener.has_proxy || routed_by_in_name)
+        let sub_rule_match = if !listener.explicit_non_proxy {
+            listener
+                .rule
+                .as_deref()
+                .and_then(|rn| sub_rule_summaries.get(rn))
+                .filter(|s| s.routes_to_proxy)
+        } else {
+            None
+        };
+        if let Some(sr) = sub_rule_match {
+            matched_sub_rule_count += 1;
+            if sr.has_fake_ip_reject {
+                guarded_sub_rule_count += 1;
+            }
+            if sr.has_quic_reject {
+                audit.has_quic_reject = true;
+            }
+            if sr.has_catchall_proxy {
+                has_catchall_sub_rule_listener = true;
+            }
+        }
+        if (listener.has_proxy || routed_by_in_name || sub_rule_match.is_some())
             && !audit.dedicated_listener_ports.contains(&port)
         {
             audit.dedicated_listener_ports.push(port);
         }
     }
     audit.dedicated_listener_port = audit.dedicated_listener_ports.first().copied();
+    audit.sub_rules_fake_ip_guarded = if matched_sub_rule_count > 0 {
+        Some(guarded_sub_rule_count == matched_sub_rule_count)
+    } else {
+        None
+    };
+
+    audit.has_claude_rules =
+        claude_group.is_some() || (has_catchall_sub_rule_listener && fail_closed_claude);
+    audit.has_persona_rules = (!kyc_groups.is_empty()
+        && match &claude_group {
+            Some(cg) => kyc_groups.iter().all(|kg| kg == cg),
+            None => {
+                let first = &kyc_groups[0];
+                kyc_groups.iter().all(|kg| kg == first)
+            }
+        })
+        || (has_catchall_sub_rule_listener && fail_closed_persona);
+    audit.has_sift_rules = (has_sift_domain
+        && has_hexagon_domain
+        && !sift_groups.is_empty()
+        && match &claude_group {
+            Some(cg) => sift_groups.iter().all(|sg| sg == cg),
+            None => {
+                let first = &sift_groups[0];
+                sift_groups.iter().all(|sg| sg == first)
+            }
+        })
+        || (has_catchall_sub_rule_listener && fail_closed_sift && fail_closed_hexagon);
+    audit.has_telemetry_rules = (has_datadog_logs_rule
+        && !datadog_groups.is_empty()
+        && match &claude_group {
+            Some(cg) => datadog_groups.iter().all(|dg| dg == cg),
+            None => {
+                let first = &datadog_groups[0];
+                datadog_groups.iter().all(|dg| dg == first)
+            }
+        })
+        || (has_catchall_sub_rule_listener && fail_closed_datadog);
 
     audit
 }

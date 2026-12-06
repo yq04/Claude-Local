@@ -830,3 +830,366 @@ prepend-rules:
         assert!(!json_adv.contains("secret_pass_xyz"));
         assert!(!json_adv.contains("SecretAuthGroup"));
     }
+
+    #[test]
+    fn p1_1_mihomo_audit_parses_sub_rules_and_listeners_rule_with_fake_ip_guard_and_legacy_compat() {
+        let sub_rules_yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver:
+    - https://1.1.1.1/dns-query
+listeners:
+  - name: claude-slot-1
+    type: mixed
+    listen: 127.0.0.1
+    port: 7899
+    udp: false
+    rule: claude-slot-1-rules
+  - name: claude-slot-2
+    type: mixed
+    listen: 127.0.0.1
+    port: 7901
+    udp: false
+    rule: claude-slot-2-rules
+  - name: direct-sub-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7905
+    rule: direct-only-rules
+sub-rules:
+  claude-slot-1-rules:
+    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - MATCH,US-Res-1
+  claude-slot-2-rules:
+    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+    - MATCH,US-Res-2
+  direct-only-rules:
+    - MATCH,DIRECT
+prepend-rules:
+  - DOMAIN-SUFFIX,claude.ai,REJECT-DROP
+  - DOMAIN-SUFFIX,withpersona.com,REJECT-DROP
+  - DOMAIN-SUFFIX,sift.com,REJECT-DROP
+  - DOMAIN-SUFFIX,hexagon-cdn.com,REJECT-DROP
+  - DOMAIN-SUFFIX,hexagon-analytics.com,REJECT-DROP
+  - DOMAIN-KEYWORD,datadoghq,REJECT-DROP
+  - DOMAIN-SUFFIX,growthbook.io,REJECT-DROP
+  - DOMAIN-SUFFIX,statsig.anthropic.com,REJECT-DROP
+"#;
+        let audit = audit_mihomo_yaml_structure(sub_rules_yaml, Some("mihomo"));
+        assert_eq!(audit.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(audit.dedicated_listener_port, Some(7899));
+        assert_eq!(audit.sub_rules_fake_ip_guarded, Some(true));
+        assert!(audit.has_quic_reject);
+        assert!(audit.has_claude_rules);
+        assert!(audit.has_persona_rules);
+        assert!(audit.has_sift_rules);
+        assert!(audit.has_telemetry_rules);
+
+        // Missing 198.18.0.0/15,REJECT inside a proxy sub-rule MUST flag sub_rules_fake_ip_guarded = Some(false).
+        let unguarded = sub_rules_yaml.replace("- IP-CIDR,198.18.0.0/15,REJECT,no-resolve\n", "");
+        let audit_unguarded = audit_mihomo_yaml_structure(&unguarded, Some("mihomo"));
+        assert_eq!(audit_unguarded.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(audit_unguarded.sub_rules_fake_ip_guarded, Some(false));
+    }
+
+    #[test]
+    fn p1_2_panoramic_dns_resolver_leak_project_proxy_conflicts_and_slot_purity_audit() {
+        // 1. Remote DNS resolver exit check flags CN/HK/JP leak on US exit and passes clean US resolver.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = if path == "/hk" {
+                    ("200 OK", r#"{"dns":{"ip":"203.0.113.53","geo":"Hong Kong - Example DNS"}}"#)
+                } else if path == "/us" {
+                    ("200 OK", r#"{"dns":{"ip":"198.51.100.53","geo":"United States - Cloudflare"}}"#)
+                } else {
+                    ("503 Service Unavailable", "err")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hk_res = rt.block_on(probe::probe_remote_dns_exit_with_url(
+            "",
+            &format!("http://{addr}/hk"),
+            Some("US"),
+            None,
+        ));
+        assert!(hk_res.checked);
+        assert_eq!(hk_res.resolver_country.as_deref(), Some("HK"));
+        assert!(hk_res.leaked_restricted_region);
+
+        let us_res = rt.block_on(probe::probe_remote_dns_exit_with_url(
+            "",
+            &format!("http://{addr}/us"),
+            Some("US"),
+            None,
+        ));
+        assert!(us_res.checked);
+        assert_eq!(us_res.resolver_country.as_deref(), Some("US"));
+        assert!(!us_res.leaked_restricted_region);
+
+        // Fallback to unlisted_dns_country when edns service fails -> flags JP leak on US exit.
+        let fallback_jp = rt.block_on(probe::probe_remote_dns_exit_with_url(
+            "",
+            &format!("http://{addr}/fail"),
+            Some("US"),
+            Some("JP"),
+        ));
+        assert!(fallback_jp.checked);
+        assert_eq!(fallback_jp.resolver_country.as_deref(), Some("JP"));
+        assert!(fallback_jp.leaked_restricted_region);
+        server.join().unwrap();
+
+        // 2. Project .claude/settings(.local).json proxy conflict scan records ONLY leaf label (no full path).
+        let base = std::env::temp_dir().join(format!(
+            "cl-proj-proxy-audit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let proj_a = base.join("workspace").join("secret-proj-alpha");
+        let proj_b = base.join("workspace").join("secret-proj-beta");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj_a.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899","ALL_PROXY":"http://127.0.0.1:7899","GRPC_PROXY":"http://127.0.0.1:7899","NO_PROXY":"localhost,127.0.0.1","DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1","DO_NOT_TRACK":"1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_a.join(".claude/settings.local.json"),
+            br#"{"env":{"HTTPS_PROXY":"http://127.0.0.1:7909"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_b.join(".claude/settings.json"),
+            br#"{"env.HTTP_PROXY":"socks5://127.0.0.1:7899"}"#,
+        )
+        .unwrap();
+        let claude_json = serde_json::json!({
+            "projects": {
+                proj_a.to_string_lossy().to_string(): {},
+                proj_b.to_string_lossy().to_string(): {},
+            }
+        });
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::to_vec(&claude_json).unwrap(),
+        )
+        .unwrap();
+
+        let cli_audit = audit_claude_cli_security_dir(&home);
+        assert_eq!(cli_audit.project_proxy_conflicts.len(), 2);
+        assert!(cli_audit.project_proxy_conflicts.iter().any(|c| {
+            c.project_label == "secret-proj-alpha"
+                && c.file_name == "settings.local.json"
+                && c.reason == "proxy_mismatch"
+        }));
+        assert!(cli_audit.project_proxy_conflicts.iter().any(|c| {
+            c.project_label == "secret-proj-beta"
+                && c.file_name == "settings.json"
+                && c.reason == "socks5_proxy"
+        }));
+        let serialized_cli = serde_json::to_string(&cli_audit).unwrap();
+        assert!(!serialized_cli.contains("workspace"));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 3. Slot purity audit distinguishes clean residential, unverified single-source, and broadcast block.
+        let clean = crate::browser::network::Exit {
+            ip: "203.0.113.1".into(),
+            country: "US".into(),
+            city: "San Jose".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        let a_clean = probe::build_slot_purity_audit_from_exit(
+            "relay#1:abc123".into(),
+            "relay".into(),
+            Some(7899),
+            clean,
+        );
+        assert_eq!(a_clean.purity_risk, None);
+
+        let bcast = crate::browser::network::Exit {
+            ip: "198.51.100.79".into(),
+            country: "US".into(),
+            city: "Los Angeles".into(),
+            isp: "VERIZON-BUSINESS".into(),
+            asn: Some("AS2914".into()),
+            hosting: Some(false),
+            is_residential: Some(false),
+            is_broadcast: Some(true),
+            subnet_proxy_count: Some(12),
+            rir: Some("RIPE".into()),
+            ..Default::default()
+        };
+        let a_bcast = probe::build_slot_purity_audit_from_exit(
+            "relay#2:def456".into(),
+            "relay".into(),
+            Some(7901),
+            bcast,
+        );
+        assert_eq!(a_bcast.purity_risk.as_deref(), Some("broadcast"));
+    }
+
+    #[test]
+    fn p1_review_regressions_flow_subrules_dead_match_dns_geo_and_case_insensitive_cli_audit() {
+        // 1. Flow-sequence sub-rules with comma-space and single quotes parse accurately,
+        //    while dead rules placed AFTER MATCH MUST NOT satisfy sub_rules_fake_ip_guarded.
+        let flow_yaml = r#"
+listeners:
+  - { name: s1, type: mixed, listen: 127.0.0.1, port: 7899, rule: slot1 }
+  - { name: s2, type: mixed, listen: 127.0.0.1, port: 7901, rule: slot2 }
+sub-rules:
+  slot1: ["IP-CIDR,198.18.0.0/15,REJECT,no-resolve", "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT", "MATCH,US-Res-1"]
+  slot2: ['IP-CIDR,198.18.0.0/15,REJECT,no-resolve', 'MATCH,US-Res-2']
+"#;
+        let flow_audit = audit_mihomo_yaml_structure(flow_yaml, Some("mihomo"));
+        assert_eq!(flow_audit.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(flow_audit.sub_rules_fake_ip_guarded, Some(true));
+        assert!(flow_audit.has_quic_reject);
+
+        let dead_after_match = r#"
+listeners:
+  - name: s1
+    type: mixed
+    listen: 127.0.0.1
+    port: 7899
+    rule: slot1
+sub-rules:
+  slot1:
+    - MATCH,US-Res-1
+    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+"#;
+        let dead_audit = audit_mihomo_yaml_structure(dead_after_match, Some("mihomo"));
+        assert_eq!(dead_audit.dedicated_listener_ports, vec![7899]);
+        assert_eq!(dead_audit.sub_rules_fake_ip_guarded, Some(false));
+
+        // 2. DNS geo country parser uses country head + word boundaries (no false IR/CU/CN from Miranda/Incubator/China Telecom Americas).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/miranda" => r#"{"dns":{"ip":"198.51.100.11","geo":"United States - Miranda Fiber"}}"#,
+                    "/incubator" => r#"{"dns":{"ip":"198.51.100.12","geo":"United States - Incubator Net"}}"#,
+                    _ => r#"{"dns":{"ip":"198.51.100.13","geo":"United States - China Telecom Americas"}}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for path in ["/miranda", "/incubator", "/cta"] {
+            let res = rt.block_on(probe::probe_remote_dns_exit_with_url(
+                "",
+                &format!("http://{addr}{path}"),
+                Some("US"),
+                None,
+            ));
+            assert!(res.checked, "{path}");
+            assert_eq!(res.resolver_country.as_deref(), Some("US"), "{path}");
+            assert!(!res.leaked_restricted_region, "{path}");
+        }
+        server.join().unwrap();
+
+        // 3. CLI project proxy conflict audit handles case-variant env.* / Http_Proxy / No_Proxy,
+        //    extended Claude domains (segment.com / anthropic-api.com / a-cdn.claude.ai), and non-ASCII UTF-8 keys without panicking.
+        let base = std::env::temp_dir().join(format!(
+            "cl-proj-proxy-case-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let proj1 = base.join("ws").join("proj-mixed");
+        let proj2 = base.join("ws").join("proj-noproxy");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj1.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj2.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899","ALL_PROXY":"http://127.0.0.1:7899","GRPC_PROXY":"http://127.0.0.1:7899","NO_PROXY":"localhost,127.0.0.1,segment.com"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj1.join(".claude/settings.json"),
+            "{\"中文配置键\":\"安全值\",\"ENV.HTTP_PROXY\":\"http://127.0.0.1:7909\"}".as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            proj2.join(".claude/settings.local.json"),
+            br#"{"env":{"No_Proxy":"localhost,anthropic-api.com,a-cdn.claude.ai"}}"#,
+        )
+        .unwrap();
+        let claude_json = serde_json::json!({
+            "projects": {
+                proj1.to_string_lossy().to_string(): {},
+                proj2.to_string_lossy().to_string(): {},
+            }
+        });
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::to_vec(&claude_json).unwrap(),
+        )
+        .unwrap();
+
+        let cli_audit = audit_claude_cli_security_dir(&home);
+        assert!(!cli_audit.proxy_env_complete, "segment.com in global NO_PROXY must fail proxy_env_complete safety check");
+        assert!(cli_audit.project_proxy_conflicts.iter().any(|c| {
+            c.project_label == "proj-mixed" && c.reason == "proxy_mismatch"
+        }));
+        assert!(cli_audit.project_proxy_conflicts.iter().any(|c| {
+            c.project_label == "proj-noproxy" && c.reason == "unsafe_no_proxy"
+        }));
+        let _ = std::fs::remove_dir_all(&base);
+    }

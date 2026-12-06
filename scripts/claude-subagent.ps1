@@ -1253,6 +1253,30 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             Start-Sleep -Milliseconds ([Math]::Min(20000, $jitterMs))
         }
 
+        $normalizedSlotProxy = Normalize-HttpProxyUri $effectiveSlotProxy
+        $subagentFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+        $subagentTempSettingsDir = ''
+        $subagentSettingsPath = ''
+        if ($normalizedSlotProxy) {
+            $subagentTempSettingsDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-subagent-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $subagentTempSettingsDir -Force | Out-Null
+            $subagentSettingsPath = Join-Path $subagentTempSettingsDir 'ephemeral-settings.json'
+            $slotEnvObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+            foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
+                $slotEnvObj[$pk] = $normalizedSlotProxy
+            }
+            $slotEnvObj['NO_PROXY'] = $subagentFullNoProxy
+            $slotEnvObj['no_proxy'] = $subagentFullNoProxy
+            $slotEnvObj['DISABLE_TELEMETRY'] = '1'
+            $slotEnvObj['DISABLE_ERROR_REPORTING'] = '1'
+            $slotEnvObj['DO_NOT_TRACK'] = '1'
+            $slotRootObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+            $slotRootObj['env'] = $slotEnvObj
+            $slotSettingsJson = ($slotRootObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
+            $utf8Settings = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($subagentSettingsPath, $slotSettingsJson + "`n", $utf8Settings)
+        }
+
         $sendPromptOnStdin = $effectivePromptText.StartsWith('-') -or ($effectivePromptText.IndexOf("`n") -ge 0) -or ($effectivePromptText.IndexOf("`r") -ge 0) -or ($effectivePromptText.Length -gt 4000)
         $cliArgs = New-Object System.Collections.Generic.List[string]
         [void]$cliArgs.Add('-p')
@@ -1276,6 +1300,10 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         if ($resumeThisAttempt) {
             [void]$cliArgs.Add('--resume')
             [void]$cliArgs.Add($resumeThisAttempt)
+        }
+        if ($subagentSettingsPath) {
+            [void]$cliArgs.Add('--settings')
+            [void]$cliArgs.Add($subagentSettingsPath)
         }
 
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -1310,14 +1338,13 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             $psi.Environment.Remove($pKey) | Out-Null
         }
         $psi.Environment['CLAUDE_CONFIG_DIR'] = $slotDir
-        $normalizedSlotProxy = Normalize-HttpProxyUri $effectiveSlotProxy
         if ($normalizedSlotProxy) {
             foreach ($pKey in $proxyEnvKeys) {
                 $psi.Environment[$pKey] = $normalizedSlotProxy
             }
         }
         foreach ($npKey in @('NO_PROXY', 'no_proxy')) {
-            $psi.Environment[$npKey] = 'localhost,127.0.0.1,::1'
+            $psi.Environment[$npKey] = $subagentFullNoProxy
         }
         $psi.Environment['DISABLE_TELEMETRY'] = '1'
         $psi.Environment['DISABLE_ERROR_REPORTING'] = '1'
@@ -1477,6 +1504,9 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $finalParsedIsError = [bool]$parsedOut.IsError -or $attemptRateLimited -or $attemptAuthError -or $attemptTransientStreamError
         $hasRunResult = $true
     } finally {
+        if ($subagentTempSettingsDir -and (Test-Path -LiteralPath $subagentTempSettingsDir -PathType Container)) {
+            Remove-Item -LiteralPath $subagentTempSettingsDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if ($acquiredId) {
             try {
                 $relPayload = @{ schema = 1; op = 'slot_release'; record_id = $acquiredId }

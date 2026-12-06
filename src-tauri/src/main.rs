@@ -349,6 +349,7 @@ fn main() {
             browser::lifecycle::browser_runtime_read,
             browser::lifecycle::browser_return_to_cli,
             browser::browser_save,
+            browser::browser_check_proxy_migration,
             browser::browser_launch,
             browser::browser_quit,
             browser::browser_clear,

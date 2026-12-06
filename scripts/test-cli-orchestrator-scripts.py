@@ -1153,16 +1153,25 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
 
                 c_call = tr["claude_calls"][0]
                 self.assertEqual(
-                    c_call["argv"],
+                    c_call["argv"][:-2],
                     ["-p", "Audit files", "--output-format", "json", "--tools", "Read,Grep,Glob", "--model", "sonnet", "--effort", "high"],
                 )
+                self.assertEqual(c_call["argv"][-2], "--settings")
+                sub_settings_path = Path(c_call["argv"][-1])
+                self.assertFalse(sub_settings_path.exists(), "subagent ephemeral settings temp file must be cleaned up")
+                sub_snap_env = (c_call.get("ephemeral_settings") or {}).get("env") or {}
+                for pk in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy"):
+                    self.assertEqual(sub_snap_env.get(pk), "http://127.0.0.1:7899")
+                expected_no_proxy = "localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+                self.assertEqual(sub_snap_env.get("NO_PROXY"), expected_no_proxy)
+                self.assertEqual(sub_snap_env.get("no_proxy"), expected_no_proxy)
                 c_env = c_call["env"]
                 self.assertEqual(os.path.normcase(c_env["CLAUDE_CONFIG_DIR"]), os.path.normcase(str(slot_dir)))
                 self.assertEqual(c_env["HTTP_PROXY"], "http://127.0.0.1:7899")
                 self.assertEqual(c_env["HTTPS_PROXY"], "http://127.0.0.1:7899")
                 self.assertEqual(c_env["ALL_PROXY"], "http://127.0.0.1:7899")
                 self.assertEqual(c_env["GRPC_PROXY"], "http://127.0.0.1:7899")
-                self.assertEqual(c_env["NO_PROXY"], "localhost,127.0.0.1,::1")
+                self.assertEqual(c_env["NO_PROXY"], expected_no_proxy)
                 self.assertEqual(c_env["DISABLE_TELEMETRY"], "1")
                 self.assertEqual(c_env["DISABLE_ERROR_REPORTING"], "1")
                 self.assertEqual(c_env["DO_NOT_TRACK"], "1")
@@ -1380,21 +1389,24 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             self.assertNotIn("CL-SLOT-TRACE", res.stdout)
             self.assertNotIn("MultiSlot", res.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
-            self.assertEqual(tr["claude_calls"][0]["argv"], ["-p", "--output-format", "json", "--resume", "sess-prev-77"])
+            self.assertEqual(tr["claude_calls"][0]["argv"][:-2], ["-p", "--output-format", "json", "--resume", "sess-prev-77"])
+            self.assertEqual(tr["claude_calls"][0]["argv"][-2], "--settings")
             self.assertEqual(tr["claude_calls"][0]["stdin"], "Line one\nLine two")
 
             # 3. Leading-dash -Prompt routed safely via stdin instead of argv
             res_dash = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "--model should-not-be-parsed-as-flag"], env, work)
             self.assertEqual(res_dash.returncode, 0, res_dash.stderr + "\n" + res_dash.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
-            self.assertEqual(tr["claude_calls"][1]["argv"], ["-p", "--output-format", "json"])
+            self.assertEqual(tr["claude_calls"][1]["argv"][:-2], ["-p", "--output-format", "json"])
+            self.assertEqual(tr["claude_calls"][1]["argv"][-2], "--settings")
             self.assertEqual(tr["claude_calls"][1]["stdin"], "--model should-not-be-parsed-as-flag")
 
             # 4. Piped stdin prompt with no -Prompt / -PromptFile
             res_pipe = _run_ps(ps_exe, SUBAGENT_PS1, ["-ReadOnly"], env, work, stdin_data="Piped task from stdin\n")
             self.assertEqual(res_pipe.returncode, 0, res_pipe.stderr + "\n" + res_pipe.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
-            self.assertEqual(tr["claude_calls"][2]["argv"], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob"])
+            self.assertEqual(tr["claude_calls"][2]["argv"][:-2], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob"])
+            self.assertEqual(tr["claude_calls"][2]["argv"][-2], "--settings")
             self.assertEqual(tr["claude_calls"][2]["stdin"], "Piped task from stdin\n")
 
     def test_fail_closed_local_proxy_preflight_in_relay_and_subagent(self):
@@ -1486,8 +1498,14 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 tr_ok = json.loads(trace_file.read_text(encoding="utf-8"))
                 r_env = tr_ok["claude_calls"][0]["env"]
                 self.assertEqual(r_env["HTTPS_PROXY"], f"http://127.0.0.1:{live_port}")
-                self.assertEqual(r_env["NO_PROXY"], "localhost,127.0.0.1,::1")
+                self.assertEqual(
+                    r_env["NO_PROXY"],
+                    "localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+                )
                 self.assertEqual(r_env["DISABLE_TELEMETRY"], "1")
+                snap_env = (tr_ok["claude_calls"][0].get("ephemeral_settings") or {}).get("env") or {}
+                for pk in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy"):
+                    self.assertEqual(snap_env.get(pk), f"http://127.0.0.1:{live_port}")
                 self.assertIsNone(r_env["ANTHROPIC_API_KEY"])
                 self.assertIsNone(r_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"])
             finally:
@@ -5215,6 +5233,325 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 self.assertFalse(trig.exists(), f"{mode} healthy Chinese Stop falsely wrote trigger.json")
                 self.assertTrue(te.exists(), f"{mode} healthy Chinese Stop did not write turn_end.json")
                 te.unlink()
+
+    def test_p0_2_ephemeral_settings_proxy_pinning_switch_rewrite_and_user_settings_guard(self):
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        assert ps_exe
+        expected_no_proxy = "localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, work = root / "home", root / "work"
+            appdata = root / "appdata"
+            app_dir = appdata / "ai.local.claude-local"
+            for d in (home / ".claude", work, app_dir):
+                d.mkdir(parents=True)
+
+            sock_a = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock_b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock_a.bind(("127.0.0.1", 0))
+            sock_b.bind(("127.0.0.1", 0))
+            sock_a.listen(4)
+            sock_b.listen(4)
+            port_a = sock_a.getsockname()[1]
+            port_b = sock_b.getsockname()[1]
+            proxy_a = f"http://127.0.0.1:{port_a}"
+            proxy_b = f"http://127.0.0.1:{port_b}"
+            try:
+                (home / ".claude" / "settings.json").write_text(
+                    json.dumps({"env": {"HTTPS_PROXY": proxy_a, "HTTP_PROXY": proxy_a}}),
+                    encoding="utf-8",
+                )
+                slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
+                rate_jsonl = json.dumps({
+                    "type": "assistant",
+                    "isApiErrorMessage": True,
+                    "error": "rate_limit",
+                    "message": {"content": "You've hit your limit"},
+                }) + "\n"
+                slot_proxies_map = {"a" * 32: proxy_a, "b" * 32: proxy_b}
+                (app_dir / "smart_relay_v1.json").write_text(
+                    json.dumps({"slotProxies": slot_proxies_map}),
+                    encoding="utf-8",
+                )
+                # 1. Interactive relay switches from Acct-A (port_a) to Acct-B (port_b): ephemeral-settings.json MUST rewrite env proxy to port_b!
+                scenario = {
+                    "orchestrate": {
+                        "status": [
+                            {
+                                "ok": True,
+                                "cli_running": False,
+                                "should_relay_now": False,
+                                "active": "a" * 32,
+                                "current_id": "a" * 32,
+                                "current_name": "Acct-A",
+                                "standby_names": ["Acct-B"],
+                                "config": {"autoContinueOnRelay": True, "relayThresholdPct": 95, "slotProxies": slot_proxies_map},
+                            },
+                            {
+                                "ok": True,
+                                "cli_running": False,
+                                "should_relay_now": False,
+                                "active": "b" * 32,
+                                "current_id": "b" * 32,
+                                "current_name": "Acct-B",
+                                "standby_names": ["Acct-A"],
+                                "config": {"autoContinueOnRelay": True, "relayThresholdPct": 95, "slotProxies": slot_proxies_map},
+                            },
+                        ],
+                        "relay_switch": [
+                            {
+                                "ok": True,
+                                "switched": True,
+                                "from_record_id": "a" * 32,
+                                "from_name": "Acct-A",
+                                "target_id": "b" * 32,
+                                "target_name": "Acct-B",
+                                "reason": "rate_limited",
+                            }
+                        ],
+                    },
+                    "claude_runs": [
+                        {
+                            "exit_code": 1,
+                            "stderr": "HTTP 429 rate_limit_error",
+                            "write_files": {f".claude/projects/{slug}/sess-port-switch-1.jsonl": rate_jsonl},
+                        },
+                        {"exit_code": 0, "stdout": "switched ok"},
+                    ],
+                }
+                cl_shim, claude_shim, trace_file, _ = _write_mock_shims(root, scenario)
+                base_env = _mock_env(
+                    home,
+                    cl_shim,
+                    claude_shim,
+                    APPDATA=str(appdata),
+                    CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT="0",
+                    CLAUDE_LOCAL_RELAY_BREATHER_SEC="0",
+                )
+                res = _run_ps(ps_exe, RELAY_PS1, ["-AutoContinue"], base_env, work)
+                self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+                tr = json.loads(trace_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(tr["claude_calls"]), 2)
+                snap0 = (tr["claude_calls"][0].get("ephemeral_settings") or {}).get("env") or {}
+                snap1 = (tr["claude_calls"][1].get("ephemeral_settings") or {}).get("env") or {}
+                for pk in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy"):
+                    self.assertEqual(snap0.get(pk), proxy_a)
+                    self.assertEqual(snap1.get(pk), proxy_b)
+                self.assertEqual(snap0.get("NO_PROXY"), expected_no_proxy)
+                self.assertEqual(snap1.get("no_proxy"), expected_no_proxy)
+
+                # 2. User --settings merge (safe non-conflicting setting preserved alongside locked proxy env)
+                d2 = root / "user_merge"
+                d2.mkdir()
+                cl_shim2, claude_shim2, trace_file2, _ = _write_mock_shims(d2, {
+                    "orchestrate": {
+                        "status": {
+                            "ok": True,
+                            "cli_running": False,
+                            "should_relay_now": False,
+                            "active": "a" * 32,
+                            "config": {"autoContinueOnRelay": False, "slotProxies": slot_proxies_map},
+                        }
+                    },
+                    "claude_runs": [{"exit_code": 0, "stdout": "merged ok"}],
+                })
+                env2 = _mock_env(
+                    home,
+                    cl_shim2,
+                    claude_shim2,
+                    APPDATA=str(appdata),
+                    CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT="0",
+                    CLAUDE_LOCAL_RELAY_BREATHER_SEC="0",
+                )
+                safe_user_settings = root / "user-safe-settings.json"
+                safe_user_settings.write_text(json.dumps({"model": "sonnet", "env": {"CUSTOM_FLAG": "yes"}}), encoding="utf-8")
+                res_merge = _run_ps(ps_exe, RELAY_PS1, ["-p", "ping", "--settings", str(safe_user_settings)], env2, work)
+                self.assertEqual(res_merge.returncode, 0, res_merge.stderr + "\n" + res_merge.stdout)
+                tr_m = json.loads(trace_file2.read_text(encoding="utf-8"))
+                snap_m = tr_m["claude_calls"][0].get("ephemeral_settings") or {}
+                self.assertEqual(snap_m.get("model"), "sonnet")
+                self.assertEqual((snap_m.get("env") or {}).get("CUSTOM_FLAG"), "yes")
+                self.assertEqual((snap_m.get("env") or {}).get("HTTPS_PROXY"), proxy_a)
+                self.assertEqual((snap_m.get("env") or {}).get("https_proxy"), proxy_a)
+
+                # 3. User --settings conflicting proxy fails closed before invoking claude
+                conflict_settings = root / "user-conflict-settings.json"
+                conflict_settings.write_text(json.dumps({"env": {"HTTPS_PROXY": proxy_b}}), encoding="utf-8")
+                trace_file2.write_text(json.dumps({"orchestrate_calls": [], "claude_calls": []}), encoding="utf-8")
+                res_conflict = _run_ps(ps_exe, RELAY_PS1, ["-p", "ping", "--settings", str(conflict_settings)], env2, work)
+                self.assertNotEqual(res_conflict.returncode, 0)
+                self.assertIn("conflicts with active slot proxy", res_conflict.stderr + res_conflict.stdout)
+                tr_c = json.loads(trace_file2.read_text(encoding="utf-8"))
+                self.assertEqual(len(tr_c["claude_calls"]), 0)
+            finally:
+                sock_a.close()
+                sock_b.close()
+
+    def test_p0_2_dual_case_user_settings_and_proxied_to_unproxied_switch_across_ps51_and_pwsh7(self):
+        shells = [s for s in (shutil.which("powershell.exe"), shutil.which("pwsh")) if s]
+        self.assertTrue(shells, "at least one PowerShell engine must exist")
+        for ps_exe in shells:
+            with self.subTest(shell=Path(ps_exe).name), tempfile.TemporaryDirectory(prefix="cl-p02-edge-") as tmp:
+                root = Path(tmp)
+                home, work = root / "home", root / "work"
+                appdata = root / "appdata"
+                app_dir = appdata / "ai.local.claude-local"
+                for d in (home / ".claude", work, app_dir):
+                    d.mkdir(parents=True)
+
+                sock_a = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock_a.bind(("127.0.0.1", 0))
+                sock_a.listen(4)
+                port_a = sock_a.getsockname()[1]
+                proxy_a = f"http://127.0.0.1:{port_a}"
+                try:
+                    # 1. Dual-case proxy keys + mixed-case No_Proxy with safe custom token in user --settings
+                    #    MUST NOT crash on PS 5.1 or pwsh 7, MUST preserve corp.internal, and MUST strip mixed-case duplicates.
+                    (home / ".claude" / "settings.json").write_text(
+                        json.dumps({"env": {"HTTPS_PROXY": proxy_a}}),
+                        encoding="utf-8",
+                    )
+                    slot_proxies_a_only = {"a" * 32: proxy_a}
+                    (app_dir / "smart_relay_v1.json").write_text(
+                        json.dumps({"slotProxies": slot_proxies_a_only}),
+                        encoding="utf-8",
+                    )
+                    d1 = root / "dual_case"
+                    d1.mkdir()
+                    cl_s1, claude_s1, trace1, _ = _write_mock_shims(d1, {
+                        "orchestrate": {
+                            "status": {
+                                "ok": True,
+                                "cli_running": False,
+                                "should_relay_now": False,
+                                "active": "a" * 32,
+                                "config": {"autoContinueOnRelay": False, "slotProxies": slot_proxies_a_only},
+                            }
+                        },
+                        "claude_runs": [{"exit_code": 0, "stdout": "dual case ok"}],
+                    })
+                    env1 = _mock_env(
+                        home,
+                        cl_s1,
+                        claude_s1,
+                        APPDATA=str(appdata),
+                        CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT="0",
+                        CLAUDE_LOCAL_RELAY_BREATHER_SEC="0",
+                    )
+                    dual_user_settings = root / "dual-case-settings.json"
+                    dual_user_settings.write_text(
+                        '{\n'
+                        '  "model": "sonnet",\n'
+                        '  "env": {\n'
+                        f'    "HTTP_PROXY": "{proxy_a}",\n'
+                        f'    "http_proxy": "{proxy_a}",\n'
+                        f'    "Http_Proxy": "{proxy_a}",\n'
+                        '    "No_Proxy": "localhost,corp.internal,127.0.0.1"\n'
+                        '  }\n'
+                        '}\n',
+                        encoding="utf-8",
+                    )
+                    res1 = _run_ps(ps_exe, RELAY_PS1, ["-p", "ping", "--settings", str(dual_user_settings)], env1, work)
+                    self.assertEqual(res1.returncode, 0, res1.stderr + "\n" + res1.stdout)
+                    tr1 = json.loads(trace1.read_text(encoding="utf-8"))
+                    snap1 = tr1["claude_calls"][0].get("ephemeral_settings") or {}
+                    env_snap1 = snap1.get("env") or {}
+                    self.assertEqual(snap1.get("model"), "sonnet")
+                    self.assertEqual(env_snap1.get("HTTPS_PROXY"), proxy_a)
+                    self.assertEqual(env_snap1.get("https_proxy"), proxy_a)
+                    self.assertNotIn("Http_Proxy", env_snap1)
+                    self.assertNotIn("No_Proxy", env_snap1)
+                    self.assertIn("corp.internal", env_snap1.get("NO_PROXY", ""))
+                    self.assertIn("192.168.0.0/16", env_snap1.get("NO_PROXY", ""))
+                    self.assertEqual(env_snap1.get("NO_PROXY"), env_snap1.get("no_proxy"))
+
+                    # 2. Proxied Slot A -> Unproxied/TUN Slot B switch in -p mode with user --settings:
+                    #    Turn 1 uses merged ephemeral-settings.json pinned to proxy_a;
+                    #    Turn 2 drops stale ephemeral-settings.json, restores user --settings, and passes NO proxy_a!
+                    slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
+                    rate_jsonl = json.dumps({
+                        "type": "assistant",
+                        "isApiErrorMessage": True,
+                        "error": "rate_limit",
+                        "message": {"content": "You've hit your limit"},
+                    }) + "\n"
+                    plain_user_settings = root / "plain-user-settings.json"
+                    plain_user_settings.write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+                    d2 = root / "proxied_to_tun"
+                    d2.mkdir()
+                    cl_s2, claude_s2, trace2, _ = _write_mock_shims(d2, {
+                        "orchestrate": {
+                            "status": [
+                                {
+                                    "ok": True,
+                                    "cli_running": False,
+                                    "should_relay_now": False,
+                                    "active": "a" * 32,
+                                    "current_id": "a" * 32,
+                                    "current_name": "Acct-A",
+                                    "standby_names": ["Acct-B"],
+                                    "config": {"autoContinueOnRelay": True, "relayThresholdPct": 95, "slotProxies": slot_proxies_a_only},
+                                },
+                                {
+                                    "ok": True,
+                                    "cli_running": False,
+                                    "should_relay_now": False,
+                                    "active": "b" * 32,
+                                    "current_id": "b" * 32,
+                                    "current_name": "Acct-B",
+                                    "standby_names": ["Acct-A"],
+                                    "config": {"autoContinueOnRelay": True, "relayThresholdPct": 95, "slotProxies": slot_proxies_a_only},
+                                },
+                            ],
+                            "relay_switch": [
+                                {
+                                    "ok": True,
+                                    "switched": True,
+                                    "from_record_id": "a" * 32,
+                                    "from_name": "Acct-A",
+                                    "target_id": "b" * 32,
+                                    "target_name": "Acct-B",
+                                    "reason": "rate_limited",
+                                }
+                            ],
+                        },
+                        "claude_runs": [
+                            {
+                                "exit_code": 1,
+                                "stderr": "HTTP 429 rate_limit_error",
+                                "write_files": {
+                                    f".claude/projects/{slug}/sess-tun-switch-1.jsonl": rate_jsonl,
+                                    ".claude/settings.json": "{}",
+                                },
+                            },
+                            {"exit_code": 0, "stdout": "switched to tun ok"},
+                        ],
+                    })
+                    env2 = _mock_env(
+                        home,
+                        cl_s2,
+                        claude_s2,
+                        APPDATA=str(appdata),
+                        CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT="0",
+                        CLAUDE_LOCAL_ALLOW_DIRECT="1",
+                        CLAUDE_LOCAL_RELAY_BREATHER_SEC="0",
+                    )
+                    for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY", "http_proxy", "https_proxy", "all_proxy", "grpc_proxy"):
+                        env2.pop(pk, None)
+                    res2 = _run_ps(ps_exe, RELAY_PS1, ["-AutoContinue", "-p", "ping", "--settings", str(plain_user_settings)], env2, work)
+                    self.assertEqual(res2.returncode, 0, res2.stderr + "\n" + res2.stdout)
+                    tr2 = json.loads(trace2.read_text(encoding="utf-8"))
+                    self.assertEqual(len(tr2["claude_calls"]), 2)
+                    call0, call1 = tr2["claude_calls"][0], tr2["claude_calls"][1]
+                    self.assertEqual(((call0.get("ephemeral_settings") or {}).get("env") or {}).get("HTTPS_PROXY"), proxy_a)
+                    for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY", "http_proxy", "https_proxy", "all_proxy", "grpc_proxy"):
+                        self.assertFalse((call1.get("env") or {}).get(pk), f"stale {pk} leaked into unproxied turn 2")
+                    self.assertIn(str(plain_user_settings), call1.get("argv") or [])
+                    snap2 = call1.get("ephemeral_settings") or {}
+                    self.assertEqual(snap2.get("model"), "sonnet")
+                    self.assertNotIn("HTTPS_PROXY", snap2.get("env") or {})
+                finally:
+                    sock_a.close()
 
 
 if __name__ == "__main__":

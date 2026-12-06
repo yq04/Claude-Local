@@ -1,5 +1,5 @@
 // [INPUT]: 本机指纹引擎（优先 /Applications/Claude-Local Browser.app，回退 ~/Applications）、本地版浏览器包标识、配置/资料边界、真实浏览器观测、宿主界面语言与共享操作日志。
-// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`quota_bridge_revision`/`forbid_quota_bridge`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称防乒乓+OAuth零扩展隔离 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
+// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`quota_bridge_revision`/`forbid_quota_bridge`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称防乒乓+OAuth零扩展隔离 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、代理迁移守卫（`ProxyMigrationAssessment` / `evaluate_proxy_migration_guard` / `browser_check_proxy_migration` / `browser_save` 确认门禁与出口基线持久化）、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
 // [POS]: 独立浏览器模块的唯一编排入口；改变资料前必须退出浏览器；不自行改系统默认浏览器，只发起系统确认。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
@@ -10,7 +10,7 @@ pub(crate) mod network;
 #[cfg(target_os = "windows")]
 mod oauth_route;
 mod profile;
-mod workspaces;
+pub(crate) mod workspaces;
 use launch::{launch_locked, launch_with_urls_locked};
 pub(crate) use workspaces::bound_slot_browser_proxies;
 pub(crate) use workspaces::delete_saved;
@@ -461,6 +461,7 @@ pub struct Context {
     ui_language: String,
     exit_services: &'static [&'static str],
     exit_classification_service: Option<&'static str>,
+    exit_purity_path: Option<&'static str>,
     region: Option<&'static crate::regions::Region>,
     config: Config,
     machine: Machine,
@@ -776,6 +777,7 @@ fn open_session(
         ui_language: crate::ui_language::ui_language_read(app.clone()),
         exit_services: &network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
+        exit_purity_path: Some("purity"),
         region: config.region(machine),
         config: config.clone(),
         machine: machine.clone(),
@@ -1088,8 +1090,212 @@ pub async fn browser_read(app: tauri::AppHandle) -> Result<Snapshot, String> {
     })
     .await
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyMigrationAssessment {
+    pub proxy_changed: bool,
+    pub requires_confirmation: bool,
+    pub reasons: Vec<String>,
+    pub previous_baseline: Option<network::ExitBaseline>,
+    pub target_exit: Option<network::Exit>,
+    pub probe_error: Option<String>,
+}
+
+pub fn evaluate_proxy_migration_guard(
+    previous: Option<&network::ExitBaseline>,
+    next: &network::Exit,
+) -> ProxyMigrationAssessment {
+    let mut reasons: Vec<String> = Vec::new();
+    if next.is_broadcast == Some(true) {
+        reasons.push("exit_broadcast".into());
+    }
+    if next.is_residential == Some(false) {
+        reasons.push("exit_non_residential".into());
+    }
+    if next.subnet_proxy_count.is_some_and(|n| n > 0) {
+        reasons.push("exit_dirty_subnet".into());
+    }
+    if network::has_rir_geo_conflict(&next.country, next.rir.as_deref()) {
+        reasons.push("exit_rir_conflict".into());
+    }
+    if network::is_hard_datacenter_exit(next) {
+        reasons.push("exit_hosting".into());
+    }
+    if let Some(prev) = previous {
+        let next_country = next.country.trim().to_ascii_uppercase();
+        if let Some(prev_country) = prev
+            .country
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !next_country.is_empty() && !next_country.eq_ignore_ascii_case(prev_country) {
+                reasons.push("cross_country".into());
+            }
+        }
+        let prev_asn = network::parse_asn_number(prev.asn.as_deref());
+        let next_asn = network::parse_asn_number(next.asn.as_deref())
+            .or_else(|| network::parse_asn_number(Some(&next.isp)));
+        if let (Some(p), Some(n)) = (prev_asn, next_asn) {
+            if p != n {
+                reasons.push("cross_asn".into());
+            }
+        }
+        let next_city = next.city.trim();
+        if let Some(prev_city) = prev
+            .city
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !next_city.is_empty() && !next_city.eq_ignore_ascii_case(prev_city) {
+                reasons.push("cross_city".into());
+            }
+        }
+    }
+    ProxyMigrationAssessment {
+        proxy_changed: true,
+        requires_confirmation: !reasons.is_empty(),
+        reasons,
+        previous_baseline: previous.cloned(),
+        target_exit: Some(next.clone()),
+        probe_error: None,
+    }
+}
+
 #[tauri::command]
-pub async fn browser_save(app: tauri::AppHandle, config: Config) -> Result<Snapshot, String> {
+pub async fn browser_check_proxy_migration(
+    app: tauri::AppHandle,
+    proxy: String,
+) -> Result<ProxyMigrationAssessment, String> {
+    let trimmed_proxy = proxy.trim().to_string();
+    config::proxy(&trimmed_proxy)?;
+    let prep_app = app.clone();
+    let (current_proxy, previous_baseline, system_proxy) = run(move || {
+        let state = prep_app.state::<Browser>();
+        let _guard = state.gate.lock().unwrap();
+        let root_dir = root(&prep_app)?;
+        let scope = workspaces::scope(&root_dir)?;
+        let current = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
+        let prev_base = workspaces::load_slot_exit_baseline(&root_dir, &scope);
+        let sys_proxy = config::machine()
+            .map(|m| m.system_proxy)
+            .unwrap_or_default();
+        Ok((current, prev_base, sys_proxy))
+    })
+    .await?;
+
+    if current_proxy.trim() == trimmed_proxy {
+        return Ok(ProxyMigrationAssessment {
+            proxy_changed: false,
+            requires_confirmation: false,
+            reasons: Vec::new(),
+            previous_baseline,
+            target_exit: None,
+            probe_error: None,
+        });
+    }
+
+    let effective_proxy = if trimmed_proxy.is_empty() {
+        system_proxy
+    } else {
+        trimmed_proxy
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        network::probe(&effective_proxy),
+    )
+    .await
+    {
+        Ok(Ok(exit)) => Ok(evaluate_proxy_migration_guard(
+            previous_baseline.as_ref(),
+            &exit,
+        )),
+        Ok(Err(err)) => Ok(ProxyMigrationAssessment {
+            proxy_changed: true,
+            requires_confirmation: previous_baseline.is_some(),
+            reasons: if previous_baseline.is_some() {
+                vec!["probe_unreachable".into()]
+            } else {
+                Vec::new()
+            },
+            previous_baseline,
+            target_exit: None,
+            probe_error: Some(err),
+        }),
+        Err(_) => Ok(ProxyMigrationAssessment {
+            proxy_changed: true,
+            requires_confirmation: previous_baseline.is_some(),
+            reasons: if previous_baseline.is_some() {
+                vec!["probe_unreachable".into()]
+            } else {
+                Vec::new()
+            },
+            previous_baseline,
+            target_exit: None,
+            probe_error: Some("代理出口探测超时。".into()),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn browser_save(
+    app: tauri::AppHandle,
+    config: Config,
+    confirm_migration: Option<bool>,
+) -> Result<Snapshot, String> {
+    let confirmed = confirm_migration == Some(true);
+    let prep_app = app.clone();
+    let cfg_check = config.clone();
+    let (initial_slot, initial_prev_proxy, proxy_changed, previous_baseline, effective_target_proxy) =
+        run(move || {
+            let state = prep_app.state::<Browser>();
+            let _guard = state.gate.lock().unwrap();
+            let root_dir = root(&prep_app)?;
+            workspaces::ready(&root_dir)?;
+            let slot_id = workspaces::database(&root_dir)?.browser_slot()?;
+            let scope = workspaces::slot_path(&root_dir, &slot_id)?;
+            if profile::running(&scope.join("profile"))? {
+                return Err("先退出浏览器，再保存指纹设置。".into());
+            }
+            let machine = config::machine()?;
+            cfg_check.validate(&machine)?;
+            let prev_proxy = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
+            let changed = prev_proxy.trim() != cfg_check.proxy.trim();
+            let prev_base = workspaces::load_slot_exit_baseline(&root_dir, &scope);
+            let eff = if cfg_check.proxy.trim().is_empty() {
+                machine.system_proxy
+            } else {
+                cfg_check.proxy.trim().to_string()
+            };
+            Ok((slot_id, prev_proxy, changed, prev_base, eff))
+        })
+        .await?;
+
+    let probed_exit = if proxy_changed {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            network::probe(&effective_target_proxy),
+        )
+        .await
+        {
+            Ok(Ok(exit)) => Some(exit),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if proxy_changed && !confirmed {
+        if let Some(ref exit) = probed_exit {
+            let assessment = evaluate_proxy_migration_guard(previous_baseline.as_ref(), exit);
+            if assessment.requires_confirmation {
+                return Err("browser.error.proxyMigrationConfirmRequired".into());
+            }
+        } else if previous_baseline.is_some() {
+            return Err("browser.error.proxyMigrationConfirmRequired".into());
+        }
+    }
+
     run(move || {
         let state = app.state::<Browser>();
         state.with_slot_then_gate(
@@ -1097,9 +1303,16 @@ pub async fn browser_save(app: tauri::AppHandle, config: Config) -> Result<Snaps
             |slot| {
                 let root = root(&app)?;
                 workspaces::ready(&root)?;
-                let scope = workspaces::scope(&root)?;
+                if slot != initial_slot {
+                    return Err("浏览器身份或代理配置已变化，请重试。".into());
+                }
+                let scope = workspaces::slot_path(&root, slot)?;
                 if profile::running(&scope.join("profile"))? {
                     return Err("先退出浏览器，再保存指纹设置。".into());
+                }
+                let current_proxy = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
+                if current_proxy.trim() != initial_prev_proxy.trim() {
+                    return Err("浏览器身份或代理配置已变化，请重试。".into());
                 }
                 config.validate(&config::machine()?)?;
                 config::save(&scope, &config)?;
@@ -1108,6 +1321,22 @@ pub async fn browser_save(app: tauri::AppHandle, config: Config) -> Result<Snaps
                     &scope,
                     config.proxy.trim().is_empty(),
                 )?;
+                if proxy_changed {
+                    if let Some(ref exit) = probed_exit {
+                        if !crate::regions::is_unsupported_exit_country(&exit.country) {
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(1);
+                            let baseline = network::ExitBaseline::from_exit(exit, now_secs);
+                            let _ = workspaces::save_slot_exit_baseline(&root, &scope, &baseline);
+                        } else if confirmed {
+                            let _ = workspaces::clear_slot_exit_baseline(&root, &scope);
+                        }
+                    } else if confirmed {
+                        let _ = workspaces::clear_slot_exit_baseline(&root, &scope);
+                    }
+                }
                 config::invalidate_exit_country_cache(None);
                 state.last_observations.lock().unwrap().remove(slot);
                 refresh_launch_args_inner(&app, false)?;
