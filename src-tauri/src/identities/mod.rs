@@ -1,5 +1,5 @@
 // [INPUT]: SQLite 身份目录、加密压缩保险库、Cleaner 全局事务门与显式身份写入代次、Tauri 进度通道、SmartRelay 配置与 cli-slots 运行会话。
-// [OUTPUT]: 有界归档加载、单次解析共享额度账本的身份/网页摘要（含 Ultra/Team/Enterprise 套餐消歧）、轻量实时会话快照（identities_live_sessions，分离主配置 sessions、子代理 slot_sessions、纯后台守护态 background_only 与后台待接管作业 active_adopt_jobs）、防封交接检查点（handoff 子模块与 identities_latest_handoff / identities_dismiss_handoff 命令）、一键无残留恢复接线（recover_clean 与句柄排空等待）、浏览器独立养号卡及受控转正、绑定浏览器槽位代理快照（slot_browser_proxies）与按账号单向同步代理命令（identities_sync_browser_proxy）、手动订阅到期管理命令、原生 SmartRelay 接力与子代理隔离槽位编排（orchestrator）、轻量usage身份观察登记与唯一进程级唤醒owner。
+// [OUTPUT]: 有界归档加载、单次解析共享额度账本的身份/网页摘要（含 Ultra/Team/Enterprise 套餐消歧）、轻量实时会话快照（identities_live_sessions，分离主配置 sessions、子代理 slot_sessions、纯后台守护态 background_only 与后台待接管作业 active_adopt_jobs）、防封交接检查点（handoff 子模块与 identities_latest_handoff / identities_dismiss_handoff 命令）、一键无残留恢复接线（recover_clean 与句柄排空等待）、浏览器独立养号卡及受控转正、全局代理基线只读投影（effective_global_proxy / effective_global_proxy_with_db）、绑定浏览器槽位代理快照（slot_browser_proxies）、按账号同步浏览器代理（identities_sync_browser_proxy）与活跃正式身份代理即时对齐命令（identities_apply_active_slot_proxy）、手动订阅到期管理命令、原生 SmartRelay 接力与子代理隔离槽位编排（orchestrator）、轻量usage身份观察登记与唯一进程级唤醒owner。
 // [POS]: GUI 身份管理与原生多路编排入口；在线子模块仅允许固定额度端点和白名单回执，不提供凭据读取或任意文件/网络接口。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 mod archive;
@@ -20,10 +20,12 @@ pub(crate) mod online;
 #[cfg(test)]
 mod optimization_tests;
 pub(crate) mod orchestrator;
+#[cfg_attr(test, allow(unused_imports))]
 pub(crate) use orchestrator::config::read_claude_dir_http_proxy;
 pub(crate) mod private;
 pub(crate) mod profile;
 mod store;
+pub(crate) use store::{effective_global_proxy, effective_global_proxy_with_db};
 pub(crate) mod subscription;
 #[cfg(test)]
 mod tests;
@@ -645,6 +647,30 @@ pub async fn identities_sync_browser_proxy(
     })
     .await
     .map_err(|_| "浏览器代理同步被中断，请刷新。".to_string())
+    .and_then(|r| r);
+    cleaner.leave();
+    result
+}
+
+#[tauri::command]
+pub async fn identities_apply_active_slot_proxy(app: tauri::AppHandle) -> Result<State, String> {
+    let cleaner = app.state::<crate::cleaner::Cleaner>();
+    cleaner.enter()?;
+    cleaner.begin_identity_change();
+    let worker = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let app_dir = worker
+            .path()
+            .app_data_dir()
+            .map_err(|_| "身份保险库无法定位。".to_string())?;
+        let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+        let root = crate::cleaner::identity::root()?;
+        let mut store = store::Store::open(&app_dir.join("identity-vault"), &root)?;
+        store.apply_active_slot_proxy()?;
+        state(&worker)
+    })
+    .await
+    .map_err(|_| "代理生效到 CLI 被中断，请刷新。".to_string())
     .and_then(|r| r);
     cleaner.leave();
     result

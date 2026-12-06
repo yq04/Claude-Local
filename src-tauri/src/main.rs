@@ -312,6 +312,7 @@ fn main() {
             identities::orchestrator::identities_release_cli_slot,
             identities::orchestrator::identities_launch_relay_cli,
             identities::identities_sync_browser_proxy,
+            identities::identities_apply_active_slot_proxy,
             browser::quota_bridge::identities_sync_subscription,
             identities::usage::usage_statistics_read,
             identities::usage::logs::usage_request_logs_read,

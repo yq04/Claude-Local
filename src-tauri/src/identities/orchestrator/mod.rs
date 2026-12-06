@@ -347,6 +347,7 @@ pub(crate) fn merge_config_preserving_runtime(
     incoming.cooldown_until_sec.remove("current");
     incoming.rotation_tick.remove("current");
     incoming.sunk_order.remove("current");
+    incoming.slot_proxies.remove("current");
     if disk_has_newer_rotations {
         for (k, &disk_ts) in &disk.cooldown_until_sec {
             if k != "current" && disk_ts > now_sec {

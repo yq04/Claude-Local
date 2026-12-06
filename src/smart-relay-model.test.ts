@@ -9,10 +9,12 @@ import {
   RELAY_HANDOFF_MODES,
   RELAY_SPENT_THRESHOLDS,
   RELAY_STRATEGIES,
+  browserProxyToSlotHttpProxy,
   buildSubagentMarkdownTemplate,
   canSyncNativeSmartRelay,
   clearAccountCooldown,
   clearRelayLaunchDirs,
+  collectBrowserProxyLockCandidates,
   computeDynamicSwitchMarginPct,
   computeResetCardExpiryUrgency,
   computeWindowBurnEta,
@@ -22,6 +24,7 @@ import {
   extractResetCardInfo,
   findSameExitClusterWarning,
   flushNativeSmartRelaySync,
+  formatCompactProxyEndpoint,
   formatLaunchDirChip,
   formatRelayCliModelEffortArgs,
   formatTruthfulPercent,
@@ -31,6 +34,7 @@ import {
   getSmartRelayConfig,
   hydrateSmartRelayConfig,
   isAccountInCooldown,
+  isLoopbackHttpProxy,
   isSlotBrowserProxyAligned,
   meetsDynamicSwitchMargin,
   normalizePlanSlug,
@@ -39,6 +43,7 @@ import {
   recordRelayLaunchDir,
   removeRelayLaunchDir,
   resetSmartRelayConfig,
+  resolveEffectiveSlotCliProxy,
   sanitizeRelayCliEffort,
   sanitizeRelayCliModel,
   sanitizeSmartRelayConfig,
@@ -1978,4 +1983,124 @@ test('HandoffSummary supports optional handoffReason when provided', () => {
     items: [],
   };
   expect(summary.handoffReason).toBe('rate_limited');
+});
+
+test('sanitizeSlotProxies strips temporary "current" key and keeps valid saved account proxies', () => {
+  const sanitized = sanitizeSmartRelayConfig({
+    slotProxies: {
+      current: 'http://127.0.0.1:7899',
+      ' current ': 'http://127.0.0.1:7901',
+      'acc-a': 'http://127.0.0.1:7901',
+    },
+  });
+  expect(sanitized.slotProxies).toEqual({'acc-a': 'http://127.0.0.1:7901'});
+});
+
+test('resolveEffectiveSlotCliProxy and findSameExitClusterWarning align with baseline cliDefaultProxy', () => {
+  // Active account A is pinned to :7901; unpinned accounts B/C/D carry stale :7901 summaries
+  // while global baseline cliDefaultProxy is :7899. Both helpers must resolve B/C/D onto :7899!
+  const slotProxies = {'acc-a': 'http://127.0.0.1:7901'};
+  const cliDefault = 'http://127.0.0.1:7899';
+  expect(resolveEffectiveSlotCliProxy('acc-a', 'http://127.0.0.1:7901', slotProxies, cliDefault)).toBe(
+    'http://127.0.0.1:7901',
+  );
+  expect(resolveEffectiveSlotCliProxy('acc-b', 'http://127.0.0.1:7901', slotProxies, cliDefault)).toBe(
+    'http://127.0.0.1:7899',
+  );
+  expect(resolveEffectiveSlotCliProxy('acc-b', 'http://127.0.0.1:7901', slotProxies, null)).toBe('');
+  expect(resolveEffectiveSlotCliProxy('acc-b', 'socks5://127.0.0.1:7902', {}, undefined)).toBe(
+    'http://127.0.0.1:7902',
+  );
+
+  const cluster = findSameExitClusterWarning(
+    [
+      {id: 'acc-a', isIncluded: true, proxy: 'http://127.0.0.1:7901'},
+      {id: 'acc-b', isIncluded: true, proxy: 'http://127.0.0.1:7901'},
+      {id: 'acc-c', isIncluded: true, proxy: 'http://127.0.0.1:7901'},
+      {id: 'acc-d', isIncluded: true, proxy: null},
+    ],
+    slotProxies,
+    cliDefault,
+  );
+  expect(cluster).toEqual({endpoint: ':7899', count: 3});
+});
+
+test('browserProxyToSlotHttpProxy and collectBrowserProxyLockCandidates safely convert loopback proxies', () => {
+  expect(browserProxyToSlotHttpProxy('socks5://127.0.0.1:7899')).toBe('http://127.0.0.1:7899');
+  expect(browserProxyToSlotHttpProxy('SOCKS5H://localhost:7901/')).toBe('http://127.0.0.1:7901');
+  expect(browserProxyToSlotHttpProxy('socks5://[::1]:7902')).toBe('http://127.0.0.1:7902');
+  expect(browserProxyToSlotHttpProxy('http://proxy.example.invalid:8080')).toBe('http://proxy.example.invalid:8080');
+  expect(browserProxyToSlotHttpProxy('')).toBe('');
+  expect(browserProxyToSlotHttpProxy('socks5://user:pass@127.0.0.1:7899')).toBe('');
+  expect(browserProxyToSlotHttpProxy('ftp://127.0.0.1:21')).toBe('');
+
+  expect(isLoopbackHttpProxy('http://127.0.0.1:7899')).toBe(true);
+  expect(isLoopbackHttpProxy('http://[::1]:7901')).toBe(true);
+  expect(isLoopbackHttpProxy('http://proxy.example.invalid:8080')).toBe(false);
+  expect(formatCompactProxyEndpoint('http://127.0.0.1:7901')).toBe(':7901');
+  expect(formatCompactProxyEndpoint('socks5://localhost:7899')).toBe(':7899');
+
+  const candidates = collectBrowserProxyLockCandidates(
+    ['current', 'acc-pinned', 'acc-loopback', 'acc-v6', 'acc-remote', 'acc-direct'],
+    {'acc-pinned': 'http://127.0.0.1:7899'},
+    {
+      'acc-pinned': {proxy: 'socks5://127.0.0.1:7899', running: false},
+      'acc-loopback': {proxy: 'socks5://127.0.0.1:7901', running: false},
+      'acc-v6': {proxy: 'socks5h://[::1]:7902', running: true},
+      'acc-remote': {proxy: 'socks5://proxy.example.invalid:1080', running: false},
+      'acc-direct': {proxy: '', running: false},
+    },
+  );
+  expect(candidates).toEqual([
+    {id: 'acc-loopback', httpProxy: 'http://127.0.0.1:7901'},
+    {id: 'acc-v6', httpProxy: 'http://127.0.0.1:7902'},
+  ]);
+});
+
+test('syncNativeSmartRelayConfigIfLive before noteRelayAccountSwitch preserves backend-written warming slotProxies', async () => {
+  resetSmartRelayConfig();
+  const prevWin = (globalThis as {window?: unknown}).window;
+  let diskConfig: Record<string, unknown> = {
+    ...defaultSmartRelayConfig,
+    enabled: true,
+    slotProxies: {'acc-promoted': 'http://127.0.0.1:7902'},
+  };
+  (globalThis as {window?: unknown}).window = {
+    localStorage: {getItem: () => null, setItem: () => {}, removeItem: () => {}},
+    __TAURI_INTERNALS__: {
+      metadata: {currentWindow: {label: 'main'}},
+      invoke: (cmd: string, args: unknown) => {
+        if (cmd === 'identities_orchestrator_state') {
+          return Promise.resolve({
+            schema: 1,
+            config_persisted: true,
+            cli_default_proxy: 'http://127.0.0.1:7899',
+            config: diskConfig,
+          });
+        }
+        if (cmd === 'identities_orchestrator_configure') {
+          diskConfig = {...((args as {config?: Record<string, unknown>})?.config ?? {})};
+          return Promise.resolve({
+            schema: 1,
+            config_persisted: true,
+            cli_default_proxy: 'http://127.0.0.1:7899',
+            config: diskConfig,
+          });
+        }
+        return Promise.resolve(null);
+      },
+    },
+  };
+  try {
+    // Hydrate backend-written warming slotProxies FIRST, then record the account switch.
+    await syncNativeSmartRelayConfigIfLive();
+    noteRelayAccountSwitch('acc-promoted', 'acc-old', NOW + 3600);
+    await flushNativeSmartRelaySync();
+    expect(getSmartRelayConfig().slotProxies).toEqual({'acc-promoted': 'http://127.0.0.1:7902'});
+    expect((diskConfig.slotProxies as Record<string, string>)['acc-promoted']).toBe('http://127.0.0.1:7902');
+  } finally {
+    if (prevWin === undefined) delete (globalThis as {window?: unknown}).window;
+    else (globalThis as {window?: unknown}).window = prevWin;
+    resetSmartRelayConfig();
+  }
 });

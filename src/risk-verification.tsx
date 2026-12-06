@@ -26,6 +26,7 @@ import {
   DEFAULT_DEDICATED_LISTENER_PORT,
   evaluateRiskChecks,
   compareProbeExits,
+  getDedicatedListenerPorts,
   isCliMcpBoundarySafe,
   isCliSecurityShieldOk,
   isCurrentRiskProbe,
@@ -155,8 +156,15 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
       if (!touched.current.lanIpTouched) {
         setLanIp(snap.system.lan_ipv4_candidates[0] ?? '');
       }
-      if (!touched.current.portTouched && snap.mihomo.dedicated_listener_port) {
-        setPortInput(String(snap.mihomo.dedicated_listener_port));
+      if (!touched.current.portTouched) {
+        const dedicatedPorts = getDedicatedListenerPorts(snap.mihomo);
+        const preferredPort =
+          snap.browser.proxy_local_port && dedicatedPorts.includes(snap.browser.proxy_local_port)
+            ? snap.browser.proxy_local_port
+            : dedicatedPorts[0];
+        if (preferredPort) {
+          setPortInput(String(preferredPort));
+        }
       }
       if (!touched.current.modeTouched) {
         const shouldStandalone =

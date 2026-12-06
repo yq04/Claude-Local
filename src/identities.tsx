@@ -89,10 +89,12 @@ import {
   formatRelayCliModelEffortArgs,
   getRelayLaunchDirs,
   isAccountInCooldown,
+  isSlotBrowserProxyAligned,
   noteRelayAccountRateLimited,
   noteRelayAccountSwitch,
   recordRelayLaunchDir,
   removeRelayLaunchDir,
+  resolveEffectiveSlotCliProxy,
   summarizeRelayPool,
   syncNativeSmartRelayConfigIfLive,
   updateSmartRelayConfig,
@@ -456,9 +458,26 @@ export function IdentityPanel({
   const hasBackgroundDaemonOnly = useMemo(() => isBackgroundOnlyState(state), [state]);
   const interactiveChildShells = useMemo(() => collectInteractiveChildShells(state), [state]);
   const hasInteractiveChildShells = !hasBackgroundDaemonOnly && interactiveChildShells.length > 0;
+  const currentEffectiveProxy = active
+    ? resolveEffectiveSlotCliProxy(active.id, current?.proxy, smartRelay.slotProxies, cliDefaultProxy)
+    : (current?.proxy ? toCliHttpProxy(current.proxy) : '');
+  const targetEffectiveProxy =
+    typeof review === 'object' && review
+      ? resolveEffectiveSlotCliProxy(review.id, targetSummary?.proxy, smartRelay.slotProxies, cliDefaultProxy)
+      : review === 'empty' && !warmingPromotion
+        ? (cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')
+        : '';
   const proxyChanged =
-    (typeof review === 'object' && review && (current?.proxy || null) !== (targetSummary?.proxy || null)) ||
-    (review === 'empty' && Boolean(current?.proxy));
+    (typeof review === 'object' &&
+      review !== null &&
+      !isSlotBrowserProxyAligned(currentEffectiveProxy, targetEffectiveProxy)) ||
+    (review === 'empty' &&
+      !warmingPromotion &&
+      !isSlotBrowserProxyAligned(currentEffectiveProxy, targetEffectiveProxy)) ||
+    (review === 'empty' &&
+      Boolean(warmingPromotion) &&
+      (Boolean(warmingPromotion?.has_custom_proxy) ||
+        !isSlotBrowserProxyAligned(currentEffectiveProxy, cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')));
   const bestSaved = useMemo(
     () =>
       saved.reduce<{row: Identity; effectiveRem: number; inferred: boolean; awaitingReset: boolean} | null>((best, row) => {
@@ -1760,9 +1779,11 @@ export function IdentityPanel({
     setShowCleanroomBar(false);
     const onProgress = activity.start('identity', '备份当前身份');
     try {
+      await flushNativeSmartRelaySync();
       await stop();
       const next = await invoke<IdentityState>('identities_save', {currentName: name.trim(), policy, onProgress});
       commitAuthoritativeState(next);
+      await syncNativeSmartRelayConfigIfLive();
       setResidueRevision(value => value + 1);
       activity.finish(true, '当前身份已加密备份到保险库，无需退出当前工作区。');
     } catch (e) {
@@ -1798,6 +1819,7 @@ export function IdentityPanel({
     setShowCleanroomBar(true);
     const onProgress = activity.start('identity', target === 'recovery' ? '恢复原身份' : target === 'empty' ? '切换到空身份' : '切换身份');
     try {
+      await flushNativeSmartRelaySync();
       await stop();
       const resolvedPrevId = resolveRelayAccountId('current');
       const previousActiveId = resolvedPrevId === 'current' ? null : resolvedPrevId;
@@ -1811,6 +1833,9 @@ export function IdentityPanel({
         recover: target === 'recovery',
         onProgress,
       });
+      // Hydrate backend-written smart_relay_v1.json (e.g. warming promotion inherited slotProxies & updated cli_default_proxy)
+      // BEFORE calling noteRelayAccountSwitch, so frontend never clobbers disk slotProxies with a stale snapshot.
+      await syncNativeSmartRelayConfigIfLive();
       if (typeof target === 'object') {
         noteRelayAccountSwitch(previousActiveId, target.id, previousReset5hSec);
       }
@@ -1893,6 +1918,7 @@ export function IdentityPanel({
     setShowCleanroomBar(false);
     const onProgress = activity.start('identity', target === 'current' ? '直接删除当前身份' : '删除暂存身份');
     try {
+      await flushNativeSmartRelaySync();
       if (target === 'current') await stop();
       const next = await invoke<IdentityState>('identities_delete', {
         id: target === 'current' ? 'current' : target.id,
@@ -1901,6 +1927,7 @@ export function IdentityPanel({
         onProgress,
       });
       commitAuthoritativeState(next);
+      await syncNativeSmartRelayConfigIfLive();
       if (target === 'current') notifyHudIfTelemetryChanged(next, true);
       setResidueRevision(value => value + 1);
       activity.finish(true, next.browser_warning || '所选本地身份已直接删除。');
@@ -2395,7 +2422,7 @@ export function IdentityPanel({
         nowSec={nowSec}
         privacyMask={prefs.privacyMask}
         quotaDisplay={prefs.quotaDisplay}
-        onCommitRelayBrowserState={nextState => setState(nextState)}
+        onCommitRelayBrowserState={commitAuthoritativeState}
         onQuotaFeedback={setQuotaFeedback}
         onOpenCurrentUsage={openCurrentRelayUsage}
         onOpenAccountBrowser={openAccountBrowser}
@@ -2947,6 +2974,8 @@ export function IdentityPanel({
         kept={kept}
         removed={removed}
         proxyChanged={proxyChanged}
+        currentEffectiveProxy={currentEffectiveProxy}
+        targetEffectiveProxy={targetEffectiveProxy}
         hasBackgroundDaemonOnly={hasBackgroundDaemonOnly}
         hasInteractiveChildShells={hasInteractiveChildShells}
         interactiveChildShells={interactiveChildShells}

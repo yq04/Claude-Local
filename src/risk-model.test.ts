@@ -18,6 +18,7 @@ import {
   evaluateRiskChecks,
   formatExitIspLabel,
   compareProbeExits,
+  getDedicatedListenerPorts,
   isCliMcpBoundarySafe,
   isCliSecurityShieldOk,
   isCurrentRiskProbe,
@@ -1170,4 +1171,77 @@ test('buildMultiPortClashYaml clamps port counts, emits TCP-only local listeners
   const clamped = buildMultiPortClashYaml({count: 9, startPort: 80});
   expect(clamped.ports).toHaveLength(5);
   expect(clamped.ports[0]).toBe(7899);
+});
+
+test('getDedicatedListenerPorts and evaluateRiskChecks recognize secondary dedicated multi-port exits', () => {
+  expect(
+    getDedicatedListenerPorts({
+      dedicated_listener_port: 7899,
+      dedicated_listener_ports: [7899, 7901, 7899],
+    }),
+  ).toEqual([7899, 7901]);
+  expect(
+    getDedicatedListenerPorts({
+      dedicated_listener_port: 7899,
+    }),
+  ).toEqual([7899]);
+
+  const checks = evaluateRiskChecks(
+    {
+      context_id: 'slot-secondary',
+      browser: {
+        proxy_configured: true,
+        proxy_scheme: 'socks5',
+        proxy_local_port: 7901,
+        remote_dns_locked: true,
+        target_country: 'US',
+        target_timezone: 'America/New_York',
+        target_language: 'en-US',
+      },
+      mihomo: {
+        config_source: 'running_core',
+        config_source_status: 'confirmed',
+        dns_projection_complete: true,
+        dns_has_encrypted_resolver: true,
+        dns_has_domestic_encrypted: false,
+        detected: true,
+        client_kind: 'Clash Verge Rev',
+        mixed_port: 7897,
+        allow_lan: false,
+        tun_enabled: true,
+        tun_strict_route: true,
+        dns_enabled: true,
+        dns_enhanced_mode: 'fake-ip',
+        dns_respect_rules: true,
+        dns_has_remote_doh: true,
+        dns_has_domestic_plain: false,
+        dns_has_nameserver_policy: true,
+        has_claude_rules: true,
+        has_persona_rules: true,
+        has_sift_rules: true,
+        has_telemetry_rules: true,
+        has_quic_reject: true,
+        has_geoip_cn: true,
+        dedicated_listener_port: 7899,
+        dedicated_listener_ports: [7899, 7901],
+      },
+      system: {
+        tun_adapter_active: true,
+        secondary_plaintext_dns_active: false,
+        lan_ipv4_candidates: ['192.168.1.10'],
+        public_wan_detected: false,
+      },
+    },
+    null,
+    false,
+  );
+  const dnsLock = checks.find(item => item.id === 'browser_dns_lock');
+  expect(dnsLock?.status).toBe('ok');
+  expect(dnsLock?.summaryKey).toBe('risk.check.browserDnsLock.okDedicated');
+  expect(dnsLock?.summaryParams).toEqual({port: 7901});
+
+  const kycRules = checks.find(item => item.id === 'kyc_routing_rules');
+  expect(kycRules?.status).toBe('ok');
+  expect(kycRules?.summaryKey).toBe('risk.check.kycRoutingRules.okFull');
+  expect(kycRules?.summaryParams).toEqual({port: 7901});
 });

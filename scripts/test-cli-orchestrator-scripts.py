@@ -278,38 +278,39 @@ elif mode == "claude":
         bash_exe = run_spec.get("hook_bash_exe")
         ptu_outputs = []
         for item in ptu_items:
-            if isinstance(item, dict) and "payload" in item:
+            raw_stdin_override = None
+            if isinstance(item, dict) and ("payload" in item or "raw_stdin" in item):
                 apply_writes(item)
                 step_sleep_ms = int(item.get("sleep_ms") or 0)
                 if step_sleep_ms > 0:
                     time.sleep(step_sleep_ms / 1000.0)
                 wait_armed_if_requested(int(item.get("wait_for_armed_timeout_ms") or 0))
-                ptu_payload = item["payload"]
+                if "raw_stdin" in item:
+                    raw_stdin_override = str(item["raw_stdin"])
+                ptu_payload = item.get("payload")
             else:
                 ptu_payload = item
+            ptu_input = raw_stdin_override if raw_stdin_override is not None else json.dumps(ptu_payload, ensure_ascii=False)
             for group in ptu_list:
                 for hk in (group.get("hooks") or []):
                     if hk.get("type") == "command" and hk.get("command"):
                         if bash_exe:
                             hk_res = subprocess.run(
                                 [bash_exe, "-c", hk["command"]],
-                                input=json.dumps(ptu_payload),
-                                text=True,
-                                encoding="utf-8",
+                                input=ptu_input.encode("utf-8"),
                                 capture_output=True,
                                 timeout=10,
                             )
                         else:
                             hk_res = subprocess.run(
                                 hk["command"],
-                                input=json.dumps(ptu_payload),
-                                text=True,
-                                encoding="utf-8",
+                                input=ptu_input.encode("utf-8"),
                                 shell=True,
                                 capture_output=True,
                                 timeout=10,
                             )
-                        raw_out = hk_res.stdout or ""
+                        raw_out = (hk_res.stdout or b"").decode("utf-8", errors="replace")
+                        raw_err = (hk_res.stderr or b"").decode("utf-8", errors="replace")
                         parsed_out = None
                         if raw_out.strip():
                             try:
@@ -319,7 +320,7 @@ elif mode == "claude":
                         ptu_outputs.append({
                             "returncode": hk_res.returncode,
                             "stdout": raw_out,
-                            "stderr": hk_res.stderr,
+                            "stderr": raw_err,
                             "parsed": parsed_out,
                         })
         updates = {"post_tool_use_outputs": ptu_outputs}
@@ -327,7 +328,11 @@ elif mode == "claude":
             s_idx = args.index("--settings")
             if s_idx + 1 < len(args):
                 s_dir = Path(args[s_idx + 1]).parent
-                for snap_key, fname in (("threshold_armed_snapshot", "threshold_armed.json"), ("proactive_handoff_snapshot", "proactive_handoff.json")):
+                for snap_key, fname in (
+                    ("threshold_armed_snapshot", "threshold_armed.json"),
+                    ("proactive_handoff_snapshot", "proactive_handoff.json"),
+                    ("trigger_snapshot", "trigger.json"),
+                ):
                     sp_file = s_dir / fname
                     if sp_file.is_file():
                         try:
@@ -5014,6 +5019,202 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             cerr_all = r_cerr.stdout + "\n" + r_cerr.stderr
             for leak in ("ai.local.claude-local", "cli-slots", id_a):
                 self.assertNotIn(leak, cerr_all, f"subagent child stderr leaked {leak!r}: {cerr_all}")
+
+    def test_sentinel_hook_utf8_stdin_oversized_and_event_isolation(self):
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        assert ps_exe
+        id_a = "a" * 32
+        id_b = "b" * 32
+        sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+
+        with tempfile.TemporaryDirectory(prefix="cl-sentinel-utf8-") as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+
+            # 1. End-to-end regression for BOTH sentinel_hook.py (under -E -s with clean PYTHON* env)
+            #    and sentinel_hook.ps1: raw UTF-8 Chinese PostToolUse output containing literal "429",
+            #    oversized >64KiB payload containing "429"/"rate_limit"/"overloaded", and malformed JSON
+            #    must NEVER write trigger.json or trigger a false relay_switch.
+            zh_429_content = (
+                "- **R-025 规则核验**：不轻信“已核实”标签，报告先规范路径再回本地原文定位，"
+                "DOI 核题目且遇 429 补查。来源：坑 484、574、582。\n"
+                "- **R-077 受限材料按内容认**：凡\"按名称找文件\"的工具先排除受限文件再匹配。\n"
+            ) * 8
+            oversized_429_content = (
+                "中文测试头部 429 rate_limit overloaded 5-hour limit " + ("汉" * 30000)
+            )
+
+            for hook_mode in ("py", "ps1"):
+                d_case = root / f"e2e_{hook_mode}"
+                d_case.mkdir()
+                home_c = d_case / "home"
+                (home_c / ".claude" / "agents").mkdir(parents=True)
+                (home_c / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+                extra_env = {}
+                if hook_mode == "ps1":
+                    stub_dir = d_case / "WindowsApps"
+                    stub_dir.mkdir()
+                    (stub_dir / "python.exe").write_bytes(b"")
+                    (stub_dir / "py.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="ascii")
+                    extra_env["PATH"] = os.pathsep.join([str(stub_dir), str(Path(ps_exe).parent), sys32])
+
+                l_cmd, c_cmd, tr_p, _ = _write_mock_shims(d_case, {
+                    "orchestrate": {
+                        "status": {
+                            "ok": True,
+                            "cli_running": False,
+                            "should_relay_now": False,
+                            "active": id_a,
+                            "config": {"autoContinueOnRelay": True, "spentThresholdPct": 95},
+                        },
+                        "relay_switch": {
+                            "ok": True,
+                            "switched": True,
+                            "from_record_id": id_a,
+                            "target_id": id_b,
+                            "from_name": "A",
+                            "target_name": "B",
+                            "reason": "rate_limited",
+                        },
+                    },
+                    "claude_runs": [{
+                        "exit_code": 0,
+                        "fire_post_tool_use": [
+                            {
+                                "hook_event_name": "PostToolUse",
+                                "tool_name": "Bash",
+                                "session_id": f"sess-utf8-{hook_mode}",
+                                "tool_input": {"command": "sed -n '1,5p' RULES.md"},
+                                "tool_response": {"stdout": zh_429_content, "stderr": ""},
+                            },
+                            {
+                                "hook_event_name": "PostToolUse",
+                                "tool_name": "Bash",
+                                "session_id": f"sess-utf8-{hook_mode}",
+                                "tool_response": {"stdout": oversized_429_content, "stderr": ""},
+                            },
+                            {
+                                "raw_stdin": '{"hook_event_name":"PostToolUse","tool_response":"中文截断 429 rate_limit overloaded',
+                            },
+                        ],
+                    }],
+                })
+                env_c = _mock_env(home_c, l_cmd, c_cmd, **extra_env)
+                for k in list(env_c.keys()):
+                    if k.upper().startswith("PYTHON"):
+                        env_c.pop(k, None)
+                res = _run_ps(ps_exe, RELAY_PS1, ["-AutoContinue"], env_c, work)
+                self.assertEqual(res.returncode, 0, f"{hook_mode}: {res.stderr}\n{res.stdout}")
+                tr = json.loads(tr_p.read_text(encoding="utf-8"))
+                self.assertEqual(len(tr["claude_calls"]), 1, f"{hook_mode} falsely relayed!")
+                call0 = tr["claude_calls"][0]
+                self.assertIsNone(call0.get("trigger_snapshot"), f"{hook_mode} falsely wrote trigger.json!")
+                self.assertFalse(any(c.get("op") == "relay_switch" for c in tr["orchestrate_calls"]))
+                hooks_cfg = call0["ephemeral_settings"]["hooks"]
+                self.assertTrue(hooks_cfg["StopFailure"][0]["hooks"][0]["command"].endswith(" StopFailure"))
+                self.assertTrue(hooks_cfg["Stop"][0]["hooks"][0]["command"].endswith(" Stop"))
+                self.assertTrue(hooks_cfg["PostToolUse"][0]["hooks"][0]["command"].endswith(" PostToolUse"))
+                if hook_mode == "ps1":
+                    self.assertIn("sentinel_hook.ps1", hooks_cfg["PostToolUse"][0]["hooks"][0]["command"])
+
+            # 2. Direct unit verification of BOTH extracted sentinel_hook.py (under -E -s) and sentinel_hook.ps1:
+            #    - 4-arg legacy invocation (no 5th arg) with raw UTF-8 Chinese PostToolUse + "429"
+            #    - >1.1MiB truncated PostToolUse when armed -> wraps up cleanly, zero trigger.json
+            #    - Malformed/truncated StopFailure & Stop JSON containing "429"/"rate_limit" -> fail-safe exit 0
+            #    - Positive control: valid UTF-8 Chinese StopFailure with rate_limit DOES write trigger.json
+            relay_src = RELAY_PS1.read_text(encoding="utf-8-sig")
+            py_match = re.search(r"\$pyCode\s*=\s*@'\r?\n(.*?)\r?\n'@", relay_src, re.S)
+            ps_match = re.search(r"\$psCode\s*=\s*@'\r?\n(.*?)\r?\n'@", relay_src, re.S)
+            self.assertIsNotNone(py_match)
+            self.assertIsNotNone(ps_match)
+            py_hook = root / "sentinel_hook.py"
+            ps_hook = root / "sentinel_hook.ps1"
+            py_hook.write_text(py_match.group(1), encoding="utf-8", newline="\n")
+            ps_hook.write_text(ps_match.group(1), encoding="utf-8", newline="\n")
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+            for mode in ("py", "ps1"):
+                sdir = root / f"direct_{mode}"
+                sdir.mkdir()
+                trig = sdir / "trigger.json"
+                te = sdir / "turn_end.json"
+                pro = sdir / "proactive_handoff.json"
+                arm = sdir / "threshold_armed.json"
+
+                def run_hook(stdin_bytes: bytes, event_arg=None):
+                    if mode == "py":
+                        cmd = [sys.executable, "-E", "-s", str(py_hook), str(trig), str(te), str(pro), str(arm)]
+                    else:
+                        cmd = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_hook), str(trig), str(te), str(pro), str(arm)]
+                    if event_arg is not None:
+                        cmd.append(event_arg)
+                    return subprocess.run(cmd, input=stdin_bytes, env=clean_env, capture_output=True, timeout=15)
+
+                # 2a. Legacy 4-arg invocation with raw UTF-8 Chinese PostToolUse mentioning "429"
+                raw_zh_ptu = json.dumps({
+                    "session_id": "sess-legacy-4arg",
+                    "transcript_path": str(sdir / "t.jsonl"),
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Bash",
+                    "tool_response": {"stdout": zh_429_content},
+                }, ensure_ascii=False).encode("utf-8")
+                r4 = run_hook(raw_zh_ptu, event_arg=None)
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertFalse(trig.exists(), f"{mode} 4-arg PostToolUse falsely wrote trigger.json")
+
+                # 2b. Armed 5-arg PostToolUse with >1.1MiB truncated JSON containing "429" and "rate_limit" near start
+                arm.write_text(json.dumps({
+                    "armed": True, "threshold_pct": 95, "hard_cap_pct": 97,
+                    "used_5h": 95, "used_7d": 20, "standby_name": "next",
+                }), encoding="utf-8")
+                huge_ptu = (
+                    '{"session_id":"sess-huge-1","transcript_path":"C:/tmp/t.jsonl","hook_event_name":"PostToolUse",'
+                    '"tool_response":"中文输出 429 rate_limit overloaded ' + ("a" * 1200000) + '"}'
+                ).encode("utf-8")
+                rh = run_hook(huge_ptu, event_arg="PostToolUse")
+                self.assertEqual(rh.returncode, 0, rh.stderr)
+                self.assertFalse(trig.exists(), f"{mode} oversized armed PostToolUse falsely wrote trigger.json")
+                self.assertTrue(pro.exists(), f"{mode} oversized armed PostToolUse should still write proactive_handoff.json")
+                pro_data = json.loads(pro.read_text(encoding="utf-8"))
+                self.assertEqual(pro_data.get("stage"), "wrapping_up")
+                self.assertEqual(pro_data.get("session_id"), "sess-huge-1")
+                arm.unlink()
+                pro.unlink()
+
+                # 2c. Corrupt/truncated JSON on StopFailure and Stop must fail-safe without writing trigger.json
+                for ev in ("StopFailure", "Stop", None):
+                    bad = b'{"hook_event_name":"StopFailure","error":"rate_limit","error_details":"429 truncated'
+                    rb = run_hook(bad, event_arg=ev)
+                    self.assertEqual(rb.returncode, 0, rb.stderr)
+                    self.assertFalse(trig.exists(), f"{mode} corrupt JSON ({ev}) falsely wrote trigger.json")
+
+                # 2d. Positive control: valid UTF-8 Chinese StopFailure with rate_limit DOES write trigger.json
+                good_sf = json.dumps({
+                    "hook_event_name": "StopFailure",
+                    "error": "rate_limit",
+                    "error_details": "中文上下文 HTTP 429 rate_limit_error",
+                    "session_id": "sess-sf-ok",
+                    "transcript_path": str(sdir / "t.jsonl"),
+                }, ensure_ascii=False).encode("utf-8")
+                rg = run_hook(good_sf, event_arg="StopFailure")
+                self.assertEqual(rg.returncode, 0, rg.stderr)
+                self.assertTrue(trig.exists(), f"{mode} valid StopFailure did not write trigger.json")
+                self.assertEqual(json.loads(trig.read_text(encoding="utf-8")).get("reason"), "rate_limit")
+                trig.unlink()
+
+                # 2e. Positive control: valid UTF-8 Chinese Stop writes turn_end.json (not trigger.json)
+                good_st = json.dumps({
+                    "hook_event_name": "Stop",
+                    "last_assistant_message": "已完成核对：文档中提到的 429 补查规则已整理完毕，工作区保持干净。",
+                    "session_id": "sess-st-ok",
+                    "transcript_path": str(sdir / "t.jsonl"),
+                }, ensure_ascii=False).encode("utf-8")
+                rs = run_hook(good_st, event_arg="Stop")
+                self.assertEqual(rs.returncode, 0, rs.stderr)
+                self.assertFalse(trig.exists(), f"{mode} healthy Chinese Stop falsely wrote trigger.json")
+                self.assertTrue(te.exists(), f"{mode} healthy Chinese Stop did not write turn_end.json")
+                te.unlink()
 
 
 if __name__ == "__main__":

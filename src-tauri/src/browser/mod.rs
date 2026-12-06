@@ -17,6 +17,7 @@ pub(crate) use workspaces::delete_saved;
 pub(crate) use workspaces::detach_warming_browser;
 pub(crate) use workspaces::identity_action;
 pub(crate) use workspaces::promote_warming_identity;
+pub(crate) use workspaces::read_slot_proxy;
 pub(crate) use workspaces::switch_identity;
 pub(crate) use workspaces::switch_warming_browser;
 pub(crate) fn sync_identity_browser_proxy(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
@@ -727,12 +728,17 @@ fn write_launch_args(
     )?;
     workspaces::unblock(root)
 }
-fn refresh_launch_args(app: &tauri::AppHandle) -> Result<(), String> {
+fn refresh_launch_args_inner(app: &tauri::AppHandle, run_ensure: bool) -> Result<(), String> {
     let root = root(app)?;
-    workspaces::ensure(&root)?;
+    if run_ensure {
+        workspaces::ensure(&root)?;
+    }
     let settings = workspaces::scope(&root)?;
     let profile = settings.join("profile");
     profile::check_path(&root, &profile)?;
+    if !run_ensure {
+        crate::identities::private::directory(&profile)?;
+    }
     let config = load_config_ensured_seed(&root, &settings, None)?;
     let machine = config::machine()?;
     config.validate(&machine)?;
@@ -745,6 +751,9 @@ fn refresh_launch_args(app: &tauri::AppHandle) -> Result<(), String> {
         &packaged_version(app, &engine),
     )?;
     workspaces::unblock(&root)
+}
+fn refresh_launch_args(app: &tauri::AppHandle) -> Result<(), String> {
+    refresh_launch_args_inner(app, true)
 }
 /// 新建起始页会话：随机令牌回环服务 + 写入 browser/start.url（0600），供 CCBrowser 入口在每次全新启动时作为首个标签打开。
 fn open_session(
@@ -1088,14 +1097,20 @@ pub async fn browser_save(app: tauri::AppHandle, config: Config) -> Result<Snaps
             |slot| {
                 let root = root(&app)?;
                 workspaces::ready(&root)?;
-                if profile::running(&workspaces::scope(&root)?.join("profile"))? {
+                let scope = workspaces::scope(&root)?;
+                if profile::running(&scope.join("profile"))? {
                     return Err("先退出浏览器，再保存指纹设置。".into());
                 }
                 config.validate(&config::machine()?)?;
-                config::save(&workspaces::scope(&root)?, &config)?;
+                config::save(&scope, &config)?;
+                workspaces::set_explicit_direct_proxy(
+                    &root,
+                    &scope,
+                    config.proxy.trim().is_empty(),
+                )?;
                 config::invalidate_exit_country_cache(None);
                 state.last_observations.lock().unwrap().remove(slot);
-                refresh_launch_args(&app)?;
+                refresh_launch_args_inner(&app, false)?;
                 renew_session(&app);
                 snapshot(&app)
             },

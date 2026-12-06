@@ -695,3 +695,51 @@ fn rate_limit_wakeup_propagates_clamped_cooldown_and_rotation_tick() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn proxy_context_load_in_uses_proxy_baseline_instead_of_active_slot_override() {
+    let dir = std::env::temp_dir().join(format!(
+        "claude-local-wakeup-base-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let home = dir.join("home");
+    let vault = dir.join("identity-vault");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+    // Live ~/.claude/settings.json temporarily reflects active account A's :7901 override,
+    // while SQLite state.proxy_baseline preserves the true global baseline :7899.
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7901","HTTPS_PROXY":"http://127.0.0.1:7901"}}"#,
+    )
+    .unwrap();
+    let db = crate::identities::database::Database::open(&vault).unwrap();
+    let baseline_json = serde_json::json!({
+        "settings_env": {"HTTP_PROXY": "http://127.0.0.1:7899", "HTTPS_PROXY": "http://127.0.0.1:7899"},
+        "settings_local_env": null,
+        "applied_slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "applied_proxy": "http://127.0.0.1:7901"
+    })
+    .to_string();
+    db.set_state("proxy_baseline", &baseline_json).unwrap();
+    drop(db);
+
+    let ctx = ProxyContext::load_in(Some(dir.clone()), Some(&home));
+    assert_eq!(
+        ctx.claude_dir_proxy.as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+    // Unpinned account B must route through baseline :7899 instead of bleeding into active :7901!
+    assert_eq!(
+        effective_route(
+            &ctx,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            None,
+        ),
+        ("http://127.0.0.1:7899".to_string(), false)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -91,7 +91,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         if (Get-ChildItem -LiteralPath $installRoot -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw 'Linked install contents refused.' }
         $installed = Join-Path $installRoot 'claude-local.exe'
         if (Test-Path -LiteralPath $installed) {
-            Copy-Item -LiteralPath $installed -Destination ($installed + '.backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            $hostBackupDir = Join-Path $installRoot '.deploy-backups\host'
+            New-Item -ItemType Directory -Path $hostBackupDir -Force | Out-Null
+            Copy-Item -LiteralPath $installed -Destination (Join-Path $hostBackupDir ('claude-local.exe.backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))) -Force
+            Get-ChildItem -LiteralPath $hostBackupDir -Filter 'claude-local.exe.backup-*' -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Force -ErrorAction SilentlyContinue
         }
     } else { New-Item -ItemType Directory -Path $installRoot | Out-Null }
     foreach ($folder in @('browser-runtime', 'browser-runtime\icons', 'browser-ui', 'licenses', 'scripts')) {
@@ -108,6 +112,13 @@ if ($MyInvocation.InvocationName -ne '.') {
     Sync-QuotaRuntimeResources -ProjectRoot $projectRoot -InstallRoot $installRoot -ManifestPath (Join-Path $PSScriptRoot 'runtime-resources.json')
     $sourceHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
     if ((Get-FileHash -LiteralPath (Join-Path $installRoot 'claude-local.exe') -Algorithm SHA256).Hash -ne $sourceHash) { throw 'Installed binary hash mismatch.' }
+    # Post-verification cleanup: remove superseded dist/ (moved to browser-ui/) and legacy root/scripts .backup-* clutter
+    $legacyDistDir = Join-Path $installRoot 'dist'
+    if (Test-Path -LiteralPath $legacyDistDir -PathType Container) { Remove-Item -LiteralPath $legacyDistDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem -LiteralPath $installRoot -Filter 'claude-local.exe.backup-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath (Join-Path $installRoot 'scripts') -Filter '*.backup-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath (Join-Path $installRoot '.deploy-backups') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'host' } | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     $desktop = [Environment]::GetFolderPath('Desktop')
     $shortcutShell = New-Object -ComObject WScript.Shell
     foreach ($entry in @(

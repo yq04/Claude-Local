@@ -3791,3 +3791,97 @@ fn validate_http_proxy_handles_multibyte_utf8_without_panic() {
     );
 }
 
+#[test]
+fn orchestrator_uses_proxy_baseline_for_cli_default_and_slot_fallback_and_strips_current_slot_proxy() {
+    let fx = TempFixture::new("baseline-orch");
+    let now_sec = 1_800_000_000u64;
+
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    )
+    .unwrap();
+    let rec_a = fx.seed_saved_account("Acct A", "u-ba-a", "ba-a@example.invalid", "ta", "ra");
+    let rec_b = fx.seed_saved_account("Acct B", "u-ba-b", "ba-b@example.invalid", "tb", "rb");
+
+    let mut cfg = SmartRelayConfig::default();
+    cfg.slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7901".into());
+    save_config(&fx.app_data, &cfg).unwrap();
+
+    // Switch into rec_a (slot_proxies[A] = :7901): live settings.json is :7901, proxy_baseline is :7899.
+    let mut store = Store::open(&fx.vault, &fx.home).unwrap();
+    store
+        .switch(&rec_a.id, "Seed", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    let db = database::Database::open(&fx.vault).unwrap();
+    db.set_summary(
+        &rec_b.id,
+        &summary_with_quota(
+            Some(10),
+            Some(now_sec + 3600),
+            Some(10),
+            Some(now_sec + 86400),
+            false,
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap();
+
+    // Orchestrator state exposes baseline :7899 (NOT live :7901), and unpinned rec_b falls back to :7899!
+    let st = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
+    assert_eq!(st.cli_default_proxy.as_deref(), Some("http://127.0.0.1:7899"));
+    let view_a = st.accounts.iter().find(|a| a.id == rec_a.id).unwrap();
+    let view_b = st.accounts.iter().find(|a| a.id == rec_b.id).unwrap();
+    assert_eq!(view_a.proxy.as_deref(), Some("http://127.0.0.1:7901"));
+    assert_eq!(view_b.proxy.as_deref(), Some("http://127.0.0.1:7899"));
+
+    // Acquiring an isolated subagent slot for unpinned rec_b also uses baseline :7899, never rec_a's :7901!
+    let acq = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        None,
+        None,
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(acq.ok, "slot acquire failed: {:?}", acq.error);
+    assert_eq!(acq.proxy.as_deref(), Some("http://127.0.0.1:7899"));
+
+    // "current" key is strictly rejected by validate_config_strict and stripped by lenient load & merge!
+    let mut bad_cfg = SmartRelayConfig::default();
+    bad_cfg
+        .slot_proxies
+        .insert("current".into(), "http://127.0.0.1:7899".into());
+    assert_eq!(
+        validate_config_strict(bad_cfg.clone()).unwrap_err(),
+        "relay.error.invalidSlotProxy"
+    );
+    let merged = merge_config_preserving_runtime(&SmartRelayConfig::default(), bad_cfg, now_sec);
+    assert!(!merged.slot_proxies.contains_key("current"));
+
+    fs::write(
+        fx.app_data.join(config::SMART_RELAY_FILE),
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "slotProxies": {
+                "current": "http://127.0.0.1:7899",
+                rec_a.id.clone(): "http://127.0.0.1:7901"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = load_config(&fx.app_data);
+    assert!(!loaded.slot_proxies.contains_key("current"));
+    assert_eq!(
+        loaded.slot_proxies.get(&rec_a.id).map(String::as_str),
+        Some("http://127.0.0.1:7901")
+    );
+}
+

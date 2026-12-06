@@ -36,6 +36,17 @@
     }
 
     #[test]
+    fn mihomo_tun_indented_sequence_lists_keep_dns_projection_complete() {
+        let audit = audit_mihomo_yaml_structure(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - https://9.9.9.9/dns-query\ntun:\n  enable: true\n  strict-route: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n  inet4-route-exclude-address:\n    - 127.0.0.0/8\n    - 10.0.0.0/8\n  inet6-route-exclude-address:\n    - '::1/128'\n",
+            Some("clash-verge-rev"),
+        );
+        assert!(audit.dns_projection_complete);
+        assert_eq!(audit.tun_enabled, Some(true));
+        assert_eq!(audit.tun_strict_route, Some(true));
+    }
+
+    #[test]
     fn mihomo_audit_extracts_dns_and_persona_gaps_without_leaking_secrets() {
         let sample = r#"
 mixed-port: 7897
@@ -693,4 +704,129 @@ Windows IP 配置
             assert!(!res.proxy_env_complete, "NO_PROXY={np} must not pass");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_audit_detects_multi_port_proxy_and_in_name_listeners_without_leaking_names() {
+        // 1. Multiple listeners with explicit `proxy:` fields.
+        let explicit_multi = r#"
+listeners:
+  - name: secret-slot-a
+    type: mixed
+    listen: 127.0.0.1
+    port: 7899
+    proxy: "SecretResGroupA"
+  - name: secret-slot-b
+    type: socks5
+    listen: 127.0.0.1
+    port: 7901
+    proxy: "SecretResGroupB"
+  - name: ignored-direct
+    type: mixed
+    listen: 127.0.0.1
+    port: 7902
+    proxy: DIRECT
+  - name: ignored-tproxy
+    type: tproxy
+    listen: 127.0.0.1
+    port: 7903
+    proxy: "SecretResGroupC"
+"#;
+        let audit_explicit = audit_mihomo_yaml_structure(explicit_multi, Some("clash-verge-rev"));
+        assert_eq!(audit_explicit.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(audit_explicit.dedicated_listener_port, Some(7899));
+        let json_explicit = serde_json::to_string(&audit_explicit).unwrap();
+        assert!(!json_explicit.contains("SecretResGroupA"));
+        assert!(!json_explicit.contains("secret-slot-a"));
+
+        // 2. buildMultiPortClashYaml style: listeners WITHOUT `proxy:`, routed via prepend-rules IN-NAME / AND((IN-NAME,...))
+        //    plus listeners declared AFTER rules, plus DIRECT/REJECT/NOT decoys that must NOT be recognized.
+        let in_name_multi = r#"
+prepend-rules:
+  - AND,((IN-NAME,claude-slot-1),(DOMAIN-KEYWORD,datadoghq)),Claude-Exit-1
+  - AND,((IN-NAME,claude-slot-1),(DOMAIN-SUFFIX,claude.ai)),Claude-Exit-1
+  - IN-NAME,claude-slot-1,Claude-Exit-1
+  - AND,((IN-NAME,claude-slot-2),(DOMAIN-SUFFIX,withpersona.com)),Claude-Exit-2
+  - IN-NAME,direct-slot,DIRECT
+  - AND,((IN-NAME,reject-slot),(NETWORK,UDP),(DST-PORT,443)),REJECT
+  - AND,((NOT,((IN-NAME,negated-slot))),(DOMAIN-SUFFIX,claude.ai)),Claude-Exit-1
+rules:
+  - DOMAIN-SUFFIX,claude.ai,Claude-Exit-1
+  - DOMAIN-SUFFIX,withpersona.com,Claude-Exit-1
+listeners:
+  - name: claude-slot-1
+    type: mixed
+    listen: 127.0.0.1
+    port: 7899
+    udp: false
+  - name: claude-slot-2
+    type: mixed
+    listen: 127.0.0.1
+    port: 7901
+    udp: false
+  - name: direct-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7902
+  - name: reject-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7903
+  - name: negated-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7904
+"#;
+        let audit_in_name = audit_mihomo_yaml_structure(in_name_multi, Some("mihomo"));
+        assert_eq!(audit_in_name.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(audit_in_name.dedicated_listener_port, Some(7899));
+        let json_in_name = serde_json::to_string(&audit_in_name).unwrap();
+        assert!(!json_in_name.contains("claude-slot-1"));
+        assert!(!json_in_name.contains("Claude-Exit-1"));
+
+        // 3. Adversarial edge cases:
+        //    (a) Listener with nested `users:` sub-list before `port:` / `proxy:` must stay intact (zero cred leak).
+        //    (b) Spaced `NOT, ((IN-NAME, ...))` and deeply nested `NOT,((OR,((IN-NAME,...),...)))` must NOT match.
+        //    (c) Positive `IN-NAME` sibling after a `NOT` branch MUST match.
+        //    (d) Listener with explicit `proxy: DIRECT` bypasses `rules` in Mihomo, so `IN-NAME` must NOT override it.
+        let adversarial = r#"
+listeners:
+  - name: auth-slot
+    type: mixed
+    listen: 127.0.0.1
+    users:
+      - username: secret_user_xyz
+        password: secret_pass_xyz
+    port: 7910
+    proxy: "SecretAuthGroup"
+  - name: spaced-not-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7911
+  - name: nested-not-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7912
+  - name: sibling-after-not-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7913
+  - name: forced-direct-slot
+    type: mixed
+    listen: 127.0.0.1
+    port: 7914
+    proxy: DIRECT
+prepend-rules:
+  - AND,((NOT, ((IN-NAME, spaced-not-slot))),(DOMAIN-SUFFIX,claude.ai)),Claude-Exit-1
+  - AND,((NOT,((OR,((IN-NAME,nested-not-slot),(DOMAIN-SUFFIX,example.invalid))))),(DOMAIN-SUFFIX,claude.ai)),Claude-Exit-1
+  - AND,((NOT,((DOMAIN-SUFFIX,cn))),(IN-NAME,sibling-after-not-slot)),Claude-Exit-1
+  - IN-NAME,forced-direct-slot,Claude-Exit-1
+"#;
+        let audit_adv = audit_mihomo_yaml_structure(adversarial, Some("mihomo"));
+        assert_eq!(audit_adv.dedicated_listener_ports, vec![7910, 7913]);
+        assert_eq!(audit_adv.dedicated_listener_port, Some(7910));
+        let json_adv = serde_json::to_string(&audit_adv).unwrap();
+        assert!(!json_adv.contains("secret_user_xyz"));
+        assert!(!json_adv.contains("secret_pass_xyz"));
+        assert!(!json_adv.contains("SecretAuthGroup"));
     }

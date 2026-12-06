@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules 与遥测规则标志 has_telemetry_rules、Claude CLI 遥测护盾/MCP 供应链审计、网卡 RFC1918 候选）与三路边缘 trace 一致性实测结果。
- * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则与桌面长 SSE 流 TCP keep-alive 保活（disable-keep-alive: false / keep-alive-idle / keep-alive-interval）、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段与安全边界纯函数审计（含统一护盾、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
+ * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/MCP 供应链审计、网卡 RFC1918 候选）与三路边缘 trace 一致性实测结果。
+ * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules，以及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则与桌面长 SSE 流 TCP keep-alive 保活（disable-keep-alive: false / keep-alive-idle / keep-alive-interval）、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段与安全边界纯函数审计（含统一护盾、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -42,6 +42,7 @@ export type MihomoAudit = {
   has_quic_reject: boolean;
   has_geoip_cn: boolean;
   dedicated_listener_port: number | null;
+  dedicated_listener_ports?: number[];
 };
 
 export type CliSecurityAudit = {
@@ -178,6 +179,30 @@ export function isValidRfc1918Ipv4(ip: string): boolean {
 
 export function isValidBridgePort(port: number): boolean {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+export function getDedicatedListenerPorts(
+  mihomo: Pick<MihomoAudit, 'dedicated_listener_port' | 'dedicated_listener_ports'> | null | undefined,
+): number[] {
+  if (!mihomo) return [];
+  const out: number[] = [];
+  if (Array.isArray(mihomo.dedicated_listener_ports)) {
+    for (const port of mihomo.dedicated_listener_ports) {
+      if (typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535 && !out.includes(port)) {
+        out.push(port);
+      }
+    }
+  }
+  if (
+    typeof mihomo.dedicated_listener_port === 'number' &&
+    Number.isInteger(mihomo.dedicated_listener_port) &&
+    mihomo.dedicated_listener_port > 0 &&
+    mihomo.dedicated_listener_port <= 65535 &&
+    !out.includes(mihomo.dedicated_listener_port)
+  ) {
+    out.unshift(mihomo.dedicated_listener_port);
+  }
+  return out;
 }
 
 export function maskIpAddress(ip: string | null | undefined, mask: boolean): string {
@@ -483,14 +508,15 @@ export function evaluateRiskChecks(
       summaryKey: 'risk.check.browserDnsLock.pending',
     });
   } else if (local.browser.remote_dns_locked) {
-    const dedicated = local.mihomo.dedicated_listener_port;
-    if (dedicated && local.browser.proxy_local_port === dedicated) {
+    const dedicatedPorts = getDedicatedListenerPorts(local.mihomo);
+    const browserPort = local.browser.proxy_local_port;
+    if (browserPort && dedicatedPorts.includes(browserPort)) {
       checks.push({
         id: 'browser_dns_lock',
         status: 'ok',
         titleKey: 'risk.check.browserDnsLock.title',
         summaryKey: 'risk.check.browserDnsLock.okDedicated',
-        summaryParams: {port: dedicated},
+        summaryParams: {port: browserPort},
       });
     } else {
       checks.push({
@@ -498,7 +524,7 @@ export function evaluateRiskChecks(
         status: 'ok',
         titleKey: 'risk.check.browserDnsLock.title',
         summaryKey: 'risk.check.browserDnsLock.okSocks',
-        summaryParams: {port: local.browser.proxy_local_port ?? '—'},
+        summaryParams: {port: browserPort ?? '—'},
       });
     }
   } else if (local.browser.proxy_configured) {
@@ -590,6 +616,11 @@ export function evaluateRiskChecks(
     if (local.mihomo.has_telemetry_rules === false) {
       detailKeys.push('risk.check.kycRoutingRules.missingTelemetry');
     }
+    const dedicatedPorts = getDedicatedListenerPorts(local.mihomo);
+    const matchedDedicatedPort =
+      local.browser.proxy_local_port && dedicatedPorts.includes(local.browser.proxy_local_port)
+        ? local.browser.proxy_local_port
+        : (dedicatedPorts[0] ?? null);
     if (!local.mihomo.has_persona_rules) {
       checks.push({
         id: 'kyc_routing_rules',
@@ -598,7 +629,7 @@ export function evaluateRiskChecks(
         summaryKey: 'risk.check.kycRoutingRules.missingPersona',
         ...(detailKeys.length > 0 ? {detailKeys} : {}),
       });
-    } else if (!local.mihomo.has_quic_reject || !local.mihomo.dedicated_listener_port) {
+    } else if (!local.mihomo.has_quic_reject || !matchedDedicatedPort) {
       checks.push({
         id: 'kyc_routing_rules',
         status: 'warn',
@@ -612,7 +643,7 @@ export function evaluateRiskChecks(
         status: 'warn',
         titleKey: 'risk.check.kycRoutingRules.title',
         summaryKey: 'risk.check.kycRoutingRules.warnIncompleteRules',
-        summaryParams: {port: local.mihomo.dedicated_listener_port},
+        summaryParams: {port: matchedDedicatedPort},
         detailKeys,
       });
     } else {
@@ -621,7 +652,7 @@ export function evaluateRiskChecks(
         status: 'ok',
         titleKey: 'risk.check.kycRoutingRules.title',
         summaryKey: 'risk.check.kycRoutingRules.okFull',
-        summaryParams: {port: local.mihomo.dedicated_listener_port},
+        summaryParams: {port: matchedDedicatedPort},
       });
     }
   }

@@ -203,7 +203,7 @@ pub(crate) fn read_cards(vault: &Path) -> Result<Vec<WarmingCardRecord>, String>
         .collect()
 }
 
-fn write_cards(vault: &Path, cards: &[WarmingCardRecord]) -> Result<(), String> {
+pub(super) fn write_cards(vault: &Path, cards: &[WarmingCardRecord]) -> Result<(), String> {
     if cards.len() > MAX_CARDS {
         return Err("最多可创建 128 张养号卡。".into());
     }
@@ -685,6 +685,10 @@ pub async fn identities_warming_promote(
         // Stop is an explicit frontend-confirmed action; this path only verifies it.
         crate::cleaner::identity::ensure_stopped()?;
         let result = crate::browser::promote_warming_identity(app, &reporter, || {
+            let _orch_lock = vault
+                .parent()
+                .map(super::orchestrator::acquire_orchestrate_lock)
+                .transpose()?;
             db.prepare_warming_promotion(&id, &slot)?;
             let mut store = super::store::Store::open(&vault, &crate::cleaner::identity::root()?)?;
             store.suppress_browser_draft = true;

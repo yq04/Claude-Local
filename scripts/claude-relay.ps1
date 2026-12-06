@@ -1,5 +1,5 @@
 ﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), external worker deferral, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, Esc x1-2, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), external worker deferral, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, Esc x1-2, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -940,11 +940,12 @@ function Read-JsonlTailLines {
 $script:RelayRatePattern = '(?i)(you''ve hit your (?:5-hour |weekly )?limit|you have hit your (?:5-hour |weekly )?limit|session limit reached|5-hour limit|5h limit|weekly limit|usage limit reached|continuing automatically|spend limit|usage credits required|billing_error|rate_limit_error|rate[_\s-]?limit|apierrorstatus\s*:\s*429|"apiErrorStatus"\s*:\s*429|exceeded your current quota|out of extra usage|overloaded_error|authentication_failed|authentication_error|invalid_grant)'
 $script:RelayNonResponseRecordTypes = @(
     'cost-state', 'last-prompt', 'tools-used', 'queue-operation', 'session-owner',
-    'atis-latch', 'progress', 'summary', 'file-history-snapshot', 'continued-in',
-    'api-request-blob', 'api-request', 'ai-title', 'mode', 'permission-mode',
+    'atis-latch', 'progress', 'summary', 'file-history-snapshot', 'file-history-delta',
+    'continued-in', 'attachment', 'api-request-blob', 'api-request',
+    'api-request-shape', 'api-request-route', 'ai-title', 'mode', 'permission-mode',
     'custom-title', 'agent-name'
 )
-$script:RelayPartialSkipTypePattern = '(?i)"type"\s*:\s*"(?:user|api-request-blob|api-request|ai-title|mode|permission-mode|custom-title|agent-name|cost-state|last-prompt|tools-used|queue-operation|session-owner|atis-latch|progress|summary|file-history-snapshot|continued-in)"'
+$script:RelayPartialSkipTypePattern = '(?i)"type"\s*:\s*"(?:user|attachment|file-history-delta|api-request-blob|api-request|api-request-shape|api-request-route|ai-title|mode|permission-mode|custom-title|agent-name|cost-state|last-prompt|tools-used|queue-operation|session-owner|atis-latch|progress|summary|file-history-snapshot|continued-in)"'
 $script:RelayPartialErrorMarkerPattern = '(?i)"isApiErrorMessage"\s*:\s*true|"apiErrorStatus"\s*:\s*429|"is_error"\s*:\s*true|"error"\s*:\s*"(?:rate_limit|billing_error|overloaded|authentication_failed|authentication_error|invalid_grant)"|"model"\s*:\s*"<synthetic>"|"type"\s*:\s*"(?:system|error)"'
 $script:RelayPartialAutoContinueMarkerPattern = '(?i)(?:"type"\s*:\s*"(?:system|error)"|"isApiErrorMessage"\s*:\s*true|"model"\s*:\s*"<synthetic>")'
 
@@ -1458,22 +1459,39 @@ function Write-EphemeralHookSettings {
     )
     if (-not $SettingsPath -or -not $HookCommand) { return }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $hookEntry = @(
-        @{
-            hooks = @(
-                @{
-                    type    = 'command'
-                    command = $HookCommand
-                }
-            )
-        }
-    )
     $hooksMap = [ordered]@{
-        StopFailure = $hookEntry
+        StopFailure = @(
+            @{
+                hooks = @(
+                    @{
+                        type    = 'command'
+                        command = ($HookCommand + ' StopFailure')
+                    }
+                )
+            }
+        )
     }
     if ($RegisterStopHook) {
-        $hooksMap['Stop'] = $hookEntry
-        $hooksMap['PostToolUse'] = $hookEntry
+        $hooksMap['Stop'] = @(
+            @{
+                hooks = @(
+                    @{
+                        type    = 'command'
+                        command = ($HookCommand + ' Stop')
+                    }
+                )
+            }
+        )
+        $hooksMap['PostToolUse'] = @(
+            @{
+                hooks = @(
+                    @{
+                        type    = 'command'
+                        command = ($HookCommand + ' PostToolUse')
+                    }
+                )
+            }
+        )
     }
     $settingsObj = @{ hooks = $hooksMap }
     $settingsJson = ($settingsObj | ConvertTo-Json -Depth 10) -replace "`r`n", "`n"
@@ -1566,33 +1584,7 @@ trigger_path = sys.argv[1]
 turn_end_path = sys.argv[2] if len(sys.argv) > 2 else ""
 proactive_state_path = sys.argv[3] if len(sys.argv) > 3 else ""
 threshold_armed_path = sys.argv[4] if len(sys.argv) > 4 else ""
-raw = ""
-try:
-    raw = sys.stdin.read(65536)
-except Exception:
-    raw = ""
-event_name = ""
-err = ""
-details = ""
-last_msg = ""
-sid = ""
-tpath = ""
-stop_active = False
-has_bg = False
-if raw.strip():
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            event_name = str(data.get("hook_event_name") or "")
-            err = str(data.get("error") or "")
-            details = str(data.get("error_details") or data.get("message") or "")
-            last_msg = str(data.get("last_assistant_message") or "")
-            sid = str(data.get("session_id") or "")
-            tpath = str(data.get("transcript_path") or "")
-            stop_active = bool(data.get("stop_hook_active"))
-            has_bg = bool(data.get("background_tasks")) or bool(data.get("session_crons"))
-    except Exception:
-        details = raw[:1024]
+expected_event = sys.argv[5] if len(sys.argv) > 5 else ""
 
 def write_atomic(dest, obj):
     if not dest:
@@ -1626,9 +1618,63 @@ def read_json_dict(path):
     except Exception:
         return None
 
+def read_stdin_utf8(max_bytes=1048576):
+    try:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            return buf.read(max_bytes).decode("utf-8", errors="replace")
+        return sys.stdin.read(max_bytes)
+    except Exception:
+        return ""
+
 def _main():
-    if event_name == "PostToolUse":
-        armed = read_json_dict(threshold_armed_path)
+    armed_pre = None
+    if expected_event == "PostToolUse":
+        armed_pre = read_json_dict(threshold_armed_path)
+        if not armed_pre or armed_pre.get("armed") is not True:
+            sys.exit(0)
+
+    raw = read_stdin_utf8(1048576)
+    data = None
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = None
+
+    event_name = ""
+    err = ""
+    details = ""
+    last_msg = ""
+    sid = ""
+    tpath = ""
+    stop_active = False
+    has_bg = False
+    if data is not None:
+        event_name = str(data.get("hook_event_name") or "")
+        err = str(data.get("error") or "")
+        details = str(data.get("error_details") or data.get("message") or "")
+        last_msg = str(data.get("last_assistant_message") or "")
+        sid = str(data.get("session_id") or "")
+        tpath = str(data.get("transcript_path") or "")
+        stop_active = bool(data.get("stop_hook_active"))
+        has_bg = bool(data.get("background_tasks")) or bool(data.get("session_crons"))
+    elif expected_event == "PostToolUse" and raw:
+        head = raw[:8192]
+        m_sid = re.search(r'"session_id"\s*:\s*"([^"\\]{1,128})"', head)
+        if m_sid:
+            sid = m_sid.group(1)
+        m_tp = re.search(r'"transcript_path"\s*:\s*"((?:[^"\\]|\\.)+)"', head)
+        if m_tp:
+            try:
+                tpath = json.loads('"' + m_tp.group(1) + '"')
+            except Exception:
+                tpath = ""
+
+    if expected_event == "PostToolUse" or event_name == "PostToolUse":
+        armed = armed_pre if armed_pre is not None else read_json_dict(threshold_armed_path)
         if not armed or armed.get("armed") is not True:
             sys.exit(0)
         try:
@@ -1746,6 +1792,14 @@ def _main():
             print(json.dumps(out, ensure_ascii=False), flush=True)
         sys.exit(0)
 
+    if data is None:
+        sys.exit(0)
+    if event_name and expected_event and (event_name != expected_event):
+        sys.exit(0)
+    effective_event = expected_event or event_name
+    if effective_event not in ("StopFailure", "Stop"):
+        sys.exit(0)
+
     bullet_cls = "\u25cf\u2022\u23fa\ufffd?"
     bullet_prefix = r"^\s*(?:[" + bullet_cls + r"]{1,4}\s*)?"
     broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
@@ -1754,7 +1808,7 @@ def _main():
     last_stripped = last_msg.strip()
     is_rate = bool(err_details and re.search(broad_re, err_details))
     if (not is_rate) and last_stripped:
-        if event_name == "StopFailure":
+        if effective_event == "StopFailure":
             is_rate = bool(re.search(broad_re, last_stripped.lower()))
         elif len(last_stripped) <= 400:
             is_rate = bool(re.search(synthetic_banner_re, last_stripped, re.IGNORECASE))
@@ -1769,7 +1823,7 @@ def _main():
         sys.exit(0)
 
     api_err_banner_re = bullet_prefix + r"(?:api\s+error\s*:|connection\s+lost\s+mid-response\b)"
-    if event_name == "Stop":
+    if effective_event == "Stop":
         is_non_rl_api_err = bool(last_stripped and len(last_stripped) <= 400 and re.search(api_err_banner_re, last_stripped, re.IGNORECASE))
         if (not stop_active) and (not has_bg) and (not is_non_rl_api_err) and turn_end_path:
             pstate = read_json_dict(proactive_state_path)
@@ -1799,14 +1853,12 @@ except Exception:
         } else {
             $psSentinel = Join-Path $TempDir 'sentinel_hook.ps1'
             $psCode = @'
-param([string]$TriggerPath, [string]$TurnEndPath, [string]$ProactiveStatePath, [string]$ThresholdArmedPath)
+param([string]$TriggerPath, [string]$TurnEndPath, [string]$ProactiveStatePath, [string]$ThresholdArmedPath, [string]$ExpectedEvent = '')
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::InputEncoding = $utf8
     [Console]::OutputEncoding = $utf8
 } catch {}
-$raw = ''
-try { if ([Console]::IsInputRedirected) { $raw = [Console]::In.ReadToEnd() } } catch {}
 function Write-AtomicJson([string]$Dest, $Obj) {
     if (-not $Dest) { return }
     $tmp = $Dest + '.' + $PID + '.tmp'
@@ -1844,6 +1896,37 @@ function Get-JsonProp($Obj, [string]$Name, $Default = $null) {
     if ($null -ne $p -and $null -ne $p.Value) { return $p.Value }
     return $Default
 }
+function Read-StdinUtf8([int]$MaxChars = 1048576) {
+    try {
+        if (-not [Console]::IsInputRedirected) { return '' }
+        $inStream = [Console]::OpenStandardInput()
+        $sr = New-Object System.IO.StreamReader($inStream, $utf8, $true)
+        try {
+            $buf = New-Object 'char[]' 65536
+            $sb = New-Object System.Text.StringBuilder
+            while ($sb.Length -lt $MaxChars) {
+                $want = [Math]::Min($buf.Length, $MaxChars - $sb.Length)
+                $n = $sr.Read($buf, 0, $want)
+                if ($n -le 0) { break }
+                [void]$sb.Append($buf, 0, $n)
+            }
+            return $sb.ToString()
+        } finally {
+            $sr.Dispose()
+        }
+    } catch {
+        return ''
+    }
+}
+try {
+$armedPre = $null
+if ($ExpectedEvent -eq 'PostToolUse') {
+    $armedPre = Read-SafeJson $ThresholdArmedPath
+    $armedPreVal = Get-JsonProp $armedPre 'armed' $false
+    if (-not ($armedPreVal -is [bool] -and $armedPreVal)) { exit 0 }
+}
+$raw = Read-StdinUtf8 1048576
+$parsedObj = $null
 $eventName = ''
 $err = ''
 $details = ''
@@ -1856,6 +1939,7 @@ if ($raw -and $raw.Trim()) {
     try {
         $d = $raw | ConvertFrom-Json
         if ($null -ne $d) {
+            $parsedObj = $d
             if ($null -ne $d.PSObject.Properties['hook_event_name']) { $eventName = [string]$d.hook_event_name }
             if ($null -ne $d.PSObject.Properties['error']) { $err = [string]$d.error }
             if ($null -ne $d.PSObject.Properties['error_details'] -and $d.error_details) { $details = [string]$d.error_details }
@@ -1869,12 +1953,20 @@ if ($raw -and $raw.Trim()) {
             $hasBg = (($null -ne $bgTasks -and @($bgTasks).Count -gt 0) -or ($null -ne $crons -and @($crons).Count -gt 0))
         }
     } catch {
-        $details = $raw
+        $parsedObj = $null
     }
 }
-try {
-if ($eventName -eq 'PostToolUse') {
-    $armedObj = Read-SafeJson $ThresholdArmedPath
+if (($null -eq $parsedObj) -and ($ExpectedEvent -eq 'PostToolUse') -and $raw) {
+    $head = if ($raw.Length -gt 8192) { $raw.Substring(0, 8192) } else { $raw }
+    if ($head -match '"session_id"\s*:\s*"([^"\\]{1,128})"') {
+        $sid = [string]$Matches[1]
+    }
+    if ($head -match '"transcript_path"\s*:\s*"((?:[^"\\]|\\.)+)"') {
+        try { $tpath = [string](('"' + $Matches[1] + '"') | ConvertFrom-Json) } catch { $tpath = '' }
+    }
+}
+if (($ExpectedEvent -eq 'PostToolUse') -or ($eventName -eq 'PostToolUse')) {
+    $armedObj = if ($null -ne $armedPre) { $armedPre } else { Read-SafeJson $ThresholdArmedPath }
     $armedVal = Get-JsonProp $armedObj 'armed' $false
     if (-not ($armedVal -is [bool] -and $armedVal)) { exit 0 }
     $thresholdPct = 98
@@ -1983,6 +2075,10 @@ if ($eventName -eq 'PostToolUse') {
     }
     exit 0
 }
+if ($null -eq $parsedObj) { exit 0 }
+if ($eventName -and $ExpectedEvent -and ($eventName -ne $ExpectedEvent)) { exit 0 }
+$effectiveEvent = if ($ExpectedEvent) { $ExpectedEvent } else { $eventName }
+if ($effectiveEvent -notin @('StopFailure', 'Stop')) { exit 0 }
 $bulletPrefix = '^\s*(?:[\u25CF\u2022\u23FA\uFFFD?]{1,4}\s*)?'
 $broadPattern = '(?i)(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)'
 $syntheticBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:429|529)\b|you(?:''ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error|authentication_failed|authentication_error|invalid_grant)'
@@ -1990,7 +2086,7 @@ $errDetails = ($err + ' ' + $details).Trim()
 $lastTrimmed = if ($lastMsg) { $lastMsg.Trim() } else { '' }
 $isRateLimit = [bool]($errDetails -and ($errDetails -match $broadPattern))
 if ((-not $isRateLimit) -and $lastTrimmed) {
-    if ($eventName -eq 'StopFailure') {
+    if ($effectiveEvent -eq 'StopFailure') {
         $isRateLimit = [bool]($lastTrimmed -match $broadPattern)
     } elseif ($lastTrimmed.Length -le 400) {
         $isRateLimit = [bool]($lastTrimmed -match $syntheticBannerPattern)
@@ -2007,7 +2103,7 @@ if ($isRateLimit) {
     exit 0
 }
 $apiErrBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:|connection\s+lost\s+mid-response\b)'
-if ($eventName -eq 'Stop') {
+if ($effectiveEvent -eq 'Stop') {
     $isNonRlApiErr = [bool]($lastTrimmed -and ($lastTrimmed.Length -le 400) -and ($lastTrimmed -match $apiErrBannerPattern))
     if ((-not $stopActive) -and (-not $hasBg) -and (-not $isNonRlApiErr) -and $TurnEndPath) {
         $pState = Read-SafeJson $ProactiveStatePath

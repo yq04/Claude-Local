@@ -1,8 +1,9 @@
 // [INPUT]: 本地 Mihomo/Clash 候选配置路径及 running_core 进程发现的受限只读 YAML 投影（最多 2 MiB）。
-// [OUTPUT]: Mihomo 布尔/端口/DNS 投影与按生效顺序（prepend-rules -> rules -> append-rules）的 Claude/Persona/Yoti/Sift+Hexagon/Datadog 分流一致性结构诊断。
+// [OUTPUT]: Mihomo 布尔/多端口专属监听（`dedicated_listener_ports` 同时覆盖 `proxy:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由，保留 `dedicated_listener_port` 兼容）/DNS 投影与按生效顺序（prepend-rules -> rules -> append-rules）的 Claude/Persona/Yoti/Sift+Hexagon/Datadog 分流一致性结构诊断。
 // [POS]: risk_check 子模块：代理内核规则与 DNS 结构只读解析，显式跳过 proxies/authentication/secret 等敏感段落。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{config_source, MihomoAudit};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
@@ -109,6 +110,99 @@ fn project_resolvers(raw: &str, audit: &mut MihomoAudit) {
     }
 }
 
+fn is_non_proxy_target(target: &str) -> bool {
+    let t = target.trim().trim_matches(['"', '\'']).trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("DIRECT")
+        || t.eq_ignore_ascii_case("REJECT")
+        || t.eq_ignore_ascii_case("REJECT-DROP")
+        || t.eq_ignore_ascii_case("REJECT-NO-DROP")
+        || t.eq_ignore_ascii_case("PASS")
+}
+
+fn extract_in_name_from_compound_rule(cleaned: &str) -> Vec<String> {
+    let Some((op, after_op)) = cleaned.split_once(',') else {
+        return Vec::new();
+    };
+    let op_upper = op.trim().to_ascii_uppercase();
+    if !matches!(op_upper.as_str(), "AND" | "OR") {
+        return Vec::new();
+    }
+    let expr = after_op.trim();
+    if !expr.starts_with('(') {
+        return Vec::new();
+    }
+    let mut depth = 0usize;
+    let mut close_idx = None;
+    for (i, ch) in expr.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = close_idx else {
+        return Vec::new();
+    };
+    let rest = expr[end + 1..].trim();
+    let Some(after_comma) = rest.strip_prefix(',') else {
+        return Vec::new();
+    };
+    let target = after_comma.split(',').next().unwrap_or("").trim();
+    if is_non_proxy_target(target) {
+        return Vec::new();
+    }
+    let inner = &expr[1..end];
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut negated_depth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        if ch == '(' {
+            let before = inner[..i].trim_end();
+            let is_not = before
+                .strip_suffix(',')
+                .map(str::trim_end)
+                .is_some_and(|s| {
+                    let bytes = s.as_bytes();
+                    bytes.len() >= 3
+                        && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b"NOT")
+                        && (bytes.len() == 3
+                            || matches!(bytes[bytes.len() - 4], b'(' | b',' | b' ' | b'\t'))
+                });
+            if is_not {
+                negated_depth += 1;
+            }
+            stack.push((i, is_not));
+        } else if ch == ')' {
+            if let Some((start, was_not)) = stack.pop() {
+                if negated_depth == 0 {
+                    let seg = &inner[start + 1..i];
+                    if !seg.contains('(') && !seg.contains(')') {
+                        if let Some((rtype, val)) = seg.split_once(',') {
+                            if rtype.trim().eq_ignore_ascii_case("IN-NAME") {
+                                let name = val.trim().trim_matches(['"', '\'']).trim();
+                                if !name.is_empty() {
+                                    out.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if was_not {
+                    negated_depth = negated_depth.saturating_sub(1);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 仅对 Mihomo/Clash 配置做纯布尔/端口/规则命中特征扫描；跳过 proxies / proxy-providers 等敏感段落，零秘密提取。
 pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> MihomoAudit {
     let mut audit = MihomoAudit {
@@ -130,23 +224,60 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         IgnoredSecretSection,
     }
 
+    #[derive(Default)]
+    struct ParsedListener {
+        name: Option<String>,
+        port: Option<u16>,
+        has_proxy: bool,
+        explicit_non_proxy: bool,
+        is_proxy_type: bool,
+    }
+
     let mut section = Section::Root;
     let mut dns_subkey = "";
     let mut dns_child_indent = None;
     let mut tun_child_indent = None;
-    let mut current_listener_port: Option<u16> = None;
-    let mut current_listener_has_proxy = false;
-    let mut current_listener_is_proxy_type = false;
+    let mut tun_list_subkey = false;
+    let mut listener_item_indent: Option<usize> = None;
+    let mut listener_prop_indent: Option<usize> = None;
+    let mut parsed_listeners: Vec<ParsedListener> = Vec::new();
+    let mut current_listener: Option<ParsedListener> = None;
     let mut prepend_rule_lines: Vec<String> = Vec::new();
     let mut main_rule_lines: Vec<String> = Vec::new();
     let mut append_rule_lines: Vec<String> = Vec::new();
 
     let flush_listener =
-        |audit: &mut MihomoAudit, port: Option<u16>, has_proxy: bool, is_proxy_type: bool| {
-            if audit.dedicated_listener_port.is_none() && has_proxy && is_proxy_type {
-                audit.dedicated_listener_port = port;
+        |listeners: &mut Vec<ParsedListener>, cur: &mut Option<ParsedListener>| {
+            if let Some(listener) = cur.take() {
+                if listener.port.is_some() || listener.name.is_some() {
+                    listeners.push(listener);
+                }
             }
         };
+    let parse_listener_kv = |cur: &mut ParsedListener, k: &str, v: &str| {
+        let k = k.trim();
+        let v = v.trim().trim_matches(['"', '\'']).trim();
+        match k {
+            "name" if !v.is_empty() => cur.name = Some(v.to_string()),
+            "type" => {
+                let lower = v.to_ascii_lowercase();
+                if matches!(lower.as_str(), "mixed" | "socks" | "socks5" | "http") {
+                    cur.is_proxy_type = true;
+                }
+            }
+            "port" => cur.port = parse_yaml_u16(v),
+            "proxy" => {
+                if is_non_proxy_target(v) {
+                    cur.has_proxy = false;
+                    cur.explicit_non_proxy = true;
+                } else {
+                    cur.has_proxy = true;
+                    cur.explicit_non_proxy = false;
+                }
+            }
+            _ => {}
+        }
+    };
 
     for raw_line in content.lines() {
         let trimmed_comment = yaml_without_comment(raw_line).trim_end();
@@ -158,18 +289,14 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
 
         if indent == 0 && !line.starts_with('-') {
             if section == Section::Listeners {
-                flush_listener(
-                    &mut audit,
-                    current_listener_port.take(),
-                    current_listener_has_proxy,
-                    current_listener_is_proxy_type,
-                );
-                current_listener_has_proxy = false;
-                current_listener_is_proxy_type = false;
+                flush_listener(&mut parsed_listeners, &mut current_listener);
             }
             dns_subkey = "";
             dns_child_indent = None;
             tun_child_indent = None;
+            tun_list_subkey = false;
+            listener_item_indent = None;
+            listener_prop_indent = None;
             if let Some((key, rest)) = line.split_once(':') {
                 let key = key.trim();
                 let rest = rest.trim();
@@ -220,15 +347,39 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
             Section::IgnoredSecretSection | Section::Root => {}
             Section::Tun => {
                 let child_indent = *tun_child_indent.get_or_insert(indent);
+                if indent > child_indent && tun_list_subkey && line.starts_with('-') {
+                    continue;
+                }
                 if indent != child_indent {
                     audit.dns_projection_complete = false;
                     continue;
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    match k.trim() {
-                        "enable" => audit.tun_enabled = parse_yaml_bool(v),
-                        "strict-route" => audit.tun_strict_route = parse_yaml_bool(v),
-                        _ => {}
+                if !line.starts_with('-') {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k = k.trim();
+                        tun_list_subkey = matches!(
+                            k,
+                            "dns-hijack"
+                                | "inet4-route-exclude-address"
+                                | "inet6-route-exclude-address"
+                                | "inet4-route-address"
+                                | "inet6-route-address"
+                                | "route-exclude-address"
+                                | "route-address"
+                                | "include-interface"
+                                | "exclude-interface"
+                                | "include-uid"
+                                | "exclude-uid"
+                                | "include-package"
+                                | "exclude-package"
+                        ) && v.trim().is_empty();
+                        match k {
+                            "enable" => audit.tun_enabled = parse_yaml_bool(v),
+                            "strict-route" => audit.tun_strict_route = parse_yaml_bool(v),
+                            _ => {}
+                        }
+                    } else {
+                        tun_list_subkey = false;
                     }
                 }
             }
@@ -283,35 +434,40 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 }
             }
             Section::Listeners => {
-                let item = if let Some(stripped) = line.strip_prefix('-') {
-                    flush_listener(
-                        &mut audit,
-                        current_listener_port.take(),
-                        current_listener_has_proxy,
-                        current_listener_is_proxy_type,
-                    );
-                    current_listener_has_proxy = false;
-                    current_listener_is_proxy_type = false;
-                    stripped.trim()
+                let item = if line.starts_with('-') {
+                    let item_indent = *listener_item_indent.get_or_insert(indent);
+                    if indent != item_indent {
+                        // Nested sequence under a listener sub-key (e.g. `users:\n  - username: ...`).
+                        continue;
+                    }
+                    flush_listener(&mut parsed_listeners, &mut current_listener);
+                    current_listener = Some(ParsedListener::default());
+                    listener_prop_indent = None;
+                    line[1..].trim()
                 } else {
+                    if let Some(item_indent) = listener_item_indent {
+                        if indent <= item_indent {
+                            continue;
+                        }
+                        let prop_indent = *listener_prop_indent.get_or_insert(indent);
+                        if indent != prop_indent {
+                            continue;
+                        }
+                    }
                     line
                 };
-                if let Some((k, v)) = item.split_once(':') {
-                    let k = k.trim();
-                    let v = v.trim().trim_matches(['"', '\'']);
-                    match k {
-                        "type" => {
-                            let lower = v.to_ascii_lowercase();
-                            if matches!(lower.as_str(), "mixed" | "socks" | "socks5" | "http") {
-                                current_listener_is_proxy_type = true;
-                            }
+                if item.is_empty() {
+                    continue;
+                }
+                let cur = current_listener.get_or_insert_with(ParsedListener::default);
+                if let Some(inner) = item.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    for pair in inner.split(',') {
+                        if let Some((k, v)) = pair.split_once(':') {
+                            parse_listener_kv(cur, k, v);
                         }
-                        "port" => current_listener_port = parse_yaml_u16(v),
-                        "proxy" if !v.is_empty() && !v.eq_ignore_ascii_case("DIRECT") => {
-                            current_listener_has_proxy = true;
-                        }
-                        _ => {}
                     }
+                } else if let Some((k, v)) = item.split_once(':') {
+                    parse_listener_kv(cur, k, v);
                 }
             }
             Section::PrependRules => {
@@ -355,7 +511,12 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         false
     }
 
+    if section == Section::Listeners {
+        flush_listener(&mut parsed_listeners, &mut current_listener);
+    }
+
     let mut seen_unresolved_ip_rule = false;
+    let mut in_name_routed_listeners: HashSet<String> = HashSet::new();
     let mut claude_group: Option<String> = None;
     let mut kyc_groups: Vec<String> = Vec::new();
     let mut sift_groups: Vec<String> = Vec::new();
@@ -385,11 +546,21 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                     || upper_head.starts_with("OR,")
                     || upper_head.starts_with("NOT,")
                 {
+                    for listener_name in extract_in_name_from_compound_rule(cleaned) {
+                        in_name_routed_listeners.insert(listener_name);
+                    }
                     continue;
                 }
                 let parts: Vec<&str> = cleaned.split(',').map(str::trim).collect();
                 if parts.len() >= 3 {
                     let rtype = parts[0].to_ascii_uppercase();
+                    if rtype == "IN-NAME" {
+                        let listener_name = parts[1].trim().trim_matches(['"', '\'']).trim();
+                        if !listener_name.is_empty() && !is_non_proxy_target(parts[2]) {
+                            in_name_routed_listeners.insert(listener_name.to_string());
+                        }
+                        continue;
+                    }
                     let pattern = parts[1].trim_start_matches('.').to_ascii_lowercase();
                     let target = parts[2];
                     let has_no_resolve = parts[3..]
@@ -506,14 +677,25 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
             }
         };
 
-    if section == Section::Listeners {
-        flush_listener(
-            &mut audit,
-            current_listener_port,
-            current_listener_has_proxy,
-            current_listener_is_proxy_type,
-        );
+    for listener in parsed_listeners {
+        let Some(port) = listener.port else {
+            continue;
+        };
+        if !listener.is_proxy_type {
+            continue;
+        }
+        let routed_by_in_name = !listener.explicit_non_proxy
+            && listener
+                .name
+                .as_deref()
+                .is_some_and(|n| in_name_routed_listeners.contains(n));
+        if (listener.has_proxy || routed_by_in_name)
+            && !audit.dedicated_listener_ports.contains(&port)
+        {
+            audit.dedicated_listener_ports.push(port);
+        }
     }
+    audit.dedicated_listener_port = audit.dedicated_listener_ports.first().copied();
 
     audit
 }

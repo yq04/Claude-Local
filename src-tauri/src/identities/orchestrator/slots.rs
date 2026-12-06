@@ -1292,8 +1292,14 @@ pub(crate) fn slot_acquire_in(
             return slot_acquire_error("error", "relay.error.targetSlotBusy");
         }
         let sum = summaries.get(&acct.id).cloned().unwrap_or_default();
-        let proxy = match resolve_slot_proxy(&acct.id, &sum, &eval.config, home, proxy_override_opt)
-        {
+        let proxy = match resolve_slot_proxy(
+            &acct.id,
+            &sum,
+            &eval.config,
+            vault,
+            home,
+            proxy_override_opt,
+        ) {
             Ok(p) => p,
             Err(e) => return slot_acquire_error("error", &e),
         };
@@ -1334,8 +1340,14 @@ pub(crate) fn slot_acquire_in(
                 continue;
             };
             let sum = summaries.get(&acct.id).cloned().unwrap_or_default();
-            let proxy =
-                match resolve_slot_proxy(&acct.id, &sum, &eval.config, home, proxy_override_opt) {
+            let proxy = match resolve_slot_proxy(
+                &acct.id,
+                &sum,
+                &eval.config,
+                vault,
+                home,
+                proxy_override_opt,
+            ) {
                     Ok(p) => p,
                     Err(e) => return slot_acquire_error("error", &e),
                 };

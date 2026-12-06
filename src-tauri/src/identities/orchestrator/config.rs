@@ -1,5 +1,5 @@
 // [INPUT]: app_data_dir/smart_relay_v1.json、~/.claude/settings(.local).json 代理配置与 .orchestrate.lock 跨进程锁文件。
-// [OUTPUT]: SmartRelayConfig 序列化/反序列化（默认 spentThresholdPct=98 支持 80/85/90/95/98/100、默认 maxSameExitConcurrency=1 且兼容 1..=5、含跨切号持久化的 defaultCliModel / defaultCliEffort / relayHandoffMode，兼容旧版 sunkOrder/rotationTick 零编译告警）、严格/宽容配置归一化、HTTP 代理严格校验与转换、子代理环境净化键表及跨进程文件锁守卫。
+// [OUTPUT]: SmartRelayConfig 序列化/反序列化（默认 spentThresholdPct=98 支持 80/85/90/95/98/100、默认 maxSameExitConcurrency=1 且兼容 1..=5、含跨切号持久化的 defaultCliModel / defaultCliEffort / relayHandoffMode，兼容旧版 sunkOrder/rotationTick 零编译告警）、严格/宽容配置归一化（统一禁止/剥离 slot_proxies 中的 "current" 临时键）、已删身份残留清理（remove_account_entries）、HTTP 代理严格校验与转换、子代理环境净化键表及跨进程文件锁守卫。
 // [POS]: orchestrator 配置、常量与跨进程互斥基础设施层；纯本地私有文件读写，不发起网络请求。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::super::private;
@@ -486,7 +486,7 @@ pub(crate) fn validate_config_strict(mut cfg: SmartRelayConfig) -> Result<SmartR
     let mut clean_proxies = BTreeMap::new();
     for (k, v) in cfg.slot_proxies {
         let key = k.trim();
-        if !safe_record_key(key) {
+        if key == "current" || !safe_record_key(key) {
             return Err("relay.error.invalidSlotProxy".into());
         }
         if v.chars().any(char::is_control) {
@@ -551,7 +551,7 @@ fn normalize_config_lenient(mut cfg: SmartRelayConfig) -> SmartRelayConfig {
     let mut clean_proxies = BTreeMap::new();
     for (k, v) in cfg.slot_proxies {
         let key = k.trim();
-        if safe_record_key(key) {
+        if key != "current" && safe_record_key(key) {
             if let Ok(valid) = validate_http_proxy(&v) {
                 clean_proxies.insert(key.to_string(), valid);
             }
@@ -578,6 +578,50 @@ pub(crate) fn save_config(app_data_dir: &Path, cfg: &SmartRelayConfig) -> Result
     }
     private::directory(app_data_dir)?;
     private::write(&app_data_dir.join(SMART_RELAY_FILE), &bytes)
+}
+
+/// Removes all persisted SmartRelay references to a deleted formal identity ID without creating
+/// a brand-new `smart_relay_v1.json` when none exists yet. Caller holds `.orchestrate.lock`.
+pub(crate) fn remove_account_entries(app_data_dir: &Path, id: &str) {
+    let clean_id = id.trim();
+    if clean_id.is_empty() || clean_id == "current" {
+        return;
+    }
+    let path = app_data_dir.join(SMART_RELAY_FILE);
+    if fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let mut cfg = load_config(app_data_dir);
+    let mut changed = false;
+    if cfg.slot_proxies.remove(clean_id).is_some() {
+        changed = true;
+    }
+    let prev_excluded = cfg.excluded_account_ids.len();
+    cfg.excluded_account_ids.retain(|x| x != clean_id);
+    if cfg.excluded_account_ids.len() != prev_excluded {
+        changed = true;
+    }
+    if cfg.cooldown_until_sec.remove(clean_id).is_some() {
+        changed = true;
+    }
+    if cfg.sunk_order.remove(clean_id).is_some() {
+        changed = true;
+    }
+    if cfg.rotation_tick.remove(clean_id).is_some() {
+        changed = true;
+    }
+    if cfg.preferred_account_id.as_deref() == Some(clean_id) {
+        cfg.preferred_account_id = None;
+        changed = true;
+    }
+    if cfg.no_return_account_id.as_deref() == Some(clean_id) {
+        cfg.no_return_account_id = None;
+        cfg.no_return_until_sec = 0;
+        changed = true;
+    }
+    if changed {
+        let _ = save_config(app_data_dir, &cfg);
+    }
 }
 
 pub(super) fn read_safe_value(path: &Path, max_bytes: u64) -> Option<Value> {

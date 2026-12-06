@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Local identity records, passive/online quota snapshots (including Reset Card grants), current timestamp, browser localStorage, and native orchestrator view (`cli_default_proxy`, handoff checkpoints).
- * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation, browser-slot exit alignment & >=3 multi-cluster exit detection (validateSlotHttpProxy / isSlotBrowserProxyAligned / findSameExitClusterWarning), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
+ * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
  * [POS]: Pure frontend multi-account rotation & smart relay model; default OFF, never terminates running claude.exe or bypasses vault isolation.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -407,6 +407,98 @@ export function isSlotBrowserProxyAligned(
   return normBrowser === normCli;
 }
 
+/**
+ * Converts a browser proxy URL (`socks5://`, `socks5h://`, `http://`, `https://`) into a strict
+ * validated `http://host:port` CLI slot proxy URL (normalizing loopback hosts to `127.0.0.1`).
+ * Returns `''` for empty, credentialed, or invalid values.
+ */
+export function browserProxyToSlotHttpProxy(raw: string | null | undefined): string {
+  const source = typeof raw === 'string' ? raw.trim() : '';
+  if (!source || /[\u0000-\u001f\u007f\s]/.test(source)) return '';
+  const schemeMatch = source.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
+  let rest = source;
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (!['http', 'https', 'socks5', 'socks5h', 'socks4', 'socks4a'].includes(scheme)) {
+      return '';
+    }
+    rest = schemeMatch[2];
+  }
+  rest = rest.replace(/\/+$/, '');
+  if (!rest || /[/?#@\\]/.test(rest)) return '';
+  const loopbackPortMatch = rest.match(/^(?:127\.0\.0\.1|localhost|\[::1\]|::1):(\d{1,5})$/i);
+  const candidate = loopbackPortMatch
+    ? `http://127.0.0.1:${loopbackPortMatch[1]}`
+    : `http://${rest}`;
+  const res = validateSlotHttpProxy(candidate);
+  return res.ok ? res.normalized : '';
+}
+
+export function isLoopbackHttpProxy(raw: string | null | undefined): boolean {
+  const res = validateSlotHttpProxy(typeof raw === 'string' ? raw : '');
+  if (!res.ok || !res.normalized) return false;
+  return /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/i.test(res.normalized);
+}
+
+export function formatCompactProxyEndpoint(raw: string | null | undefined): string {
+  const source = typeof raw === 'string' ? raw.trim() : '';
+  if (!source) return '';
+  const norm = normalizeProxyAuthority(source);
+  if (!norm) return '';
+  const m = norm.match(/^127\.0\.0\.1:(\d{1,5})$/);
+  return m ? `:${m[1]}` : norm;
+}
+
+/**
+ * Resolves an account's effective CLI proxy matching the modal row pill & switch baseline rules:
+ * explicit `slotProxies[id]` > global baseline `cliDefaultProxy` (when defined, including `null` for direct) >
+ * `summaryProxy` (only when `cliDefaultProxy === undefined`).
+ */
+export function resolveEffectiveSlotCliProxy(
+  accountId: string | null | undefined,
+  summaryProxy: string | null | undefined,
+  slotProxies: Record<string, string>,
+  cliDefaultProxy: string | null | undefined,
+): string {
+  const id = typeof accountId === 'string' ? accountId.trim() : '';
+  const pinned = id && id !== 'current' ? (slotProxies?.[id] ?? '').trim() : '';
+  if (pinned) return pinned;
+  if (cliDefaultProxy !== undefined) {
+    const fallback = (cliDefaultProxy ?? '').trim();
+    if (!fallback) return '';
+    return browserProxyToSlotHttpProxy(fallback) || fallback;
+  }
+  const sum = (summaryProxy ?? '').trim();
+  if (!sum) return '';
+  return browserProxyToSlotHttpProxy(sum) || sum;
+}
+
+/**
+ * Finds saved formal accounts that do not yet have an explicit `slotProxies[id]` entry but have
+ * a bound browser slot with a valid loopback proxy, ready for one-click bulk locking.
+ */
+export function collectBrowserProxyLockCandidates(
+  accountIds: ReadonlyArray<string>,
+  slotProxies: Record<string, string>,
+  slotBrowserProxies: Record<string, {proxy: string; running: boolean}> | null | undefined,
+): Array<{id: string; httpProxy: string}> {
+  if (!slotBrowserProxies) return [];
+  const out: Array<{id: string; httpProxy: string}> = [];
+  const seen = new Set<string>();
+  for (const rawId of accountIds) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || id === 'current' || seen.has(id)) continue;
+    seen.add(id);
+    if ((slotProxies?.[id] ?? '').trim()) continue;
+    const browserProxy = slotBrowserProxies[id]?.proxy;
+    const httpProxy = browserProxyToSlotHttpProxy(browserProxy);
+    if (httpProxy && isLoopbackHttpProxy(httpProxy)) {
+      out.push({id, httpProxy});
+    }
+  }
+  return out;
+}
+
 export type SameExitClusterSummary = {
   endpoint: string;
   count: number;
@@ -432,8 +524,10 @@ export function findSameExitClusterWarning(
   const counts = new Map<string, number>();
   for (const entry of entries) {
     if (!entry || entry.isIncluded !== true) continue;
-    const explicit = (slotProxies?.[entry.id] || entry.proxy || '').trim();
-    const rawProxy = explicit || resolvedFallback;
+    const pinned = entry.id && entry.id !== 'current' ? (slotProxies?.[entry.id] ?? '').trim() : '';
+    const rawProxy =
+      pinned ||
+      (fallbackHttpProxy !== undefined ? resolvedFallback : (entry.proxy || '').trim() || resolvedFallback);
     if (!rawProxy) continue;
     const endpoint = normalizeClusterEndpoint(rawProxy, resolvedFallback || '127.0.0.1:7899');
     counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1);
@@ -474,7 +568,7 @@ function sanitizeSlotProxies(raw: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     const id = typeof key === 'string' ? key.trim() : '';
-    if (!id || id.length > 80 || typeof val !== 'string') continue;
+    if (!id || id === 'current' || id.length > 80 || typeof val !== 'string') continue;
     const res = validateSlotHttpProxy(val);
     if (res.ok && res.normalized) {
       out[id] = res.normalized;

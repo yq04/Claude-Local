@@ -1,5 +1,5 @@
-// [INPUT]: 身份 SQLite 绑定、smart_relay_v1.json 槽位代理、独立浏览器根目录、受限配置和用户确认后的切换事务。
-// [OUTPUT]: 强制新分配 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认新建 `"legacy"`，同时 `ensure_identity_slot` 兼容既有已绑定历史 `"legacy"` 资料不回写不报错）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`（取消启动前过早清除 Kill-Switch 告警）、按需具化并自愈槽位、只读槽位代理快照与同步，以及单/双重故障恢复阻断。
+// [INPUT]: 身份 SQLite 绑定与 proxy_baseline 全局基线、smart_relay_v1.json 槽位代理、独立浏览器根目录、受限配置和用户确认后的切换事务。
+// [OUTPUT]: 强制新分配 32-hex `contexts/<slot_id>` 隔离资料（`isolated_slot_path` 拒认新建 `"legacy"`，同时 `ensure_identity_slot` 兼容既有已绑定历史 `"legacy"` 资料不回写不报错）与非零随机种子兜底、经 `Cleaner < SlotGate(字典序) < Browser::gate` 协调的两阶段 `transition`/`switch_warming_browser`/`detach_warming_browser`/`delete_saved`、按 `slotProxies -> proxy_baseline -> root -> donor` 具化并仅在非显式直连的空代理时自愈（绝不覆盖既有手动非空代理或经 `proxy.direct` 标记的显式直连配置）、只读单槽位代理查询（`read_slot_proxy`）、全槽位代理快照与基线感知同步，以及单/双重故障恢复阻断。
 // [POS]: 身份与浏览器的协调边界；资料不压缩、不复制、不合并 Cookie，失败状态如实返回。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -388,7 +388,7 @@ pub(super) fn ensure_slot_with_home_and_policy(
                 base.native_graphics = active_cfg.native_graphics;
             }
             let claude_socks = claude_home
-                .and_then(|home| crate::identities::read_claude_dir_http_proxy(&home.join(".claude")))
+                .and_then(|home| crate::identities::effective_global_proxy_with_db(db, home))
                 .and_then(|http_proxy| cli_http_proxy_to_browser_socks5(&http_proxy));
             if let Some(sp) = slot_proxy {
                 base.proxy = sp;
@@ -430,33 +430,37 @@ pub(super) fn ensure_slot_with_home_and_policy(
             let donor = find_active_or_consensus_donor(root, db, slot);
             let slot_proxy = resolve_slot_owner_id(root, slot)
                 .and_then(|owner| read_smart_relay_slot_proxy(root, &owner));
-            if let Some(sp) = slot_proxy {
-                if existing.proxy != sp {
-                    existing.proxy = sp;
-                    dirty = true;
+            let direct_marker = path.join(DIRECT_PROXY_MARKER);
+            profile::check_path(root, &direct_marker)?;
+            if existing.proxy.trim().is_empty() {
+                if !direct_marker.exists() {
+                    let candidate = slot_proxy
+                        .or_else(|| {
+                            claude_home
+                                .and_then(|home| {
+                                    crate::identities::effective_global_proxy_with_db(db, home)
+                                })
+                                .and_then(|hp| cli_http_proxy_to_browser_socks5(&hp))
+                        })
+                        .or_else(|| {
+                            donor
+                                .as_ref()
+                                .map(|d| d.proxy.clone())
+                                .filter(|p| is_loopback_browser_proxy(p))
+                        })
+                        .or_else(|| {
+                            config::load(root)
+                                .ok()
+                                .map(|r| r.proxy)
+                                .filter(|p| is_loopback_browser_proxy(p))
+                        });
+                    if let Some(healed_proxy) = candidate {
+                        existing.proxy = healed_proxy;
+                        dirty = true;
+                    }
                 }
-            } else if existing.proxy.trim().is_empty() {
-                let candidate = claude_home
-                    .and_then(|home| {
-                        crate::identities::read_claude_dir_http_proxy(&home.join(".claude"))
-                    })
-                    .and_then(|hp| cli_http_proxy_to_browser_socks5(&hp))
-                    .or_else(|| {
-                        donor
-                            .as_ref()
-                            .map(|d| d.proxy.clone())
-                            .filter(|p| is_loopback_browser_proxy(p))
-                    })
-                    .or_else(|| {
-                        config::load(root)
-                            .ok()
-                            .map(|r| r.proxy)
-                            .filter(|p| is_loopback_browser_proxy(p))
-                    });
-                if let Some(healed_proxy) = candidate {
-                    existing.proxy = healed_proxy;
-                    dirty = true;
-                }
+            } else if direct_marker.exists() {
+                let _ = set_explicit_direct_proxy(root, &path, false);
             }
             if existing.follow_machine && host_restricted {
                 if let Some(ref d) = donor {
@@ -490,6 +494,34 @@ pub(super) fn ensure_slot(root: &Path, db: &Database, slot: &str) -> Result<Path
     };
     ensure_slot_with_home(root, db, slot, claude_home.as_deref())
 }
+const DIRECT_PROXY_MARKER: &str = "proxy.direct";
+
+pub(super) fn set_explicit_direct_proxy(
+    root: &Path,
+    scope: &Path,
+    is_direct: bool,
+) -> Result<(), String> {
+    let marker = scope.join(DIRECT_PROXY_MARKER);
+    profile::check_path(root, &marker)?;
+    if is_direct {
+        private::write(&marker, b"1")?;
+    } else if fs::symlink_metadata(&marker).is_ok() {
+        fs::remove_file(&marker).map_err(|_| "无法更新浏览器直连代理标记。".to_string())?;
+        private::sync_parent(&marker);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_slot_proxy(browser_root: &Path, slot: &str) -> Option<String> {
+    let scope = slot_path(browser_root, slot).ok()?;
+    if !scope.join("config.json").is_file() {
+        return None;
+    }
+    let cfg = config::load(&scope).ok()?;
+    let trimmed = cfg.proxy.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub(crate) fn bound_slot_browser_proxies(
     browser_root: &Path,
     db: &Database,
@@ -568,7 +600,7 @@ pub(super) fn sync_identity_browser_proxy_in(
         .slot_proxies
         .get(id)
         .and_then(|raw| crate::identities::orchestrator::config::normalize_proxy_to_http(raw))
-        .or_else(|| crate::identities::read_claude_dir_http_proxy(&claude_home.join(".claude")));
+        .or_else(|| crate::identities::effective_global_proxy_with_db(&db, claude_home));
     let target_proxy = match effective_http {
         Some(ref http) => cli_http_proxy_to_browser_socks5(http)
             .ok_or_else(|| "CLI 代理地址格式无效，无法同步到浏览器。".to_string())?,
@@ -577,9 +609,10 @@ pub(super) fn sync_identity_browser_proxy_in(
     let mut cfg = config::load(&scope)?;
     let changed = cfg.proxy != target_proxy;
     if changed {
-        cfg.proxy = target_proxy;
+        cfg.proxy = target_proxy.clone();
         config::save(&scope, &cfg)?;
     }
+    set_explicit_direct_proxy(browser_root, &scope, target_proxy.is_empty())?;
     let is_active = db.browser_slot()? == slot;
     Ok((slot, changed, is_active))
 }

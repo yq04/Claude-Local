@@ -1,12 +1,12 @@
 // [INPUT]: vault（records/summaries/web_metadata/manual_subscriptions）、SmartRelayConfig、cli-slots 实时会话与当前时间锚点。
-// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
+// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、统一以 `proxy_baseline` 为全局回退源的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
 // [POS]: orchestrator 纯计算与状态投影层；只读聚合身份与配额状态，不修改归档或槽位凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
     config::{
-        load_config, normalize_proxy_to_http, read_claude_dir_http_proxy, validate_http_proxy,
-        SmartRelayConfig, CLI_SLOTS_DIR, GRANT_EXPIRING_SOON_SEC, SLOT_DRIFTED_FILE,
-        SMART_RELAY_FILE, SMART_RELAY_MAX_BYTES, VALID_SPENT_THRESHOLDS, VALID_STRATEGIES,
+        load_config, normalize_proxy_to_http, validate_http_proxy, SmartRelayConfig, CLI_SLOTS_DIR,
+        GRANT_EXPIRING_SOON_SEC, SLOT_DRIFTED_FILE, SMART_RELAY_FILE, SMART_RELAY_MAX_BYTES,
+        VALID_SPENT_THRESHOLDS, VALID_STRATEGIES,
     },
     slots::{scan_active_slots, slot_sessions_by_record},
 };
@@ -253,11 +253,11 @@ pub(crate) fn active_reset_cards(web: &online::WebMetadata, now_sec: u64) -> (u3
     )
 }
 
-pub(super) fn resolve_slot_proxy(
+pub(super) fn resolve_slot_proxy_with_fallback(
     id: &str,
     summary: &profile::Summary,
     config: &SmartRelayConfig,
-    home: &Path,
+    global_default_proxy: Option<&str>,
     proxy_override: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let Some(raw) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -269,7 +269,19 @@ pub(super) fn resolve_slot_proxy(
     if let Some(from_summary) = summary.proxy.as_deref().and_then(normalize_proxy_to_http) {
         return Ok(Some(from_summary));
     }
-    Ok(read_claude_dir_http_proxy(&home.join(".claude")))
+    Ok(global_default_proxy.map(str::to_string))
+}
+
+pub(super) fn resolve_slot_proxy(
+    id: &str,
+    summary: &profile::Summary,
+    config: &SmartRelayConfig,
+    vault: &Path,
+    home: &Path,
+    proxy_override: Option<&str>,
+) -> Result<Option<String>, String> {
+    let fallback = crate::identities::effective_global_proxy(vault, home);
+    resolve_slot_proxy_with_fallback(id, summary, config, fallback.as_deref(), proxy_override)
 }
 
 fn hydrate_summaries(
@@ -374,7 +386,7 @@ fn compute_account_and_meta(
     is_current: bool,
     config: &SmartRelayConfig,
     effective_strategy: &str,
-    home: &Path,
+    global_default_proxy: Option<&str>,
     slot_dir: &Path,
     slot_pids: Vec<i32>,
     now_sec: u64,
@@ -583,9 +595,15 @@ fn compute_account_and_meta(
         .filter(|&exp| exp > now_sec)
         .map(|exp| exp / 3600);
 
-    let proxy = resolve_slot_proxy(&rec.id, summary, config, home, None)
-        .ok()
-        .flatten();
+    let proxy = resolve_slot_proxy_with_fallback(
+        &rec.id,
+        summary,
+        config,
+        global_default_proxy,
+        None,
+    )
+    .ok()
+    .flatten();
     let drifted = slot_dir.join(SLOT_DRIFTED_FILE).exists();
 
     let view = AccountView {
@@ -1024,6 +1042,7 @@ fn evaluate_pool_with_context(
         }
     }
     let active_slots = scan_active_slots(app_data_dir, &slot_pids_map, now_sec);
+    let global_default_proxy = crate::identities::effective_global_proxy_with_db(&db, home);
 
     let slots_root = app_data_dir.join(CLI_SLOTS_DIR);
     let mut accounts = Vec::with_capacity(records.len());
@@ -1038,7 +1057,7 @@ fn evaluate_pool_with_context(
             rec.id == active,
             &config,
             &effective_strategy,
-            home,
+            global_default_proxy.as_deref(),
             &slots_root.join(&rec.id),
             pids,
             now_sec,
@@ -1318,7 +1337,7 @@ pub(crate) fn orchestrator_state_with_overrides_in(
             && m.len() <= SMART_RELAY_MAX_BYTES as u64
             && private::safe(&cfg_path).is_ok()
     });
-    let cli_default_proxy = read_claude_dir_http_proxy(&home.join(".claude"));
+    let cli_default_proxy = crate::identities::effective_global_proxy(vault, home);
     Ok(OrchestratorStateView {
         schema: 1,
         ok: true,

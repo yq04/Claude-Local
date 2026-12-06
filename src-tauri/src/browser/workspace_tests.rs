@@ -438,3 +438,171 @@ fn to_browser_proxy_from_raw_handles_multibyte_utf8_and_trailing_slash_without_p
         Some("socks5://127.0.0.1:7899")
     );
 }
+
+#[test]
+fn browser_slots_use_proxy_baseline_and_ensure_never_rolls_back_manual_non_empty_proxy() {
+    let fixture = tests::sample();
+    let root = fixture.join("browser");
+    let home = fixture.join("home");
+    let claude_dir = home.join(".claude");
+    crate::identities::private::directory(&root).unwrap();
+    crate::identities::private::directory(&claude_dir).unwrap();
+
+    // Live ~/.claude/settings.json holds active slot A's override (:7901), while proxy_baseline holds global :7899.
+    fs::write(
+        claude_dir.join("settings.json"),
+        br#"{"env":{"HTTPS_PROXY":"http://127.0.0.1:7901"}}"#,
+    )
+    .unwrap();
+
+    let mut db = workspaces::database(&root).unwrap();
+    let id_b = crate::identities::new_id().unwrap();
+    let id_c = crate::identities::new_id().unwrap();
+    for (id, name, acct) in [(&id_b, "Acct B", "acct-b"), (&id_c, "Acct C", "acct-c")] {
+        db.remember(&crate::identities::database::Record {
+            id: id.clone(),
+            name: name.into(),
+            archive: format!("{id}.baga"),
+            saved_at: 1_760_000_000,
+            bytes: 1,
+            policy: crate::identities::Policy::default(),
+            empty: false,
+            account_key: Some(acct.into()),
+        })
+        .unwrap();
+    }
+    db.configure_browser(true, false, Some(&id_b)).unwrap();
+    let (slot_b, _) = db.ensure_identity_binding(&id_b).unwrap();
+    let (slot_c, _) = db.ensure_identity_binding(&id_c).unwrap();
+
+    // Write proxy_baseline in SQLite directly via Database::set_state.
+    let baseline_json = serde_json::json!({
+        "settings_env": {"HTTPS_PROXY": "http://127.0.0.1:7899"},
+        "settings_local_env": null,
+        "applied_slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "applied_proxy": "http://127.0.0.1:7901"
+    })
+    .to_string();
+    db.set_state("proxy_baseline", &baseline_json).unwrap();
+
+    // Pin slotProxies only on id_c -> :19090.
+    let mut relay_cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+    relay_cfg
+        .slot_proxies
+        .insert(id_c.clone(), "http://127.0.0.1:19090".into());
+    crate::identities::orchestrator::save_config(&fixture, &relay_cfg).unwrap();
+
+    // 1. New unpinned slot B initializes from proxy_baseline (:7899), NOT live override (:7901)!
+    let scope_b =
+        workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_b, Some(&home), true)
+            .unwrap();
+    assert_eq!(
+        config::load(&scope_b).unwrap().proxy,
+        "socks5://127.0.0.1:7899"
+    );
+
+    // 2. Empty proxy auto-heal on unpinned slot B heals from proxy_baseline (:7899), NOT :7901!
+    let mut empty_b = config::load(&scope_b).unwrap();
+    empty_b.proxy.clear();
+    config::save(&scope_b, &empty_b).unwrap();
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_b, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_b).unwrap().proxy,
+        "socks5://127.0.0.1:7899"
+    );
+
+    // 3. sync_identity_browser_proxy_in on unpinned id_b syncs to baseline (:7899), NOT :7901!
+    let mut custom_b = config::load(&scope_b).unwrap();
+    custom_b.proxy = "socks5://127.0.0.1:22222".into();
+    config::save(&scope_b, &custom_b).unwrap();
+    let (_, changed, _) = workspaces::sync_identity_browser_proxy_in(
+        &root,
+        &fixture,
+        &home,
+        &id_b,
+        &|_| Ok(false),
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(
+        config::load(&scope_b).unwrap().proxy,
+        "socks5://127.0.0.1:7899"
+    );
+
+    // 4. Slot C initializes from slotProxies[id_c] (:19090), then manual edit (:23333) MUST NOT be rolled back by ensure!
+    let scope_c =
+        workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_c, Some(&home), true)
+            .unwrap();
+    assert_eq!(
+        config::load(&scope_c).unwrap().proxy,
+        "socks5://127.0.0.1:19090"
+    );
+    let mut manual_c = config::load(&scope_c).unwrap();
+    manual_c.proxy = "socks5://127.0.0.1:23333".into();
+    config::save(&scope_c, &manual_c).unwrap();
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_c, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_c).unwrap().proxy,
+        "socks5://127.0.0.1:23333",
+        "ensure must never silently roll back a user-saved non-empty browser proxy"
+    );
+
+    // 5. Clearing scope_c proxy to empty WITHOUT explicit direct marker still auto-heals from slotProxies[id_c] (:19090).
+    manual_c.proxy.clear();
+    config::save(&scope_c, &manual_c).unwrap();
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_c, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_c).unwrap().proxy,
+        "socks5://127.0.0.1:19090"
+    );
+
+    // 6. Explicit direct save (browser_save saving empty proxy + proxy.direct marker) MUST survive ensure!
+    manual_c.proxy.clear();
+    config::save(&scope_c, &manual_c).unwrap();
+    workspaces::set_explicit_direct_proxy(&root, &scope_c, true).unwrap();
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_c, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_c).unwrap().proxy,
+        "",
+        "explicit direct browser_save must survive subsequent workspaces::ensure / browser_launch"
+    );
+
+    // 7. Re-setting a non-empty proxy clears the direct marker cleanly.
+    manual_c.proxy = "socks5://127.0.0.1:24444".into();
+    config::save(&scope_c, &manual_c).unwrap();
+    workspaces::set_explicit_direct_proxy(&root, &scope_c, false).unwrap();
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_c, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_c).unwrap().proxy,
+        "socks5://127.0.0.1:24444"
+    );
+
+    // 8. Syncing an unpinned slot against a direct global baseline sets explicit direct and survives ensure!
+    let direct_baseline = serde_json::json!({
+        "settings_env": null,
+        "settings_local_env": null,
+        "applied_slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "applied_proxy": "http://127.0.0.1:7901"
+    })
+    .to_string();
+    db.set_state("proxy_baseline", &direct_baseline).unwrap();
+    let (_, changed_direct, _) = workspaces::sync_identity_browser_proxy_in(
+        &root,
+        &fixture,
+        &home,
+        &id_b,
+        &|_| Ok(false),
+    )
+    .unwrap();
+    assert!(changed_direct);
+    assert_eq!(config::load(&scope_b).unwrap().proxy, "");
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_b, Some(&home), true).unwrap();
+    assert_eq!(
+        config::load(&scope_b).unwrap().proxy,
+        "",
+        "direct baseline synced to browser must survive subsequent ensure"
+    );
+
+    drop(db);
+    fs::remove_dir_all(fixture).unwrap();
+}

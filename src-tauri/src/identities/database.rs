@@ -319,7 +319,7 @@ impl Database {
             .optional()
             .map_err(error)
     }
-    pub(super) fn set_state(&self, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set_state(&self, key: &str, value: &str) -> Result<(), String> {
         self.connection
             .execute(
                 "INSERT OR REPLACE INTO state VALUES(?1,?2)",

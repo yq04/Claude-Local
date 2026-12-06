@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Controlled state and action callbacks for return-to-CLI browser, snapshot, switch/promote/recover review, deletion, browser review, rename, and subscription expiry/plan calibration dialogs.
+ * [INPUT]: Controlled state, effective slot/baseline proxy projections, and action callbacks for return-to-CLI browser, snapshot, switch/promote/recover review, deletion, browser review, rename, and subscription expiry/plan calibration dialogs.
  * [OUTPUT]: `IdentityActionDialogs` rendering all seven action modals for `IdentityPanel` with zero internal ownership of mutations.
  * [POS]: Submodule of `src/identities.tsx`; preserves exact `data-*` selectors, AlertDialog focus/cancel contracts, and `fallbackFocusRef={quotaOpenerRef}` on the expiry editor.
  * [PROTOCOL]: Update this header and `src/CLAUDE.md` when adding or modifying identity action dialogs.
@@ -30,6 +30,8 @@ export interface IdentityActionDialogsProps {
   kept: string[];
   removed: string[];
   proxyChanged: boolean;
+  currentEffectiveProxy?: string;
+  targetEffectiveProxy?: string;
   hasBackgroundDaemonOnly: boolean;
   hasInteractiveChildShells: boolean;
   interactiveChildShells: string[];
@@ -181,6 +183,8 @@ export function IdentityActionDialogs({
   kept,
   removed,
   proxyChanged,
+  currentEffectiveProxy,
+  targetEffectiveProxy,
   hasBackgroundDaemonOnly,
   hasInteractiveChildShells,
   interactiveChildShells,
@@ -233,6 +237,16 @@ export function IdentityActionDialogs({
   onLaunchRelayTerminal,
   t,
 }: IdentityActionDialogsProps) {
+  const shownCurrentProxy =
+    currentEffectiveProxy !== undefined ? currentEffectiveProxy.trim() : (current?.proxy ?? '').trim();
+  const shownTargetProxy =
+    typeof review === 'object' && review
+      ? targetEffectiveProxy !== undefined
+        ? targetEffectiveProxy.trim()
+        : (targetSummary?.proxy ?? '').trim()
+      : review === 'empty' && !warmingPromotion
+        ? (targetEffectiveProxy ?? '').trim()
+        : '';
   return (
     <>
       <AppDialog
@@ -313,10 +327,10 @@ export function IdentityActionDialogs({
               <code>{currentQuota.detail}</code>
             </div>
           )}
-          {current?.proxy && (
+          {shownCurrentProxy && (
             <div className="identity-confirm-target">
               <span>{t('当前专属代理')}</span>
-              <code>{current.proxy}</code>
+              <code>{shownCurrentProxy}</code>
             </div>
           )}
           <LiveCliContinuityCallouts
@@ -449,16 +463,16 @@ export function IdentityActionDialogs({
               </strong>
             </div>
           )}
-          {current?.proxy && (
+          {shownCurrentProxy && (
             <div className="identity-confirm-target">
               <span>{t('当前专属代理')}</span>
-              <code>{current.proxy}</code>
+              <code>{shownCurrentProxy}</code>
             </div>
           )}
-          {targetSummary?.proxy && (
+          {shownTargetProxy && (
             <div className="identity-confirm-target">
               <span>{t('目标专属代理')}</span>
-              <code>{targetSummary.proxy}</code>
+              <code>{shownTargetProxy}</code>
             </div>
           )}
           <div className="identity-confirm-keep">

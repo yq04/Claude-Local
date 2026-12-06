@@ -1,5 +1,5 @@
 // [INPUT]: Explicit versioned settings, restricted local quota summaries and the shared audited collector.
-// [OUTPUT]: Independent local readiness synchronization, one process-owned scheduler (condvar-parked with zero wakeups when disabled/busy/unwritable; single-pass route projection without browser scans during candidate enumeration), private durable plans and precise no-dispatch results.
+// [OUTPUT]: Independent local readiness synchronization, one process-owned scheduler (condvar-parked with zero wakeups when disabled/busy/unwritable; single-pass route projection using `proxy_baseline` global fallback without browser scans during candidate enumeration), private durable plans and precise no-dispatch results.
 // [POS]: No HTTP or quota-ledger writer; survives page unmount, stops with the application.
 // [PROTOCOL]: Keep identities/CLAUDE.md and frontend IPC types aligned.
 use super::online::{OnlineQuotaResult, OnlineStatus, WakeupEffect};
@@ -139,21 +139,28 @@ struct ProxyContext {
     claude_dir_proxy: Option<String>,
 }
 impl ProxyContext {
-    fn load(app: &tauri::AppHandle) -> Self {
-        let app_data_dir = app.path().app_data_dir().ok();
-        let home = crate::cleaner::identity::root().ok();
+    fn load_in(app_data_dir: Option<PathBuf>, home: Option<&Path>) -> Self {
         let relay_cfg = app_data_dir
             .as_deref()
             .map(super::orchestrator::config::load_config)
             .unwrap_or_default();
-        let claude_dir_proxy = home.as_deref().and_then(|h| {
-            super::orchestrator::config::read_claude_dir_http_proxy(&h.join(".claude"))
+        let claude_dir_proxy = home.and_then(|h| {
+            if let Some(ref dir) = app_data_dir {
+                super::effective_global_proxy(&dir.join("identity-vault"), h)
+            } else {
+                super::orchestrator::config::read_claude_dir_http_proxy(&h.join(".claude"))
+            }
         });
         Self {
             app_data_dir,
             relay_cfg,
             claude_dir_proxy,
         }
+    }
+    fn load(app: &tauri::AppHandle) -> Self {
+        let app_data_dir = app.path().app_data_dir().ok();
+        let home = crate::cleaner::identity::root().ok();
+        Self::load_in(app_data_dir, home.as_deref())
     }
 }
 /// Minimal session view needed for same-exit counting; built from `State` without cloning sessions.

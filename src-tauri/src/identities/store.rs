@@ -1,5 +1,5 @@
 // [INPUT]: SQLite 目录、用户策略、白名单源、已验收归档代次、认证加密与平台凭据桥。
-// [OUTPUT]: 有界主密钥读取、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、防封交接检查点、`settings.local.json` 优先与代理基线快照回退、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
+// [OUTPUT]: 有界主密钥读取、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、防封交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
 // [POS]: 身份的文件事务；SQLite 与文件系统由恢复日志与切换前目录快照协调，优先自动自愈回滚，极端中断保底零丢数据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -22,12 +22,98 @@ struct ProxyBaselineSnapshot {
 }
 
 impl ProxyBaselineSnapshot {
+    fn is_valid(&self) -> bool {
+        super::orchestrator::config::normalize_proxy_to_http(&self.applied_proxy).is_some()
+    }
     fn effective_global_proxy(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
         self.settings_local_env
             .clone()
             .filter(|m| !m.is_empty())
             .or_else(|| self.settings_env.clone().filter(|m| !m.is_empty()))
     }
+    fn effective_global_http_proxy(&self) -> Option<String> {
+        self.settings_local_env
+            .as_ref()
+            .and_then(extract_http_proxy_from_env_map)
+            .or_else(|| {
+                self.settings_env
+                    .as_ref()
+                    .and_then(extract_http_proxy_from_env_map)
+            })
+    }
+}
+
+pub(super) fn extract_http_proxy_from_env_map(
+    env: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Some(raw) = env.get(key).and_then(serde_json::Value::as_str) {
+            if let Some(norm) = super::orchestrator::config::normalize_proxy_to_http(raw) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn parse_proxy_baseline_raw(raw: &str) -> Option<ProxyBaselineSnapshot> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<ProxyBaselineSnapshot>(trimmed)
+        .ok()
+        .filter(ProxyBaselineSnapshot::is_valid)
+}
+
+pub(crate) fn read_proxy_baseline_http_from_db(db: &Database) -> Option<Option<String>> {
+    let raw = db.get(PROXY_BASELINE_STATE_KEY).ok().flatten()?;
+    let snap = parse_proxy_baseline_raw(&raw)?;
+    Some(snap.effective_global_http_proxy())
+}
+
+pub(crate) fn read_proxy_baseline_http_from_vault(vault: &Path) -> Option<Option<String>> {
+    let db_path = vault.join("identities.sqlite");
+    let meta = fs::symlink_metadata(&db_path).ok()?;
+    if crate::cleaner::linked(&meta) || !meta.is_file() || private::safe(&db_path).is_err() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM state WHERE key=?1",
+            [PROXY_BASELINE_STATE_KEY],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let snap = parse_proxy_baseline_raw(&raw)?;
+    Some(snap.effective_global_http_proxy())
+}
+
+pub(crate) fn effective_global_proxy_with_db(db: &Database, home: &Path) -> Option<String> {
+    if let Some(baseline_http) = read_proxy_baseline_http_from_db(db) {
+        return baseline_http;
+    }
+    super::orchestrator::config::read_claude_dir_http_proxy(&home.join(".claude"))
+}
+
+pub(crate) fn effective_global_proxy(vault: &Path, home: &Path) -> Option<String> {
+    if let Some(baseline_http) = read_proxy_baseline_http_from_vault(vault) {
+        return baseline_http;
+    }
+    super::orchestrator::config::read_claude_dir_http_proxy(&home.join(".claude"))
 }
 use crate::{
     cleaner::identity::{self, Source},
@@ -762,11 +848,30 @@ impl Store {
     }
     fn read_proxy_baseline(&self) -> Option<ProxyBaselineSnapshot> {
         let raw = self.db.get(PROXY_BASELINE_STATE_KEY).ok().flatten()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
+        parse_proxy_baseline_raw(&raw)
+    }
+    fn read_bound_browser_http_proxy(&self, identity_id: &str) -> Option<String> {
+        let app_dir = self.vault.parent()?;
+        let slot = self.db.browser_for(identity_id).ok().flatten()?;
+        let raw = crate::browser::read_slot_proxy(&app_dir.join("browser"), &slot)?;
+        super::orchestrator::config::normalize_proxy_to_http(&raw)
+    }
+    fn inherit_warming_browser_proxy_into_slot_proxies(&self, id: &str) {
+        if !super::valid_id(id) {
+            return;
         }
-        serde_json::from_str::<ProxyBaselineSnapshot>(trimmed).ok()
+        let Some(app_dir) = self.vault.parent() else {
+            return;
+        };
+        let Some(http_proxy) = self.read_bound_browser_http_proxy(id) else {
+            return;
+        };
+        let mut relay_cfg = super::orchestrator::config::load_config(app_dir);
+        if relay_cfg.slot_proxies.contains_key(id) {
+            return;
+        }
+        relay_cfg.slot_proxies.insert(id.to_string(), http_proxy);
+        let _ = super::orchestrator::config::save_config(app_dir, &relay_cfg);
     }
     fn save_proxy_baseline(
         &self,
@@ -1221,6 +1326,14 @@ impl Store {
                     }
                 }
             }
+        } else if let Some(expected_proxy) = incoming_slot_proxy {
+            let local_settings_path = self.home.join(".claude/settings.local.json");
+            let main_ok = Self::settings_proxy_aligned(settings_path, expected_proxy);
+            let local_ok = !Self::settings_has_proxy_env_keys(&local_settings_path)
+                || Self::settings_proxy_aligned(&local_settings_path, expected_proxy);
+            if !main_ok || !local_ok {
+                return Ok(Some("代理出口对齐未完全成功，请检查设置。"));
+            }
         }
         Ok(None)
     }
@@ -1508,6 +1621,23 @@ impl Store {
             identity::clear_stale_locks(&self.home);
             let _ = identity::maintain_account_caches(&self.home);
             let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
+            if let Some(ref prev_base) = self.read_proxy_baseline() {
+                let settings_path = self.home.join(".claude/settings.json");
+                let settings_local_path = self.home.join(".claude/settings.local.json");
+                if Self::settings_proxy_aligned(&settings_local_path, &prev_base.applied_proxy) {
+                    let _ = self.restore_settings_proxy_env_baseline(
+                        &settings_local_path,
+                        prev_base.settings_local_env.as_ref(),
+                    );
+                }
+                if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy) {
+                    let _ = self.restore_settings_proxy_env_baseline(
+                        &settings_path,
+                        prev_base.settings_env.as_ref(),
+                    );
+                }
+                self.save_proxy_baseline(None)?;
+            }
             reporter.log("commit", "running", "正在保存空身份状态。", 0, Some(1));
             self.db.complete("empty")?;
             let next_id = if let Some(draft_id) = self.db.browser_draft()? {
@@ -1550,6 +1680,9 @@ impl Store {
             }
             if let Some(ref slot_dir) = idle_slot_dir {
                 let _ = super::orchestrator::remove_idle_slot_dir(slot_dir);
+            }
+            if let Some(app_dir) = self.vault.parent() {
+                super::orchestrator::config::remove_account_entries(app_dir, id);
             }
             // 数据库提交后，这个仅由自身命名的加密文件可安全回收；失败留待下次回收。
             crate::cleaner::file_io::remove_file_retry(&trash)
@@ -1738,6 +1871,35 @@ impl Store {
         let outgoing_live_proxy = outgoing_live.proxy.clone();
         let outgoing_summary = super::profile::Summary::from_current(&outgoing_live);
         let active_proxy_baseline = self.read_proxy_baseline();
+        let promotion_id = if target == "empty" {
+            self.db
+                .get("browser.promotion")
+                .ok()
+                .flatten()
+                .filter(|id| super::valid_id(id))
+        } else {
+            None
+        };
+        let pre_switch_live_settings_env = Self::read_live_settings_proxy_env(&settings_path);
+        let pre_switch_live_settings_local_env =
+            Self::read_live_settings_proxy_env(&settings_local_path);
+        let baseline_settings_env = if let Some(ref base) = active_proxy_baseline {
+            base.settings_env.clone()
+        } else {
+            pre_switch_live_settings_env.clone()
+        };
+        let baseline_settings_local_env = if let Some(ref base) = active_proxy_baseline {
+            base.settings_local_env.clone()
+        } else {
+            pre_switch_live_settings_local_env.clone()
+        };
+        let baseline_global_proxy = baseline_settings_local_env
+            .clone()
+            .filter(|m| !m.is_empty())
+            .or_else(|| baseline_settings_env.clone().filter(|m| !m.is_empty()));
+        let baseline_global_http = baseline_global_proxy
+            .as_ref()
+            .and_then(extract_http_proxy_from_env_map);
         let incoming_slot_proxy = if target != "empty" && policy.settings {
             self.vault.parent().and_then(|app_dir| {
                 let relay_cfg = super::orchestrator::config::load_config(app_dir);
@@ -1746,23 +1908,18 @@ impl Store {
                     .get(target)
                     .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
             })
+        } else if let Some(ref promo_id) = promotion_id {
+            self.read_bound_browser_http_proxy(promo_id)
+                .filter(|promo_http| {
+                    !policy.settings
+                        || super::orchestrator::config::exit_key(Some(promo_http.as_str()))
+                            != super::orchestrator::config::exit_key(
+                                baseline_global_http.as_deref(),
+                            )
+                })
         } else {
             None
         };
-        let baseline_settings_env = if let Some(ref base) = active_proxy_baseline {
-            base.settings_env.clone()
-        } else {
-            Self::read_live_settings_proxy_env(&settings_path)
-        };
-        let baseline_settings_local_env = if let Some(ref base) = active_proxy_baseline {
-            base.settings_local_env.clone()
-        } else {
-            Self::read_live_settings_proxy_env(&settings_local_path)
-        };
-        let baseline_global_proxy = baseline_settings_local_env
-            .clone()
-            .filter(|m| !m.is_empty())
-            .or_else(|| baseline_settings_env.clone().filter(|m| !m.is_empty()));
         let pre_switch_proxy = if target != "empty" {
             baseline_global_proxy.clone()
         } else {
@@ -1773,10 +1930,13 @@ impl Store {
             .map(|proxy| ProxyBaselineSnapshot {
                 settings_env: baseline_settings_env.clone(),
                 settings_local_env: baseline_settings_local_env.clone(),
-                applied_slot_id: target.to_string(),
+                applied_slot_id: promotion_id
+                    .clone()
+                    .unwrap_or_else(|| target.to_string()),
                 applied_proxy: proxy.clone(),
             });
         let mut mutated = false;
+        let mut proxy_env_mutated = false;
         let mut handoff_draft: Option<super::handoff::HandoffDraft> = None;
         let mut committed_handoff: Option<(PathBuf, PathBuf)> = None;
         let result: Result<(), String> = (|| {
@@ -1873,6 +2033,7 @@ impl Store {
                 }
             }
             if let Some(ref norm_proxy) = incoming_slot_proxy {
+                proxy_env_mutated = true;
                 if self
                     .align_settings_proxy_env(&settings_path, norm_proxy)
                     .is_err()
@@ -1887,25 +2048,29 @@ impl Store {
                     cleanroom_warning = true;
                 }
             } else if let Some(ref prev_base) = active_proxy_baseline {
-                if Self::settings_proxy_aligned(&settings_local_path, &prev_base.applied_proxy)
-                    && self
+                if Self::settings_proxy_aligned(&settings_local_path, &prev_base.applied_proxy) {
+                    proxy_env_mutated = true;
+                    if self
                         .restore_settings_proxy_env_baseline(
                             &settings_local_path,
                             prev_base.settings_local_env.as_ref(),
                         )
                         .is_err()
-                {
-                    cleanroom_warning = true;
+                    {
+                        cleanroom_warning = true;
+                    }
                 }
-                if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy)
-                    && self
+                if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy) {
+                    proxy_env_mutated = true;
+                    if self
                         .restore_settings_proxy_env_baseline(
                             &settings_path,
                             prev_base.settings_env.as_ref(),
                         )
                         .is_err()
-                {
-                    cleanroom_warning = true;
+                    {
+                        cleanroom_warning = true;
+                    }
                 }
             }
             if identity::maintain_account_caches_report(&self.home).is_err() {
@@ -2035,6 +2200,20 @@ impl Store {
                     )?;
                     let _ = identity::maintain_account_caches(&self.home);
                     let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
+                    if proxy_env_mutated && policy.settings {
+                        let _ = self.restore_settings_proxy_env_baseline(
+                            &settings_path,
+                            pre_switch_live_settings_env.as_ref(),
+                        );
+                        if Self::settings_has_proxy_env_keys(&settings_local_path)
+                            || pre_switch_live_settings_local_env.is_some()
+                        {
+                            let _ = self.restore_settings_proxy_env_baseline(
+                                &settings_local_path,
+                                pre_switch_live_settings_local_env.as_ref(),
+                            );
+                        }
+                    }
                     if !record.empty {
                         self.stamp_isolated_device_identity(&record.id)?;
                     }
@@ -2114,7 +2293,139 @@ impl Store {
         }
         Ok(())
     }
+    pub fn apply_active_slot_proxy(&mut self) -> Result<bool, String> {
+        self.apply_active_slot_proxy_with_stop_check(|store| store.stopped())
+    }
+    pub(super) fn apply_active_slot_proxy_with_stop_check(
+        &mut self,
+        check_stopped: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if self.db.get("recovery")?.is_some() {
+            return Err("请先恢复未完成的身份切换。".into());
+        }
+        check_stopped(self)?;
+        let active_id = super::catalog::current_id(&self.vault, &self.home, &self.db)?
+            .filter(|id| super::valid_id(id))
+            .ok_or_else(|| "当前没有已保存的活跃正式身份，请先保存备份。".to_string())?;
+        let _rec = self.record(&active_id)?;
+        let target_slot_proxy = self.vault.parent().and_then(|app_dir| {
+            let relay_cfg = super::orchestrator::config::load_config(app_dir);
+            relay_cfg
+                .slot_proxies
+                .get(&active_id)
+                .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
+        });
+        let settings_path = self.home.join(".claude/settings.json");
+        let settings_local_path = self.home.join(".claude/settings.local.json");
+        let pre_live_settings_env = Self::read_live_settings_proxy_env(&settings_path);
+        let pre_live_settings_local_env = Self::read_live_settings_proxy_env(&settings_local_path);
+        let active_proxy_baseline = self.read_proxy_baseline();
+        let baseline_settings_env = if let Some(ref base) = active_proxy_baseline {
+            base.settings_env.clone()
+        } else {
+            pre_live_settings_env.clone()
+        };
+        let baseline_settings_local_env = if let Some(ref base) = active_proxy_baseline {
+            base.settings_local_env.clone()
+        } else {
+            pre_live_settings_local_env.clone()
+        };
+        let mut changed = false;
+        if let Some(ref norm_proxy) = target_slot_proxy {
+            let main_aligned = Self::settings_proxy_aligned(&settings_path, norm_proxy);
+            let local_has_keys = Self::settings_has_proxy_env_keys(&settings_local_path);
+            let local_aligned =
+                !local_has_keys || Self::settings_proxy_aligned(&settings_local_path, norm_proxy);
+            let next_base = ProxyBaselineSnapshot {
+                settings_env: baseline_settings_env,
+                settings_local_env: baseline_settings_local_env,
+                applied_slot_id: active_id.clone(),
+                applied_proxy: norm_proxy.clone(),
+            };
+            let baseline_updated = active_proxy_baseline.as_ref() != Some(&next_base);
+            if baseline_updated {
+                // Persist global baseline BEFORE mutating live settings so a partial write can
+                // never erase the original global proxy baseline.
+                self.save_proxy_baseline(Some(&next_base))?;
+                changed = true;
+            }
+            let mut main_mutated = false;
+            let align_result: Result<(), String> = (|| {
+                if !main_aligned {
+                    self.align_settings_proxy_env(&settings_path, norm_proxy)?;
+                    main_mutated = true;
+                    changed = true;
+                }
+                if local_has_keys && !local_aligned {
+                    self.align_settings_proxy_env(&settings_local_path, norm_proxy)?;
+                    changed = true;
+                }
+                Ok(())
+            })();
+            if let Err(err) = align_result {
+                if main_mutated {
+                    let _ = self.restore_settings_proxy_env_baseline(
+                        &settings_path,
+                        pre_live_settings_env.as_ref(),
+                    );
+                }
+                if baseline_updated {
+                    let _ = self.save_proxy_baseline(active_proxy_baseline.as_ref());
+                }
+                return Err(err);
+            }
+        } else if let Some(ref prev_base) = active_proxy_baseline {
+            let mut local_mutated = false;
+            let restore_result: Result<(), String> = (|| {
+                if Self::settings_proxy_aligned(&settings_local_path, &prev_base.applied_proxy) {
+                    self.restore_settings_proxy_env_baseline(
+                        &settings_local_path,
+                        prev_base.settings_local_env.as_ref(),
+                    )?;
+                    local_mutated = true;
+                }
+                if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy) {
+                    self.restore_settings_proxy_env_baseline(
+                        &settings_path,
+                        prev_base.settings_env.as_ref(),
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = restore_result {
+                if local_mutated {
+                    let _ = self.restore_settings_proxy_env_baseline(
+                        &settings_local_path,
+                        pre_live_settings_local_env.as_ref(),
+                    );
+                }
+                return Err(err);
+            }
+            self.save_proxy_baseline(None)?;
+            changed = true;
+        }
+        if changed {
+            if let Ok(mut sums) = self.db.summaries() {
+                if let Some(mut sum) = sums.remove(&active_id) {
+                    sum.proxy = super::profile::read(&self.home).proxy;
+                    let _ = self.db.set_summary(&active_id, &sum);
+                }
+            }
+        }
+        Ok(changed)
+    }
     fn finish_warming_promotion(&mut self, id: &str) -> Result<(), String> {
+        let was_warming = self
+            .db
+            .get("browser.promotion")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(id)
+            || super::warming::contains(&self.vault, id).unwrap_or(false);
+        if was_warming {
+            self.inherit_warming_browser_proxy_into_slot_proxies(id);
+        }
         // The archive/index is already committed. Keep inherited subscriptions and
         // browser bindings intact; a failed JSON cleanup is retried by State reads.
         super::warming::remove_card(&self.vault, id)?;

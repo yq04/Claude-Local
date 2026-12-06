@@ -2159,3 +2159,421 @@ fn switch_sanitizes_desktop_residue_with_none_uuid_and_sidecars_while_keeping_ui
     assert!(cfg.get("dxt:allowlist:foreign-acct").is_none());
 }
 
+#[test]
+fn effective_global_proxy_reads_baseline_including_direct_and_falls_back_to_live_home() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+    let p = Policy::default();
+
+    // 1. Without proxy_baseline, effective_global_proxy reads live ~/.claude settings.
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    f.login("acct-a", "org-a", "tok-a");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+    store.save_current("Acct A", &p, &r).unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct A")
+        .unwrap();
+    store.switch("empty", "Acct A", &p, &r).unwrap();
+    f.login("acct-b", "org-b", "tok-b");
+    store.save_current("Acct B", &p, &r).unwrap();
+    let rec_b = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct B")
+        .unwrap();
+
+    // 2. Pin Acct A to :7901 and switch B -> A: live settings.json is :7901, but effective_global_proxy stays :7899!
+    let mut relay_cfg = super::orchestrator::config::SmartRelayConfig::default();
+    relay_cfg
+        .slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7901".into());
+    super::orchestrator::config::save_config(&f.root, &relay_cfg).unwrap();
+    store.switch(&rec_a.id, "Acct B", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7901")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 3. Direct baseline (no proxy before switching to :7901): effective_global_proxy returns None, NEVER :7901!
+    store.switch(&rec_b.id, "Acct A", &p, &r).unwrap();
+    f.write(".claude/settings.json", br#"{"env":{}}"#);
+    store.switch(&rec_a.id, "Acct B", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7901")
+    );
+    assert_eq!(super::effective_global_proxy(&f.vault, &f.home), None);
+}
+
+#[test]
+fn warming_promotion_aligns_browser_proxy_preserves_baseline_and_writes_slot_proxies_on_save() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+    let p = Policy::default();
+
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    f.login("acct-old", "org-old", "tok-old");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    store.save_current("Old Acct", &p, &r).unwrap();
+    let rec_old = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Old Acct")
+        .unwrap();
+
+    // Create a ProReady warming card bound to an isolated browser slot with socks5://127.0.0.1:7902.
+    let card_id = super::new_id().unwrap();
+    let card = super::warming::WarmingCardRecord {
+        id: card_id.clone(),
+        name: "Warming Pro".into(),
+        email: Some("warming-pro@example.invalid".into()),
+        note: None,
+        stage: super::warming::WarmingStage::ProReady,
+        created_ymd: "2026-10-29".into(),
+        last_warmed_ymd: None,
+        created_at: 1,
+        updated_at: 1,
+        registered_country: None,
+        registered_timezone: None,
+        last_probe_country: None,
+        last_probe_timezone: None,
+        last_probe_at: None,
+    };
+    super::warming::write_cards(&f.vault, &[card]).unwrap();
+    let (slot_w, _) = store.db.bind_warming(&card_id).unwrap();
+    let slot_w_scope = f.root.join("browser/contexts").join(&slot_w);
+    super::private::directory(&slot_w_scope).unwrap();
+    let mut w_browser_cfg = crate::browser::config::Config::default();
+    w_browser_cfg.proxy = "socks5://127.0.0.1:7902".into();
+    crate::browser::config::save(&slot_w_scope, &w_browser_cfg).unwrap();
+
+    // 1. Enter promotion ("empty"): settings.json aligns to :7902 while baseline stays :7899.
+    store.db.prepare_warming_promotion(&card_id, &slot_w).unwrap();
+    store.suppress_browser_draft = true;
+    store.switch("empty", "Old Acct", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7902")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 2. Cancel promotion by switching back to Old Acct: settings.json restores global baseline :7899!
+    store.suppress_browser_draft = false;
+    store.switch(&rec_old.id, "Unused", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+    assert!(super::warming::contains(&f.vault, &card_id).unwrap());
+
+    // 3. Re-enter promotion, sign in, and save_current: slot_proxies[card_id] auto-populated with :7902!
+    store.db.prepare_warming_promotion(&card_id, &slot_w).unwrap();
+    store.suppress_browser_draft = true;
+    store.switch("empty", "Old Acct", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7902")
+    );
+    f.login("acct-promoted", "org-promoted", "tok-promoted");
+    store.save_current("Promoted Pro", &p, &r).unwrap();
+    let relay_cfg = super::orchestrator::config::load_config(&f.root);
+    assert_eq!(
+        relay_cfg.slot_proxies.get(&card_id).map(String::as_str),
+        Some("http://127.0.0.1:7902")
+    );
+    assert!(!super::warming::contains(&f.vault, &card_id).unwrap());
+
+    // 4. Switching Promoted -> Old -> Promoted cleanly reverts to :7899 then reapplies :7902!
+    store.suppress_browser_draft = false;
+    store.switch(&rec_old.id, "Promoted Pro", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+    store.switch(&card_id, "Old Acct", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7902")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+}
+
+#[test]
+fn delete_cleans_smart_relay_entries_and_apply_active_slot_proxy_enforces_stop_and_baseline() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+    let p = Policy::default();
+
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    f.login("acct-a", "org-a", "tok-a");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    store.save_current("Acct A", &p, &r).unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct A")
+        .unwrap();
+
+    store.switch("empty", "Acct A", &p, &r).unwrap();
+    f.login("acct-b", "org-b", "tok-b");
+    store.save_current("Acct B", &p, &r).unwrap();
+    let rec_b = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct B")
+        .unwrap();
+
+    store.switch(&rec_a.id, "Acct B", &p, &r).unwrap();
+
+    // Seed smart_relay_v1.json with references to both rec_a and rec_b.
+    let mut relay_cfg = super::orchestrator::config::SmartRelayConfig::default();
+    relay_cfg
+        .slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7905".into());
+    relay_cfg
+        .slot_proxies
+        .insert(rec_b.id.clone(), "http://127.0.0.1:7906".into());
+    relay_cfg.excluded_account_ids = vec![rec_b.id.clone()];
+    relay_cfg.cooldown_until_sec.insert(rec_b.id.clone(), 9_999_999_999);
+    relay_cfg.sunk_order.insert(rec_b.id.clone(), 12);
+    relay_cfg.rotation_tick.insert(rec_b.id.clone(), 4);
+    relay_cfg.preferred_account_id = Some(rec_b.id.clone());
+    relay_cfg.no_return_account_id = Some(rec_b.id.clone());
+    relay_cfg.no_return_until_sec = 9_999_999_999;
+    super::orchestrator::config::save_config(&f.root, &relay_cfg).unwrap();
+
+    // 1. Delete rec_b -> removes all rec_b entries from smart_relay_v1.json while keeping rec_a intact.
+    store.delete(&rec_b.id, &p, &r).unwrap();
+    let after_del = super::orchestrator::config::load_config(&f.root);
+    assert!(!after_del.slot_proxies.contains_key(&rec_b.id));
+    assert_eq!(
+        after_del.slot_proxies.get(&rec_a.id).map(String::as_str),
+        Some("http://127.0.0.1:7905")
+    );
+    assert!(after_del.excluded_account_ids.is_empty());
+    assert!(!after_del.cooldown_until_sec.contains_key(&rec_b.id));
+    assert!(!after_del.sunk_order.contains_key(&rec_b.id));
+    assert!(!after_del.rotation_tick.contains_key(&rec_b.id));
+    assert_eq!(after_del.preferred_account_id, None);
+    assert_eq!(after_del.no_return_account_id, None);
+    assert_eq!(after_del.no_return_until_sec, 0);
+
+    // 2. apply_active_slot_proxy refuses when running CLI check fails, without mutating settings.json.
+    let err = store
+        .apply_active_slot_proxy_with_stop_check(|_| Err("请先退出运行中的 Claude 进程。".into()))
+        .unwrap_err();
+    assert!(err.contains("退出"));
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 3. apply_active_slot_proxy applies :7905 and preserves :7899 baseline.
+    assert!(store.apply_active_slot_proxy().unwrap());
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7905")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 4. Updating slot_proxies[rec_a] to :7907 and applying keeps original :7899 baseline!
+    let mut cfg2 = super::orchestrator::config::load_config(&f.root);
+    cfg2.slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7907".into());
+    super::orchestrator::config::save_config(&f.root, &cfg2).unwrap();
+    assert!(store.apply_active_slot_proxy().unwrap());
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7907")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 5. Clearing slot_proxies[rec_a] and applying cleanly reverts to :7899 baseline.
+    cfg2.slot_proxies.remove(&rec_a.id);
+    super::orchestrator::config::save_config(&f.root, &cfg2).unwrap();
+    assert!(store.apply_active_slot_proxy().unwrap());
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+}
+
+#[test]
+fn warming_promotion_direct_switch_without_save_current_and_policy_settings_false_preserve_slot_proxy() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+    let p_keep = Policy::default();
+    let mut p_clear_settings = Policy::default();
+    p_clear_settings.settings = false;
+
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    f.login("acct-old2", "org-old2", "tok-old2");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    store.save_current("Old Acct 2", &p_keep, &r).unwrap();
+    let rec_old = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Old Acct 2")
+        .unwrap();
+
+    // Create ProReady warming card bound to browser proxy :7904.
+    let card_id = super::new_id().unwrap();
+    let card = super::warming::WarmingCardRecord {
+        id: card_id.clone(),
+        name: "Warming Direct Switch".into(),
+        email: Some("warming-direct@example.invalid".into()),
+        note: None,
+        stage: super::warming::WarmingStage::ProReady,
+        created_ymd: "2026-10-29".into(),
+        last_warmed_ymd: None,
+        created_at: 1,
+        updated_at: 1,
+        registered_country: None,
+        registered_timezone: None,
+        last_probe_country: None,
+        last_probe_timezone: None,
+        last_probe_at: None,
+    };
+    super::warming::write_cards(&f.vault, &[card]).unwrap();
+    let (slot_w, _) = store.db.bind_warming(&card_id).unwrap();
+    let slot_w_scope = f.root.join("browser/contexts").join(&slot_w);
+    super::private::directory(&slot_w_scope).unwrap();
+    let mut w_browser_cfg = crate::browser::config::Config::default();
+    w_browser_cfg.proxy = "socks5://127.0.0.1:7904".into();
+    crate::browser::config::save(&slot_w_scope, &w_browser_cfg).unwrap();
+
+    // 1. Promote with policy.settings == false: still aligns settings.json to :7904 & preserves :7899 baseline.
+    store.db.prepare_warming_promotion(&card_id, &slot_w).unwrap();
+    store.suppress_browser_draft = true;
+    store.switch("empty", "Old Acct 2", &p_clear_settings, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7904")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 2. Sign in and directly switch back to Old Acct 2 WITHOUT calling save_current first:
+    //    finish_warming_promotion must auto-write slot_proxies[card_id] = :7904 AND restore :7899!
+    f.login("acct-w-direct", "org-w-direct", "tok-w-direct");
+    store.suppress_browser_draft = false;
+    store.switch(&rec_old.id, "Promoted Direct", &p_keep, &r).unwrap();
+    let relay_cfg = super::orchestrator::config::load_config(&f.root);
+    assert_eq!(
+        relay_cfg.slot_proxies.get(&card_id).map(String::as_str),
+        Some("http://127.0.0.1:7904")
+    );
+    assert!(!super::warming::contains(&f.vault, &card_id).unwrap());
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+}
+
+#[test]
+fn delete_current_restores_proxy_baseline_and_apply_active_rolls_back_baseline_on_error() {
+    let f = Fixture::new();
+    let r = Reporter::channel(None);
+    let p = Policy::default();
+
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    f.login("acct-del", "org-del", "tok-del");
+    let mut store = store::Store::open(&f.vault, &f.home).unwrap();
+    store.save_current("Acct Del", &p, &r).unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|rec| rec.name == "Acct Del")
+        .unwrap();
+
+    let mut relay_cfg = super::orchestrator::config::SmartRelayConfig::default();
+    relay_cfg
+        .slot_proxies
+        .insert(rec_a.id.clone(), "http://127.0.0.1:7908".into());
+    super::orchestrator::config::save_config(&f.root, &relay_cfg).unwrap();
+
+    // 1. If settings.json fails alignment (corrupt JSON), apply_active_slot_proxy rolls back
+    //    proxy_baseline so no orphaned baseline is left in SQLite.
+    f.write(".claude/settings.json", b"{not-valid-json");
+    assert!(store.apply_active_slot_proxy().is_err());
+    assert!(
+        store
+            .db
+            .get("proxy_baseline")
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty(),
+        "failed apply_active_slot_proxy must roll back proxy_baseline"
+    );
+
+    // 2. Restore valid settings.json (:7899) -> apply_active_slot_proxy aligns to :7908 and saves :7899 baseline.
+    f.write(
+        ".claude/settings.json",
+        br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+    );
+    assert!(store.apply_active_slot_proxy().unwrap());
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7908")
+    );
+    assert_eq!(
+        super::effective_global_proxy(&f.vault, &f.home).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+
+    // 3. delete("current") must restore settings.json to :7899 AND clear proxy_baseline!
+    store.delete("current", &p, &r).unwrap();
+    assert_eq!(
+        super::orchestrator::config::read_claude_dir_http_proxy(&f.home.join(".claude")).as_deref(),
+        Some("http://127.0.0.1:7899")
+    );
+    assert!(
+        store
+            .db
+            .get("proxy_baseline")
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty(),
+        "delete(\"current\") must clear stale proxy_baseline after restoring global settings"
+    );
+}
+
