@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# [INPUT]: Passive statusLine data (default ~/.claude, CLAUDE_LOCAL_RELAY_ACTIVE/THRESHOLD env, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
+# [INPUT]: Passive UTF-8 statusLine data (default ~/.claude, CLAUDE_LOCAL_RELAY_ACTIVE/THRESHOLD env, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
 # [OUTPUT]: Serialized atomic quota summaries with validated observed percentages, Free/Pro/Max/Ultra downgrade-safe plan resolution, Ultra five_hour=null (cleared on numeric 5h or Free/Pro downgrade), model-scoped weekly pools, speed/Mythos pricing, trusted-reset inference, SmartRelay statusLine hints, and original observations.
 # [POS]: Sole quota-ledger writer; standalone legacy rules mirror Rust without polling or editing Claude configuration.
 # [PROTOCOL]: Update scripts/CLAUDE.md when changing window evidence or persistence behavior.
@@ -1910,7 +1910,10 @@ def handle_statusline() -> None:
     raw_stdin = ""
     try:
         if not sys.stdin.isatty():
-            raw_stdin = sys.stdin.read()
+            try:
+                raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+            except AttributeError:
+                raw_stdin = sys.stdin.read()
     except Exception:
         pass
     payload = {}

@@ -15,19 +15,20 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 const MAX_REQUESTS: usize = 32;
+static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-struct RequestPermit(Arc<AtomicUsize>);
-impl RequestPermit {
-    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+struct RequestPermit<'a>(&'a AtomicUsize);
+impl<'a> RequestPermit<'a> {
+    fn acquire(active: &'a AtomicUsize) -> Option<Self> {
         active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_REQUESTS).then_some(n + 1)
             })
             .ok()
-            .map(|_| Self(Arc::clone(active)))
+            .map(|_| Self(active))
     }
 }
-impl Drop for RequestPermit {
+impl Drop for RequestPermit<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -52,9 +53,7 @@ fn read_before(
     }
     Ok(())
 }
-fn current_session(session: &Option<super::Session>, token: &str) -> bool {
-    session.as_ref().is_some_and(|s| s.token == token)
-}
+
 fn answer(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
     let header = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; connect-src 'self' https://api.ipquery.io https://ipinfo.io https://api.ip.sb https://get.geojs.io https://ipwho.is; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; script-src 'self'\r\n\r\n", body.len());
     let _ = stream.write_all(header.as_bytes());
@@ -190,24 +189,15 @@ pub fn start(
 ) {
     let port = listener.local_addr().ok().map(|a| a.port()).unwrap_or(0);
     let context = Arc::new(context);
-    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         // 生命周期跟随会话令牌：令牌被替换或清空即退出；宿主运行期间保持可用，供 Claude-Local Browser 每次全新启动打开。
         loop {
-            if app
-                .state::<Browser>()
-                .session
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|x| x.token.as_str())
-                != Some(token.as_str())
-            {
+            if !app.state::<Browser>().sessions().by_token.contains_key(&token) {
                 break;
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let Some(permit) = RequestPermit::acquire(&active) else {
+                    let Some(permit) = RequestPermit::acquire(&ACTIVE_REQUESTS) else {
                         continue;
                     };
                     let app_clone = app.clone();
@@ -280,7 +270,7 @@ fn handle(
             return;
         }
     }
-    if !current_session(&app.state::<Browser>().session.lock().unwrap(), token) {
+    if !app.state::<Browser>().sessions().by_token.contains_key(token) {
         answer(stream, "410 Gone", "text/plain", b"Session expired");
         return;
     }
@@ -288,17 +278,11 @@ fn handle(
         let mut current = context.clone();
         current.ui_language = crate::ui_language::ui_language_read(app.clone());
         let mask = crate::ui_privacy::effective_privacy_mask(app);
-        match super::identity_context(app) {
-            Ok(identity) => current.identity = super::mask_browser_identity(identity, mask),
-            Err(_) => {
-                answer(
-                    stream,
-                    "503 Service Unavailable",
-                    "text/plain",
-                    b"Identity state unavailable",
-                );
-                return;
-            }
+        current.identity = super::mask_browser_identity(current.identity, mask);
+        if let Ok(Some(mut proxy)) = super::config::proxy(&current.config.proxy) {
+            let _ = proxy.set_password(None);
+            let _ = proxy.set_username("");
+            current.config.proxy = proxy.to_string().trim_end_matches('/').to_string();
         }
         match super::config::machine() {
             Ok(machine) => current.update_machine(machine),
@@ -313,8 +297,8 @@ fn handle(
             }
         }
         let browser = app.state::<Browser>();
-        let session = browser.session.lock().unwrap();
-        if !current_session(&session, token) {
+        let sessions = browser.sessions();
+        if !sessions.by_token.contains_key(token) {
             answer(stream, "410 Gone", "text/plain", b"Session expired");
             return;
         }
@@ -329,12 +313,12 @@ fn handle(
     }
     if method == "GET" && path == "report" {
         let browser = app.state::<Browser>();
-        let session = browser.session.lock().unwrap();
-        if !current_session(&session, token) {
+        let sessions = browser.sessions();
+        if !sessions.by_token.contains_key(token) {
             answer(stream, "410 Gone", "text/plain", b"Session expired");
             return;
         }
-        let observed = session.as_ref().filter(|s| s.token == token);
+        let observed = sessions.by_token.get(token);
         let body = serde_json::json!({"report": observed.and_then(|s| s.report.as_ref()), "received_at": observed.and_then(|s| s.received_at)});
         answer(
             stream,
@@ -357,10 +341,7 @@ fn handle(
         let effective_proxy = if !context.config.proxy.trim().is_empty() {
             context.config.proxy.clone()
         } else {
-            super::config::machine()
-                .ok()
-                .map(|m| m.system_proxy)
-                .unwrap_or_default()
+            String::new()
         };
         let ip_str = parsed_ip.to_string();
         let signals = tauri::async_runtime::block_on(async move {
@@ -372,8 +353,8 @@ fn handle(
             .unwrap_or_default()
         });
         let browser = app.state::<Browser>();
-        let session = browser.session.lock().unwrap();
-        if !current_session(&session, token) {
+        let sessions = browser.sessions();
+        if !sessions.by_token.contains_key(token) {
             answer(stream, "410 Gone", "text/plain", b"Session expired");
             return;
         }
@@ -425,47 +406,41 @@ fn handle(
             return;
         };
         let state = app.state::<Browser>();
-        let mut session = state.session.lock().unwrap();
-        if let Some(s) = session.as_mut().filter(|x| x.token == token) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            s.report = Some(report.clone());
-            s.received_at = Some(now);
-            let slot = s.slot.clone();
-            let cfg = s.config.clone();
-            drop(session);
-            if let Some(ref exit) = report.exit {
-                if !super::network::is_hosting_exit(exit)
-                    && !crate::regions::is_unsupported_exit_country(&exit.country)
-                    && super::network::is_confirmed_residential_exit(exit)
-                {
-                    if let Ok(browser_root) = super::root(&app) {
-                        if let Ok(scope) = super::workspaces::slot_path(&browser_root, &slot) {
-                            if super::workspaces::load_slot_exit_baseline(&browser_root, &scope)
-                                .is_none()
-                            {
-                                let baseline =
-                                    super::network::ExitBaseline::from_exit(exit, now / 1000);
-                                let _ = super::workspaces::save_slot_exit_baseline(
-                                    &browser_root,
-                                    &scope,
-                                    &baseline,
-                                );
-                            }
-                        }
+        let slot = state.sessions().by_token.get(token).map(|s| s.slot.clone());
+        let accepted = slot.is_some_and(|slot| {
+            state.with_slot_then_gate(|| Ok(slot.clone()), |slot| {
+                let browser_root = super::root(app)?;
+                let scope = super::managed_slot_scope(&browser_root, slot)?;
+                let config = super::config::load(&scope)?;
+                let mut sessions = state.sessions();
+                let Some(s) = sessions.by_token.get_mut(token).filter(|s| s.config == config) else {
+                    return Ok(false);
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                s.report = Some(report.clone());
+                s.received_at = Some(now);
+                state.last_observations.lock().unwrap().insert(slot.to_string(), super::CachedObservation {
+                    config,
+                    report: report.clone(),
+                    received_at: now,
+                });
+                drop(sessions);
+                if let Some(exit) = report.exit.as_ref().filter(|exit| {
+                    !crate::regions::is_unsupported_exit_country(&exit.country)
+                        && super::network::is_confirmed_residential_exit(exit)
+                }) {
+                    if super::workspaces::load_slot_exit_baseline(&browser_root, &scope).is_none() {
+                        let baseline = super::network::ExitBaseline::from_exit(exit, now / 1000);
+                        let _ = super::workspaces::save_slot_exit_baseline(&browser_root, &scope, &baseline);
                     }
                 }
-            }
-            state.last_observations.lock().unwrap().insert(
-                slot,
-                super::CachedObservation {
-                    config: cfg,
-                    report,
-                    received_at: now,
-                },
-            );
+                Ok(true)
+            }).unwrap_or(false)
+        });
+        if accepted {
             let _ = app.emit("browser-report", ());
             answer(stream, "200 OK", "application/json", b"{\"ok\":true}");
         } else {
@@ -552,16 +527,6 @@ mod tests {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ));
         client.join().unwrap();
-        let session = Some(super::super::Session {
-            token: "new".into(),
-            slot: "default".into(),
-            config: super::super::Config::default(),
-            received_at: None,
-            report: None,
-        });
-        assert!(!current_session(&None, "old"));
-        assert!(!current_session(&session, "old"));
-        assert!(current_session(&session, "new"));
     }
     #[test]
     fn bundled_logo_is_served_over_the_actual_static_http_path() {

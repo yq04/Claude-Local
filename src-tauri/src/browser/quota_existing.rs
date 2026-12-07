@@ -534,10 +534,7 @@ pub(crate) fn query_existing_profile(
             super::LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
         let prev = browser.read_launched_config(&scope, &slot);
         let needs_reopen = prev.as_ref().is_none_or(|p| desired.drifted_from(p));
-        let ks_triggered = super::kill_switch::is_triggered(app);
-        if ks_triggered {
-            super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
-        }
+        super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
         super::config::preflight_browser_launch_policy(&config, &machine, needs_reopen)?;
 
         let engine = super::engine(app)?;
@@ -580,7 +577,7 @@ pub(crate) fn query_existing_profile(
             super::launch::wait_scope_launch_ready(&profile, &mut child)?;
             browser.record_launched_config(&scope, &slot, &desired);
         }
-        super::kill_switch::on_managed_browser_spawned(app, true);
+        super::kill_switch::on_managed_browser_spawned(app, &slot, true);
         std::thread::spawn(move || {
             let _ = child.wait();
         });

@@ -4,7 +4,17 @@
  * [POS]: 浏览器页面与宿主的边界，不持有凭据或执行清理。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-export type BrowserConfig={seed:number;proxy:string;follow_machine:boolean;language:string;timezone:string;native_graphics:boolean};
+export type BrowserConfig={seed:number;proxy:string;follow_machine:boolean;language:string;timezone:string;native_graphics:boolean;acknowledged_purity_ip?:string|null};
+export type SlotKillSwitchAlert = {
+  reason_code: string;
+  expected_country?: string | null;
+  observed_country?: string | null;
+  triggered_at: number;
+  observed_ip?: string | null;
+  closed_slots: string[];
+  failed_slots: string[];
+};
+
 export interface KillSwitchState {
   enabled: boolean;
   triggered: boolean;
@@ -13,6 +23,10 @@ export interface KillSwitchState {
   observed_country?: string | null;
   triggered_at?: number | null;
   closed_slots: string[];
+  failed_slots?: string[];
+  triggered_slot?: string | null;
+  slot_alerts?: Record<string, SlotKillSwitchAlert>;
+  observed_ip?: string | null;
 }
 export type Machine={platform:string;version:string;cores:number;timezone:string;languages:string[];locale:string;locale_country?:string;location_enabled:boolean|null;timezones:string[]};
 export type HostingError='rate_limited'|'timeout'|'http_error'|'network_error'|'invalid_response'|'ip_mismatch'|'response_too_large';
@@ -24,7 +38,7 @@ export type ProxyMigrationAssessment={proxy_changed:boolean;requires_confirmatio
 export type Report={schema_version?:number;language:string;languages:string[];timezone:string;platform:string;cores:number;user_agent:string;platform_version:string;browser_version:string;geolocation:string;exit:Exit|null;error:string;webrtc_ok?:boolean|null;webrtc_detail?:string;webrtc_reason?:'complete'|'non_local_candidate'|'constructor_error'|'setup_error'|'offer_error'|'description_error'|'negotiation_timeout'|'gathering_timeout';webrtc_elapsed_ms?:number;webdriver?:boolean;graphics_ok?:boolean;webgl_renderer?:string;tz_offset_ok?:boolean|null;tz_offset_detail?:string;media_fingerprint_ok?:boolean|null;media_fingerprint_detail?:string;client_hints_ok?:boolean|null;client_hints_detail?:string};
 export type BrowserIdentity={linked:boolean;status:'linked'|'draft'|'empty'|'unlinked'|'mismatch'|'unknown'|'warming';name:string|null;email:string|null;organization:string|null;cli_proxy?:string|null};
 export type BrowserContext={identity?:BrowserIdentity;ui_language:'zh'|'en';exit_services:string[];exit_classification_service?:string;exit_purity_path?:string;region:{id:string;label:string;country:string;language:string;locale:string;timezone:string}|null;config:BrowserConfig;machine:Machine;engine_version:string};
-export type BrowserState=BrowserContext&{engine_ready:boolean;running:boolean;profile:string;active_browser_slot?:string;cli_identity?:BrowserIdentity|null;cli_expected_identity?:string|null;identity_linked?:boolean;cache:{path:string;bytes:number;login:boolean}[];cache_error:string;report:Report|null;report_received_at:number|null;machine_exit:Exit|null;checks:{id:string;title:string;status:'ok'|'mismatch'|'pending';detail:string}[]};
+export type BrowserState=BrowserContext&{engine_ready:boolean;running:boolean;profile:string;active_browser_slot?:string;bound_relay_record_id?:string;cli_identity?:BrowserIdentity|null;cli_expected_identity?:string|null;identity_linked?:boolean;cache:{path:string;bytes:number;login:boolean}[];cache_error:string;report:Report|null;report_received_at:number|null;machine_exit:Exit|null;checks:{id:string;title:string;status:'ok'|'mismatch'|'pending';detail:string}[]};
 
 export type CrossContextKind =
   | 'window'
@@ -266,6 +280,17 @@ export function classifyBrowserExitIsp(exit?: ExitPurityFields | null): 'isp' | 
     if (exit.is_residential === true) return 'isp';
     if (matchesResidentialCatalog(exit)) return 'isp';
     return 'unknown';
+}
+
+export function hasRecoveredResidentialExit(state: BrowserState | null, now: number): boolean {
+    const exit = state?.report?.exit;
+    const receivedAt = state?.report_received_at;
+    if (!state?.config.acknowledged_purity_ip || !exit || !receivedAt ||
+        receivedAt > now || now - receivedAt > 15 * 60 * 1000 || state.report?.error) return false;
+    const country = exit.country.trim().toUpperCase();
+    if (!country || ['CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'SY', 'CU'].includes(country)) return false;
+    if (state.region && state.region.country.toUpperCase() !== country) return false;
+    return classifyExitIsp(exit) === 'isp';
 }
 
 export function effectiveBrowserTarget({config, machine}: Pick<BrowserContext, 'config' | 'machine'>) {

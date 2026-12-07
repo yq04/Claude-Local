@@ -413,7 +413,7 @@ pub(crate) fn launch_scope_url_with_options_locked(
         super::launch::wait_scope_launch_ready(&profile, &mut child)?;
         state.record_launched_config(scope, &slot, &desired);
     }
-    super::kill_switch::on_managed_browser_spawned(app, true);
+    super::kill_switch::on_managed_browser_spawned(app, &slot, true);
     if let Some(t) = timings.as_deref_mut() {
         t.launch_spawn_ms = t_spawn.elapsed().as_millis() as u64;
     }
@@ -905,6 +905,7 @@ mod tests {
             language: "en-US".into(),
             timezone: "America/New_York".into(),
             native_graphics: false,
+            ..super::super::config::Config::default()
         };
         let snap_base = super::super::LaunchRuntimeSnapshot::from_config(&cfg, &machine);
         assert!(!launch_config_drifted(None, &snap_base));

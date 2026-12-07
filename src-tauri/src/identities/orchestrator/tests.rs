@@ -1,5 +1,5 @@
 // [INPUT]: identities::orchestrator、identities::{catalog,database,online,private,profile,store,usage,Policy} 与 cleaner_identity 隔离辅助的合成测试夹具。
-// [OUTPUT]: 覆盖 smart_relay_v1 校验（含 80/85 阈值与默认并发 1、兼容 1..=5）与 128KiB 限制、6 策略 1:1 评估器（Strategy A1 Reset-Card / 阈值感知 awaiting_manual_reset / WeekLow / 10% pace 分带 / 首选滞回返回 / affinity_mode）、Windows FILETIME 防 PID 复用、exclude_record_ids 多路故障转移、settings.local.json + skills/synced 干净物化、单调 expiresAt 回灌与释放后凭据擦除、429 冷却入狱、纯后台守护态自动优雅挂起与跨切号 `adopt.json`/`daemon*` 保护、cr.cmd + local-task-worker.md 原子无 BOM LF 安装（含旧版 pro-pool-worker.md 安全清理）与 --orchestrate 全分支的纯合成单元测试。
+// [OUTPUT]: 覆盖出口身份归并、增量资源复制、定向交接与 smart_relay_v1 校验（含 80/85 阈值与默认并发 1、兼容 1..=5）与 128KiB 限制、6 策略 1:1 评估器（Strategy A1 Reset-Card / 阈值感知 awaiting_manual_reset / WeekLow / 10% pace 分带 / 首选滞回返回 / affinity_mode）、Windows FILETIME 防 PID 复用、exclude_record_ids 多路故障转移、settings.local.json + skills/synced 干净物化、单调 expiresAt 回灌与释放后凭据擦除、429 冷却入狱、纯后台守护态自动优雅挂起与跨切号 `adopt.json`/`daemon*` 保护、cr.cmd + local-task-worker.md 原子无 BOM LF 安装（含旧版 pro-pool-worker.md 安全清理）与 --orchestrate 全分支的纯合成单元测试。
 // [POS]: orchestrator 子包单元测试边界；仅使用临时目录与合成夹具，绝不触碰真实系统进程、全局 ~/.claude 或注册表。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -875,6 +875,25 @@ fn slot_acquire_proxy_precedence_and_same_exit_concurrency_guard() {
     };
     cfg.slot_proxies
         .insert(rec_b.id.clone(), "http://127.0.0.1:7897".into());
+    save_config(&fx.app_data, &cfg).unwrap();
+
+    // C's historical summary is unpinned, so C initially shares the global baseline with A and B.
+    let inherited = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_c.id),
+        None,
+        None,
+        None,
+        now_sec,
+        &procs,
+    );
+    assert_eq!(inherited.status, "concurrency_capped");
+    assert_eq!(inherited.proxy.as_deref(), Some("http://127.0.0.1:7897"));
+
+    cfg.slot_proxies
+        .insert(rec_c.id.clone(), "http://127.0.0.1:7901".into());
     save_config(&fx.app_data, &cfg).unwrap();
 
     // Auto-pick skips B (exit 7897 already 1/1 due to live CLI 71000) and picks C on alternate port 7901!
@@ -2076,7 +2095,10 @@ fn auto_renewal_never_bricks_evaluator_while_cancelled_expiry_and_plan_downgrade
     let view_unsaved = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
     assert_eq!(view_unsaved.active, "current");
     assert!(view_unsaved.should_relay_now);
-    assert_eq!(view_unsaved.relay_trigger_kind.as_deref(), Some("threshold_reached"));
+    assert_eq!(
+        view_unsaved.relay_trigger_kind.as_deref(),
+        Some("current_spent")
+    );
 }
 
 #[test]
@@ -2769,7 +2791,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
     assert!(st_spent.should_relay_now);
     assert_eq!(
         st_spent.relay_trigger_kind.as_deref(),
-        Some("threshold_reached"),
+        Some("current_spent"),
         "current spent must override preferred_recovered"
     );
     let view_b = st_spent.accounts.iter().find(|a| a.id == rec_b.id).unwrap();
@@ -3119,7 +3141,7 @@ fn relay_handoff_mode_config_slots_skills_copy_and_relay_switch_handoff_paths() 
         &[],
     );
 
-    // 3. relay_switch_in populates handoff_md_path and handoff_json_path on successful switch
+    // 3. A scoped relay switch publishes the selected transcript before the cleanroom transaction.
     let mut store = Store::open(&fx.vault, &fx.home).unwrap();
     store
         .switch(&rec_a.id, "Slot B", &Policy::default(), &Reporter::channel(None))
@@ -3147,7 +3169,14 @@ fn relay_handoff_mode_config_slots_skills_copy_and_relay_switch_handoff_paths() 
     drop(db);
 
     let pre_ev = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
-    let res = relay_switch_in(
+    let project = fx.home.join(".claude/projects/scoped-fixture");
+    private::directory(&project).unwrap();
+    private::write(
+        &project.join("relay-session.jsonl"),
+        br#"{"type":"user","cwd":"C:/fixture/work","sessionId":"relay-session","message":{"content":"Scoped relay test goal"}}"#,
+    )
+    .unwrap();
+    let res = tooling::relay_switch_scoped_in(
         &fx.app_data,
         &fx.vault,
         &fx.home,
@@ -3155,6 +3184,11 @@ fn relay_handoff_mode_config_slots_skills_copy_and_relay_switch_handoff_paths() 
         Some(98),
         Some(true),
         Some(&rec_a.id),
+        None,
+        crate::identities::handoff::HandoffScope {
+            cwd: Some("C:/fixture/work"),
+            session_id: Some("relay-session"),
+        },
         now_sec,
         &[],
     );
@@ -3167,8 +3201,9 @@ fn relay_handoff_mode_config_slots_skills_copy_and_relay_switch_handoff_paths() 
     );
     let md = res.handoff_md_path.expect("handoff_md_path");
     let json = res.handoff_json_path.expect("handoff_json_path");
-    assert!(PathBuf::from(&md).is_file());
-    assert!(PathBuf::from(&json).is_file());
+    assert!(fs::read_to_string(md).unwrap().contains("Scoped relay test goal"));
+    let meta: Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+    assert_eq!(meta["sourceSessionId"], "relay-session");
 }
 
 #[test]
@@ -3290,7 +3325,7 @@ fn spent_thresholds_80_85_and_default_concurrency_one() {
     set_live_a_5h(80);
     let st_80 = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
     assert!(st_80.should_relay_now);
-    assert_eq!(st_80.relay_trigger_kind.as_deref(), Some("threshold_reached"));
+    assert_eq!(st_80.relay_trigger_kind.as_deref(), Some("current_spent"));
     let view_a_80 = st_80.accounts.iter().find(|a| a.id == rec_a.id).unwrap();
     assert!(view_a_80.spent);
     assert_eq!(view_a_80.tier, "spent");
@@ -3311,7 +3346,7 @@ fn spent_thresholds_80_85_and_default_concurrency_one() {
     set_live_a_5h(85);
     let st_85 = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
     assert!(st_85.should_relay_now);
-    assert_eq!(st_85.relay_trigger_kind.as_deref(), Some("threshold_reached"));
+    assert_eq!(st_85.relay_trigger_kind.as_deref(), Some("current_spent"));
     let view_a_85 = st_85.accounts.iter().find(|a| a.id == rec_a.id).unwrap();
     assert!(view_a_85.spent);
     assert_eq!(view_a_85.tier, "spent");
@@ -3815,20 +3850,24 @@ fn orchestrator_uses_proxy_baseline_for_cli_default_and_slot_fallback_and_strips
         .switch(&rec_a.id, "Seed", &Policy::default(), &Reporter::channel(None))
         .unwrap();
     let db = database::Database::open(&fx.vault).unwrap();
-    db.set_summary(
-        &rec_b.id,
-        &summary_with_quota(
-            Some(10),
-            Some(now_sec + 3600),
-            Some(10),
-            Some(now_sec + 86400),
-            false,
-            None,
-            None,
-            None,
-        ),
-    )
-    .unwrap();
+    let mut stale_summary = summary_with_quota(
+        Some(10),
+        Some(now_sec + 3600),
+        Some(10),
+        Some(now_sec + 86400),
+        false,
+        None,
+        None,
+        None,
+    );
+    stale_summary.proxy = Some("http://127.0.0.1:7902".into());
+    db.set_summary(&rec_b.id, &stale_summary).unwrap();
+    assert_eq!(
+        evaluator::resolve_slot_proxy_with_fallback(&rec_b.id, &stale_summary, &cfg, None, None)
+            .unwrap()
+            .as_deref(),
+        Some("http://127.0.0.1:7902"),
+    );
 
     // Orchestrator state exposes baseline :7899 (NOT live :7901), and unpinned rec_b falls back to :7899!
     let st = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
@@ -3885,3 +3924,146 @@ fn orchestrator_uses_proxy_baseline_for_cli_default_and_slot_fallback_and_strips
     );
 }
 
+#[test]
+fn same_exit_counts_unique_identities_and_distinguishes_known_tun_routes() {
+    let mut counts = slots::ExitConcurrency::default();
+    let proxy = slots::slot_exit_key(Some("http://127.0.0.1:7899"), None);
+    let same_proxy = slots::slot_exit_key(Some("socks5://localhost:7899"), None);
+    assert_eq!(proxy, same_proxy);
+    counts.add(proxy.clone(), "identity-a".into());
+    counts.add(same_proxy, "identity-a".into());
+    assert_eq!(counts.other_identities(&proxy, "identity-b"), 1);
+    assert_eq!(counts.other_identities(&proxy, "identity-a"), 0);
+    counts.add(proxy.clone(), "identity-c".into());
+    assert_eq!(counts.other_identities(&proxy, "identity-b"), 2);
+
+    let tun_a = slots::slot_exit_key(None, Some("192.0.2.1"));
+    let tun_b = slots::slot_exit_key(None, Some("192.0.2.2"));
+    let unknown = slots::slot_exit_key(None, None);
+    counts.add(tun_a.clone(), "identity-a".into());
+    assert_eq!(counts.other_identities(&tun_a, "identity-b"), 1);
+    assert_eq!(counts.other_identities(&tun_b, "identity-b"), 0);
+    counts.add(unknown.clone(), "identity-a".into());
+    assert_eq!(counts.other_identities(&tun_a, "identity-b"), 1);
+    assert_eq!(counts.other_identities(&tun_b, "identity-b"), 1);
+    assert_eq!(counts.other_identities(&unknown, "identity-b"), 1);
+}
+
+#[test]
+fn shared_slot_resources_preserve_unchanged_files_and_prune_removed_entries() {
+    let fx = TempFixture::new("slot-incremental");
+    let source = fx.home.join(".claude");
+    let slot = fx.root.join("slot");
+    let src_skills = source.join("skills");
+    private::directory(&src_skills.join("synced")).unwrap();
+    private::directory(&slot).unwrap();
+    private::write(&src_skills.join("keep.md"), b"keep").unwrap();
+    private::write(&src_skills.join("update.md"), b"first").unwrap();
+    private::write(&src_skills.join("remove.md"), b"remove").unwrap();
+    private::write(&src_skills.join("synced/remote.md"), b"private").unwrap();
+
+    slots::link_or_copy_shared_subdir(&source, &slot, "skills").unwrap();
+    let dst_skills = slot.join("skills");
+    let kept = dst_skills.join("keep.md");
+    let kept_mtime = fs::metadata(&kept).unwrap().modified().unwrap();
+    // Preserve length and mtime deliberately to make a rewrite observable.
+    assert_eq!(
+        kept_mtime,
+        fs::metadata(src_skills.join("keep.md"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    );
+    fs::write(&kept, b"same").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&kept)
+        .unwrap()
+        .set_modified(kept_mtime)
+        .unwrap();
+    private::write(&src_skills.join("update.md"), b"new version").unwrap();
+    fs::remove_file(src_skills.join("remove.md")).unwrap();
+    slots::link_or_copy_shared_subdir(&source, &slot, "skills").unwrap();
+
+    assert_eq!(fs::read(&kept).unwrap(), b"same");
+    assert_eq!(
+        fs::read(dst_skills.join("update.md")).unwrap(),
+        b"new version"
+    );
+    assert!(!dst_skills.join("remove.md").exists());
+    assert!(!dst_skills.join("synced").exists());
+}
+
+#[test]
+fn scoped_relay_handoffs_do_not_mix_workspace_sessions_or_replace_prior_bundles() {
+    use crate::identities::handoff::{capture_handoff_draft, commit_handoff_draft, HandoffScope};
+
+    let fx = TempFixture::new("scoped-handoff");
+    for (project, session, cwd, goal) in [
+        (
+            "project-a",
+            "session-a",
+            "C:/fixture/project-a",
+            "First workspace goal",
+        ),
+        (
+            "project-b",
+            "session-b",
+            "C:/fixture/project-b",
+            "Second workspace goal",
+        ),
+    ] {
+        let dir = fx.home.join(".claude/projects").join(project);
+        private::directory(&dir).unwrap();
+        let record =
+            json!({"type": "user", "cwd": cwd, "sessionId": session, "message": {"content": goal}});
+        private::write(
+            &dir.join(format!("{session}.jsonl")),
+            record.to_string().as_bytes(),
+        )
+        .unwrap();
+    }
+    let a = capture_handoff_draft(
+        &fx.home,
+        &[],
+        &[],
+        HandoffScope {
+            cwd: None,
+            session_id: Some("session-a"),
+        },
+    )
+    .unwrap();
+    let (a_md, a_json) = commit_handoff_draft(&fx.app_data, &a).unwrap();
+
+    let b = capture_handoff_draft(
+        &fx.home,
+        &[],
+        &[],
+        HandoffScope {
+            cwd: Some("C:/fixture/project-b"),
+            session_id: None,
+        },
+    )
+    .unwrap();
+    let (b_md, b_json) = commit_handoff_draft(&fx.app_data, &b).unwrap();
+    assert_ne!(a_md, b_md);
+    let a_text = fs::read_to_string(a_md).unwrap();
+    let b_text = fs::read_to_string(b_md).unwrap();
+    assert!(a_text.contains("First workspace goal") && !a_text.contains("Second workspace goal"));
+    assert!(b_text.contains("Second workspace goal") && !b_text.contains("First workspace goal"));
+    let a_meta: Value = serde_json::from_slice(&fs::read(a_json).unwrap()).unwrap();
+    let b_meta: Value = serde_json::from_slice(&fs::read(b_json).unwrap()).unwrap();
+    assert_eq!(a_meta["sourceSessionId"], "session-a");
+    assert_eq!(b_meta["sourceSessionId"], "session-b");
+
+    assert!(capture_handoff_draft(
+        &fx.home,
+        &[],
+        &[],
+        HandoffScope {
+            cwd: Some("C:/fixture/unknown"),
+            session_id: Some("missing"),
+        }
+    )
+    .is_none());
+}

@@ -1530,6 +1530,7 @@ fn chromium_148_anti_hang_and_spoofing_flags_are_emitted_by_mode() {
         language: "en-US".into(),
         timezone: "America/New_York".into(),
         native_graphics: false,
+        ..Config::default()
     };
 
     // TUN mode + Canvas/ClientRects spoofing enabled while preserving real GPU/Audio/Font + extension disabled
@@ -1625,6 +1626,7 @@ fn preferences_and_local_state_hardening_skips_redundant_writes() {
         language: "en-US".into(),
         timezone: "America/New_York".into(),
         native_graphics: false,
+        ..Config::default()
     };
     profile::preferences(&root, &tun_cfg, &m).unwrap();
 
@@ -1686,6 +1688,7 @@ fn explicit_proxy_duet_mode_preserves_h2_stream_pool_and_heals_poisoned_local_st
         language: "en-US".into(),
         timezone: "America/New_York".into(),
         native_graphics: false,
+        ..Config::default()
     };
     let duet_args = config::arguments_with_options(
         &duet_cfg,
@@ -2622,6 +2625,7 @@ fn windows_login_attestation_snapshot_drift_and_version_checks() {
         language: "en-US".into(),
         timezone: "America/New_York".into(),
         native_graphics: false,
+        ..Config::default()
     };
     let opts = config::LaunchOptions::for_purpose(config::LaunchPurpose::BrowseClaudeAi);
     let desired = LaunchRuntimeSnapshot::from_config_with_options(&cfg, &win_m, opts);
@@ -2736,6 +2740,7 @@ fn quota_bridge_revision_hash_is_deterministic_and_triggers_drift_on_change_or_l
         language: "en-US".into(),
         timezone: "America/New_York".into(),
         native_graphics: true,
+        ..Config::default()
     };
     let desired_qsync = LaunchRuntimeSnapshot::from_config_with_options(
         &cfg,
@@ -3014,7 +3019,7 @@ fn p1_2_exit_baseline_persistence_and_proxy_migration_guard() {
     assert!(!ok_assess.requires_confirmation);
     assert!(ok_assess.reasons.is_empty());
 
-    // Cross-city + cross-ASN + broadcast + non-residential + dirty subnet + RIR conflict triggers ALL guard reasons.
+    // The shared purity classifier supplies the primary reason alongside migration differences.
     let bad_target = network::Exit {
         ip: "198.51.100.79".into(),
         country: "US".into(),
@@ -3033,10 +3038,6 @@ fn p1_2_exit_baseline_persistence_and_proxy_migration_guard() {
     assert!(risky.requires_confirmation);
     for reason in [
         "exit_broadcast",
-        "exit_non_residential",
-        "exit_dirty_subnet",
-        "exit_rir_conflict",
-        "exit_hosting",
         "cross_asn",
         "cross_city",
     ] {
@@ -3179,4 +3180,28 @@ fn p0_1_verizon_business_as701_and_merge_purity_report_valid_regressions() {
         };
         assert!(rep.valid(), "Report::valid() must accept merged exit: {:?}", rep.exit);
     }
+}
+
+#[test]
+fn verification_tokens_isolate_slots_and_evict_the_oldest() {
+    let browser = Browser::default();
+    let make_session = |slot: String| Session {
+        order: 0,
+        slot,
+        config: Config::default(),
+        report: None,
+        received_at: None,
+    };
+    for i in 0..=MAX_VERIFICATION_SESSIONS {
+        browser.publish_session(format!("test-token-{i}"), make_session(format!("slot-{i}")));
+    }
+    assert_eq!(browser.sessions().by_token.len(), MAX_VERIFICATION_SESSIONS);
+    assert!(!browser.has_slot_session("slot-0"));
+    assert!(browser.has_slot_session("slot-1"));
+    browser.publish_session("replacement".into(), make_session("slot-1".into()));
+    assert!(!browser.sessions().by_token.contains_key("test-token-1"));
+    assert!(browser.sessions().by_token.contains_key("replacement"));
+    *browser.session.lock().unwrap() = None;
+    assert!(!browser.has_slot_session("slot-1"));
+    assert!(browser.has_slot_session("slot-2"));
 }

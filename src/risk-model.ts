@@ -6,6 +6,7 @@
  */
 import {classifyBrowserExitIsp, extractCanonicalAsn, getExitPurityRiskReason, type Exit, type ExitPurityFields} from './browser-model';
 import type {Locale} from './i18n';
+import {DEFAULT_DEDICATED_LISTENER_PORT, isValidBridgePort} from './risk-clash-template';
 
 export type BrowserDnsGuard = {
   proxy_configured: boolean;
@@ -44,6 +45,12 @@ export type MihomoAudit = {
   dedicated_listener_port: number | null;
   dedicated_listener_ports?: number[];
   sub_rules_fake_ip_guarded?: boolean | null;
+  sub_rules_leak_guarded?: boolean | null;
+  dns_ipv6_enabled?: boolean | null;
+  dns_respect_rules_prefer_h3_conflict?: boolean;
+  dedicated_listener_exposed_ports?: number[];
+  dedicated_listener_udp_ports?: number[];
+  shared_listener_target_groups?: string[];
 };
 
 export type ProjectProxyConflict = {
@@ -104,6 +111,7 @@ export type DnsResolverExitResult = {
 
 export type SlotExitPurityAudit = {
   slot_label: string;
+  slot_labels?: string[];
   source: string;
   proxy_port?: number | null;
   ok: boolean;
@@ -120,6 +128,13 @@ export type SlotExitPurityAudit = {
   error?: string | null;
 };
 
+export type ExitClusterWarning = {
+  kind: 'same_ip' | 'same_subnet24';
+  value: string;
+  asns: string[];
+  slot_labels: string[];
+};
+
 export type ConsistencyProbeReport = {
   context_id?: string | null;
   claude: TraceEndpointResult;
@@ -131,6 +146,8 @@ export type ConsistencyProbeReport = {
   unlisted_same_country: boolean | null;
   dns_resolver?: DnsResolverExitResult | null;
   slot_audits?: SlotExitPurityAudit[];
+  exit_clusters?: ExitClusterWarning[];
+  slot_audit_omitted?: number;
 };
 
 export type RiskCheckStatus = 'ok' | 'warn' | 'fail' | 'pending';
@@ -182,7 +199,13 @@ export type MobileBridgeArtifact = {
 const CREDENTIAL_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 const CREDENTIAL_TOKEN_RE = /^[A-Za-z0-9_-]{4,32}$/;
 
-export const DEFAULT_DEDICATED_LISTENER_PORT = 7899;
+export {
+  DEFAULT_DEDICATED_LISTENER_PORT,
+  isValidBridgePort,
+  buildMihomoStrictRouteSnippet,
+  buildDesktopMihomoAntiLeakYaml,
+  buildMultiPortClashYaml,
+} from './risk-clash-template';
 
 export function isValidRfc1918Ipv4(ip: string): boolean {
   const trimmed = ip.trim();
@@ -212,10 +235,6 @@ export function isValidRfc1918Ipv4(ip: string): boolean {
     return true;
   }
   return false;
-}
-
-export function isValidBridgePort(port: number): boolean {
-  return Number.isInteger(port) && port >= 1024 && port <= 65535;
 }
 
 export function getDedicatedListenerPorts(
@@ -604,6 +623,8 @@ export function evaluateRiskChecks(
       } else if (m.tun_enabled !== false) unknown('tunUnknown');
       if (m.dns_respect_rules === false) add(m.dns_has_domestic_plain && m.has_geoip_cn ? 'failDomesticLeak' : 'respectRulesDisabled');
       else if (m.dns_respect_rules !== true) unknown('respectRulesUnknown');
+      if (m.dns_ipv6_enabled === true) add('ipv6Enabled');
+      if (m.dns_respect_rules_prefer_h3_conflict) add('respectRulesPreferH3');
       if (m.dns_projection_complete !== true) unknown('projectionIncomplete');
       else if (m.dns_has_encrypted_resolver !== true) add('noEncryptedDns');
       else if (!m.dns_has_remote_doh && m.dns_has_domestic_encrypted) add('domesticEncryptedDns');
@@ -662,6 +683,20 @@ export function evaluateRiskChecks(
     if (local.mihomo.sub_rules_fake_ip_guarded === false) {
       detailKeys.push('risk.check.kycRoutingRules.missingSubRuleFakeIpReject');
     }
+    if (local.mihomo.sub_rules_leak_guarded === false && local.mihomo.sub_rules_fake_ip_guarded !== false) {
+      detailKeys.push('risk.check.kycRoutingRules.incompleteSubRuleGuards');
+    }
+    const exposed = local.mihomo.dedicated_listener_exposed_ports ?? [];
+    const udp = local.mihomo.dedicated_listener_udp_ports ?? [];
+    const shared = local.mihomo.shared_listener_target_groups ?? [];
+    if (exposed.length) detailKeys.push('risk.check.kycRoutingRules.exposedListenerPorts');
+    if (udp.length) detailKeys.push('risk.check.kycRoutingRules.udpListenerPorts');
+    if (shared.length) detailKeys.push('risk.check.kycRoutingRules.sharedListenerTargets');
+    const listenerDetails = {
+      exposed: exposed.map(port => ':' + port).join(', '),
+      udp: udp.map(port => ':' + port).join(', '),
+      groups: shared.join(' · '),
+    };
     const dedicatedPorts = getDedicatedListenerPorts(local.mihomo);
     const matchedDedicatedPort =
       local.browser.proxy_local_port && dedicatedPorts.includes(local.browser.proxy_local_port)
@@ -673,6 +708,7 @@ export function evaluateRiskChecks(
         status: 'warn',
         titleKey: 'risk.check.kycRoutingRules.title',
         summaryKey: 'risk.check.kycRoutingRules.missingPersona',
+        summaryParams: listenerDetails,
         ...(detailKeys.length > 0 ? {detailKeys} : {}),
       });
     } else if (!local.mihomo.has_quic_reject || !matchedDedicatedPort) {
@@ -681,6 +717,7 @@ export function evaluateRiskChecks(
         status: 'warn',
         titleKey: 'risk.check.kycRoutingRules.title',
         summaryKey: 'risk.check.kycRoutingRules.warnMissingQuicOrListener',
+        summaryParams: listenerDetails,
         ...(detailKeys.length > 0 ? {detailKeys} : {}),
       });
     } else if (detailKeys.length > 0) {
@@ -689,7 +726,7 @@ export function evaluateRiskChecks(
         status: 'warn',
         titleKey: 'risk.check.kycRoutingRules.title',
         summaryKey: 'risk.check.kycRoutingRules.warnIncompleteRules',
-        summaryParams: {port: matchedDedicatedPort},
+        summaryParams: {port: matchedDedicatedPort, ...listenerDetails},
         detailKeys,
       });
     } else {
@@ -1245,182 +1282,6 @@ export function buildStandaloneMobilePrompt(opts: {
   ].join('\n');
 }
 
-export function buildMihomoStrictRouteSnippet(): string {
-  return ['tun:', '  enable: true', '  strict-route: true'].join('\n');
-}
-
-export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER_PORT): {
-  configText: string;
-  filename: string;
-} {
-  const safePort = isValidBridgePort(port) ? port : DEFAULT_DEDICATED_LISTENER_PORT;
-  return {
-    filename: 'claude-local-mihomo-antileak-override.yaml',
-    configText: [
-      '# Claude-Local 电脑端一键防封覆写配置 (Clash Verge Rev / FlClash / Mihomo)',
-      '# 用法：将下方「<你的静态家宽节点名称>」替换为你实际的家宽节点或策略组名，',
-      '# 粘贴至 Clash Verge Rev「订阅 -> 全局扩展覆写配置 -> 编辑」并启用（刷新订阅不会丢失）。',
-      'ipv6: false',
-      '# 长 SSE 流保活：防止两跳链路在长思考静默期间被中间 NAT/前置节点回收导致 Connection lost mid-response',
-      'disable-keep-alive: false',
-      'keep-alive-idle: 30',
-      'keep-alive-interval: 15',
-      '',
-      'tun:',
-      '  enable: true',
-      '  strict-route: true',
-      '  auto-route: true',
-      '  dns-hijack:',
-      '    - any:53',
-      '    - tcp://any:53',
-      '  inet4-route-exclude-address:',
-      '    - 127.0.0.0/8',
-      '    - 10.0.0.0/8',
-      '    - 172.16.0.0/12',
-      '    - 192.168.0.0/16',
-      '  inet6-route-exclude-address:',
-      '    - ::1/128',
-      '',
-      'sniffer:',
-      '  enable: true',
-      '  parse-pure-ip: true',
-      '  force-dns-mapping: false',
-      '  override-destination: false',
-      '',
-      'dns:',
-      '  enable: true',
-      '  ipv6: false',
-      '  prefer-h3: false',
-      '  enhanced-mode: fake-ip',
-      '  fake-ip-range: 198.18.0.1/16',
-      '  respect-rules: true',
-      '  direct-nameserver-follow-policy: true',
-      '  proxy-server-nameserver:',
-      '    - https://223.5.5.5/dns-query',
-      '    - https://1.12.12.12/dns-query',
-      '  direct-nameserver:',
-      '    - https://223.5.5.5/dns-query',
-      '    - https://1.12.12.12/dns-query',
-      '  fake-ip-filter:',
-      '    - "*.lan"',
-      '    - "*.local"',
-      '    - "*.home.arpa"',
-      '    - "localhost"',
-      '  nameserver:',
-      '    - "https://1.1.1.1/dns-query#<你的静态家宽节点名称>"',
-      '    - "https://8.8.8.8/dns-query#<你的静态家宽节点名称>"',
-      '  nameserver-policy:',
-      '    "geosite:cn,private":',
-      '      - system',
-      '      - https://223.5.5.5/dns-query',
-      '',
-      'listeners:',
-      '  - name: claude-kyc-residential',
-      '    type: mixed',
-      `    port: ${safePort}`,
-      '    listen: 127.0.0.1',
-      '    udp: false',
-      '    proxy: "<你的静态家宽节点名称>"',
-      '',
-      'prepend-rules:',
-      '  # 注意：prepend-rules 置顶生效，切勿在此段上方放置缺少 no-resolve 的 IP-CIDR / GEOIP 规则（防 104.16.0.0/13 抢劫）',
-      '  # 1. 阻断 TUN 下全域名 QUIC (UDP 443) 与 WebRTC STUN/TURN (UDP 3478/19302/5349)，根除 HTTP/3 与 UDP 穿透泄露',
-      '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
-      '  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
-      '  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
-      '  - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
-      '  - DOMAIN-KEYWORD,stun,REJECT',
-      '  # 2. 防 Fake-IP 漏出并锁死远程 DoH 解析器走同一静态家宽',
-      '  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
-      '  - IP-CIDR,1.1.1.1/32,<你的静态家宽节点名称>,no-resolve',
-      '  - IP-CIDR,1.0.0.1/32,<你的静态家宽节点名称>,no-resolve',
-      '  - IP-CIDR,8.8.8.8/32,<你的静态家宽节点名称>,no-resolve',
-      '  - IP-CIDR,8.8.4.4/32,<你的静态家宽节点名称>,no-resolve',
-      '  # 3. Claude / Anthropic 全矩阵 19 域名 + Datadog 日志/RUM 遥测 + Persona/Yoti KYC + Stripe / PayPal 支付 + Sift/Hexagon 风控探针同源家宽',
-      '  # （若 Mihomo 已启用 GeoSite 库，亦可额外取消下一行注释启用 GEOSITE,anthropic 兜底）',
-      '  # - GEOSITE,anthropic,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.ai,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,a-cdn.claude.ai,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,anthropic.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,anthropic-api.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,segment.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,clau.de,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ant.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,antspace.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,anthropic.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,anthropic.team,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.app,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.new,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claude.site,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudeusercontent.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudemcpclient.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudemcpcontent.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudepages.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudestudio.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,claudeacademy.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,chatbotclaude.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-KEYWORD,datadoghq,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,http-intake.logs.us5.datadoghq.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,datadoghq.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,browser-intake-us5-datadoghq.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,browser-intake-datadoghq.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,datadoghq.eu,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ddog-gov.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,growthbook.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,storage.googleapis.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,withpersona.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,persona.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,persona.org,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,personacustomer.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,persona-cdn.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,yoti.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,stripe.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,stripe.network,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,stripecdn.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,stripe.global,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,paypal.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,paypalobjects.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,paypal-mktg.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,braintreegateway.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,braintree-api.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,challenges.cloudflare.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,hcaptcha.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,arkoselabs.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,funcaptcha.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,workos.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,authkit.app,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,sift.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,siftscience.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,hexagon-cdn.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,hexagon-analytics.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,sentry.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,intercom.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,intercomcdn.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,intercomassets.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,statsig.anthropic.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,statsig.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,statsigapi.net,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,featuregates.org,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,prodregistryv2.org,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,beyondwickedmapping.org,<你的静态家宽节点名称>',
-      '  # 4. Claude Code 协同调用 Codex / OpenAI 时的同源出口防割裂',
-      '  - DOMAIN-SUFFIX,openai.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,chatgpt.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,oaistatic.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,oaiusercontent.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,auth0.com,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ipquery.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ipinfo.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ip.sb,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,geojs.io,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ipwho.is,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ippure.com,<你的静态家宽节点名称>',
-    ].join('\n'),
-  };
-}
-
 export function normalizeProxyEndpoint(raw: string | null | undefined): {
   scheme: string;
   hostPort: string;
@@ -1886,128 +1747,4 @@ export function isCliMcpBoundarySafe(cliSec: CliSecurityAudit | null | undefined
     && cliSec.windows_bare_npx_count === 0
     && !cliSec.has_custom_hooks_or_helpers,
   );
-}
-
-const MULTI_PORT_CLASH_DOMAINS = [
-  'claude.ai',
-  'a-cdn.claude.ai',
-  'claude.com',
-  'anthropic.com',
-  'anthropic-api.com',
-  'clau.de',
-  'claudeusercontent.com',
-  'segment.com',
-  'challenges.cloudflare.com',
-  'hcaptcha.com',
-  'arkoselabs.com',
-  'funcaptcha.com',
-  'workos.com',
-  'authkit.app',
-  'sift.com',
-  'siftscience.com',
-  'hexagon-cdn.com',
-  'hexagon-analytics.com',
-  'withpersona.com',
-  'yoti.com',
-  'datadoghq.com',
-  'browser-intake-us5-datadoghq.com',
-  'http-intake.logs.us5.datadoghq.com',
-  'statsig.anthropic.com',
-  'growthbook.io',
-] as const;
-
-function sanitizeClashGroupName(raw: string | undefined, fallback: string): string {
-  const cleaned = (raw ?? '')
-    .replace(/[\r\n\0:#,{}\[\]]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned || fallback;
-}
-
-/**
- * Generates a strictly read-only, copy-only Clash/Mihomo multi-port configuration snippet
- * (`listeners[].rule` + `sub-rules:` isolating Fake-IP/QUIC/STUN/RFC1918 per slot with `MATCH,<group>`
- * plus `prepend-rules:` TUN escape fail-closed `REJECT-DROP` or primary-slot fallback).
- */
-export function buildMultiPortClashYaml(opts?: {
-  count?: number;
-  startPort?: number;
-  groupNames?: ReadonlyArray<string>;
-  tunFailClosed?: boolean;
-}): {
-  ports: number[];
-  groups: string[];
-  yaml: string;
-} {
-  const countRaw = Math.floor(Number(opts?.count ?? 2));
-  const count = Number.isFinite(countRaw) ? Math.max(2, Math.min(5, countRaw)) : 2;
-  const startRaw = Math.floor(Number(opts?.startPort ?? DEFAULT_DEDICATED_LISTENER_PORT));
-  const maxStart = 65535 - count + 1;
-  const startPort =
-    Number.isFinite(startRaw) && startRaw >= 1024 && startRaw <= maxStart
-      ? startRaw
-      : DEFAULT_DEDICATED_LISTENER_PORT;
-  const tunFailClosed = opts?.tunFailClosed ?? true;
-  const ports = Array.from({length: count}, (_, i) => startPort + i);
-  const groups = Array.from({length: count}, (_, i) =>
-    sanitizeClashGroupName(opts?.groupNames?.[i], `Claude-Exit-${i + 1}`),
-  );
-
-  const listenerLines = ports.flatMap((port, idx) => [
-    `  - name: claude-slot-${idx + 1}`,
-    '    type: mixed',
-    '    listen: 127.0.0.1',
-    `    port: ${port}`,
-    '    udp: false',
-    `    rule: claude-slot-${idx + 1}-rules`,
-  ]);
-
-  const subRuleLines = ports.flatMap((port, idx) => {
-    const subName = `claude-slot-${idx + 1}-rules`;
-    const groupName = groups[idx];
-    return [
-      `  # --- Slot ${idx + 1} (127.0.0.1:${port} -> ${groupName}) ---`,
-      `  ${subName}:`,
-      '    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
-      '    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
-      '    - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
-      '    - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
-      '    - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
-      '    - DOMAIN-KEYWORD,stun,REJECT',
-      '    - DOMAIN,localhost,DIRECT',
-      '    - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
-      '    - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
-      '    - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
-      '    - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
-      '    - IP-CIDR6,::1/128,DIRECT,no-resolve',
-      `    - MATCH,${groupName}`,
-    ];
-  });
-
-  const tunTarget = tunFailClosed ? 'REJECT-DROP' : groups[0];
-  const tunEscapeHeader = tunFailClosed
-    ? '  # Fail-closed TUN escape guard: block Claude/KYC/anti-fraud traffic that bypasses dedicated listeners.'
-    : `  # Primary-slot fallback for TUN traffic outside dedicated listeners -> ${groups[0]}`;
-  const prependRuleLines = [
-    tunEscapeHeader,
-    '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
-    '  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
-    `  - DOMAIN-KEYWORD,datadoghq,${tunTarget}`,
-    ...MULTI_PORT_CLASH_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},${tunTarget}`),
-  ];
-
-  const yaml = [
-    '# Claude-Local Read-Only Multi-Port Clash Override (Mihomo / Clash Verge Rev)',
-    '# Dedicated TCP-only listeners on 127.0.0.1 bound to isolated sub-rules (`udp: false` + Fake-IP/QUIC/STUN/RFC1918 guards).',
-    'listeners:',
-    ...listenerLines,
-    '',
-    'sub-rules:',
-    ...subRuleLines,
-    '',
-    'prepend-rules:',
-    ...prependRuleLines,
-  ].join('\n');
-
-  return {ports, groups, yaml};
 }

@@ -1,5 +1,5 @@
-// [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务及可选启动工作目录。
-// [OUTPUT]: 原生 relay_switch 切号（含防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、1500ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
+// [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务及可选交接 cwd/session_id 与启动工作目录。
+// [OUTPUT]: 原生 relay_switch 切号（含防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、3000ms / 150ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
 // [POS]: orchestrator CLI 工具与主配置切号执行层；所有写盘经 private 边界并严格校验符号链接。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     cleaner::{self, ClaudeProcess},
-    identities::{private, store::Store, valid_id, Policy},
+    identities::{handoff::HandoffScope, private, store::Store, valid_id, Policy},
     progress::Reporter,
 };
 use serde::Serialize;
@@ -137,6 +137,7 @@ pub(crate) fn relay_switch_in(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn relay_switch_with_reason_in(
     app_data_dir: &Path,
@@ -147,6 +148,35 @@ pub(crate) fn relay_switch_with_reason_in(
     rate_limited: Option<bool>,
     from_record_id: Option<&str>,
     handoff_reason_override: Option<&str>,
+    now_sec: u64,
+    procs: &[ClaudeProcess],
+) -> RelaySwitchResult {
+    relay_switch_scoped_in(
+        app_data_dir,
+        vault,
+        home,
+        strategy_override,
+        threshold_override,
+        rate_limited,
+        from_record_id,
+        handoff_reason_override,
+        HandoffScope::default(),
+        now_sec,
+        procs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relay_switch_scoped_in(
+    app_data_dir: &Path,
+    vault: &Path,
+    home: &Path,
+    strategy_override: Option<&str>,
+    threshold_override: Option<u8>,
+    rate_limited: Option<bool>,
+    from_record_id: Option<&str>,
+    handoff_reason_override: Option<&str>,
+    handoff_scope: HandoffScope<'_>,
     now_sec: u64,
     procs: &[ClaudeProcess],
 ) -> RelaySwitchResult {
@@ -416,7 +446,7 @@ pub(crate) fn relay_switch_with_reason_in(
                 !poll_until_non_slot_stopped(
                     app_data_dir,
                     initial_blocking,
-                    1500,
+                    3000,
                     150,
                     cleaner::identity::running_processes,
                 )
@@ -446,11 +476,12 @@ pub(crate) fn relay_switch_with_reason_in(
         };
     }
 
-    if let Err(e) = store.switch(
+    if let Err(e) = store.switch_with_handoff_scope(
         &target_id,
         &save_name,
         &Policy::default(),
         &Reporter::channel(None),
+        handoff_scope,
     ) {
         return RelaySwitchResult {
             schema: 1,
@@ -551,7 +582,9 @@ pub(crate) fn relay_switch_with_reason_in(
 
     let reason = if rate_limited == Some(true) {
         "rate_limited"
-    } else if eval.preferred_return_target.as_deref() == Some(target_id.as_str()) {
+    } else if eval.relay_trigger_kind.as_deref() == Some("preferred_recovered")
+        && eval.preferred_return_target.as_deref() == Some(target_id.as_str())
+    {
         "preferred_recovered"
     } else {
         "threshold_reached"
@@ -574,16 +607,15 @@ pub(crate) fn relay_switch_with_reason_in(
         let effective_handoff_reason = explicit_reason.unwrap_or_else(|| {
             if rate_limited == Some(true) {
                 "rate_limited"
-            } else if eval.preferred_return_target.as_deref() == Some(target_id.as_str()) {
-                "preferred_recovered"
             } else if eval.relay_trigger_kind.as_deref() == Some("awaiting_manual_reset") {
                 "awaiting_manual_reset"
             } else {
                 reason
             }
         });
-        let _ = crate::identities::handoff::set_handoff_reason_in(
+        let _ = crate::identities::handoff::set_handoff_reason_at_in(
             app_data_dir,
+            handoff_json_path.as_deref().map(Path::new),
             effective_handoff_reason,
         );
     }

@@ -73,6 +73,8 @@ struct CliRequest {
     account_id: Option<String>,
     #[serde(default, alias = "sessionTag")]
     session_tag: Option<String>,
+    #[serde(default, alias = "sessionId")]
+    session_id: Option<String>,
     #[serde(default)]
     proxy: Option<String>,
     #[serde(default, alias = "excludeRecordIds")]
@@ -153,7 +155,7 @@ pub(crate) fn orchestrate_handle_json_in(
             Err(e) => err_json(1, &e, &e),
         },
         "relay_switch" => {
-            let res = tooling::relay_switch_with_reason_in(
+            let res = tooling::relay_switch_scoped_in(
                 app_data_dir,
                 vault,
                 home,
@@ -162,6 +164,10 @@ pub(crate) fn orchestrate_handle_json_in(
                 req.rate_limited,
                 req.from_record_id.as_deref(),
                 req.handoff_reason.as_deref(),
+                super::handoff::HandoffScope {
+                    cwd: req.cwd.as_deref(),
+                    session_id: req.session_id.as_deref(),
+                },
                 now_sec,
                 procs,
             );

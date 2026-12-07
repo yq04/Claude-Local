@@ -1,5 +1,5 @@
 // [INPUT]: cli-slots/<record_id>、身份保险库 Store/Record（含 32 字节主密钥）、宿主机 ~/.claude 与 ~/.claude.json、运行中 ClaudeProcess 快照与跨进程 slot_pacing_v1.json。
-// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析、同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接改为有界复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与全部 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 及敏感凭据环境变量、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
+// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析、按身份去重的 CLI / 浏览器同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接并按长度与 mtime 做有界增量复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与全部 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 及敏感凭据环境变量、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
 // [POS]: orchestrator 子代理槽位生命周期层；严格遵守句柄排空、防串号漂移与私有 ACL 写盘边界，保持主目录 ~/.claude.json s13 userID 不变。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -459,33 +460,142 @@ pub(super) fn scan_active_slots(
     out
 }
 
-pub(super) fn exit_concurrency_counts(
+const UNKNOWN_DIRECT_EXIT: &str = "__direct__";
+const DIRECT_IP_PREFIX: &str = "__direct_ip__:";
+
+pub(super) fn slot_exit_key(proxy: Option<&str>, baseline_ip: Option<&str>) -> String {
+    let key = exit_key(proxy);
+    if key == UNKNOWN_DIRECT_EXIT {
+        if let Some(ip) = baseline_ip.and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) {
+            return format!("{DIRECT_IP_PREFIX}{ip}");
+        }
+    }
+    key
+}
+
+#[derive(Default)]
+pub(super) struct ExitConcurrency(HashMap<String, HashSet<String>>);
+
+impl ExitConcurrency {
+    pub(super) fn add(&mut self, key: String, identity: String) {
+        self.0.entry(key).or_default().insert(identity);
+    }
+
+    pub(super) fn other_identities(&self, key: &str, candidate_id: &str) -> usize {
+        if key != UNKNOWN_DIRECT_EXIT && !key.starts_with(DIRECT_IP_PREFIX) {
+            return self
+                .0
+                .get(key)
+                .map_or(0, |ids| ids.len() - usize::from(ids.contains(candidate_id)));
+        }
+        // An unknown TUN route may share any known direct exit. Distinct known IPs need not compete.
+        self.0
+            .iter()
+            .filter(|(route, _)| {
+                route.as_str() == key
+                    || route.as_str() == UNKNOWN_DIRECT_EXIT
+                    || (key == UNKNOWN_DIRECT_EXIT && route.starts_with(DIRECT_IP_PREFIX))
+            })
+            .flat_map(|(_, ids)| ids)
+            .filter(|id| id.as_str() != candidate_id)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+}
+
+fn browser_scope(root: &Path, slot: &str) -> Option<PathBuf> {
+    if slot == "legacy" {
+        Some(root.to_path_buf())
+    } else if valid_id(slot) {
+        Some(root.join("contexts").join(slot))
+    } else {
+        None
+    }
+}
+
+fn direct_browser_baseline(root: &Path, slot: &str) -> Option<String> {
+    let scope = browser_scope(root, slot)?;
+    if !safe_real_dir(&scope)
+        || !crate::browser::config::load(&scope)
+            .ok()?
+            .proxy
+            .trim()
+            .is_empty()
+    {
+        return None;
+    }
+    crate::browser::workspaces::load_slot_exit_baseline(root, &scope).map(|baseline| baseline.ip)
+}
+
+fn cli_exit_key(
+    app_data_dir: &Path,
+    browser_slots: &HashMap<String, String>,
+    identity: &str,
+    proxy: Option<&str>,
+) -> String {
+    if proxy.is_some() {
+        return slot_exit_key(proxy, None);
+    }
+    let browser_root = app_data_dir.join("browser");
+    let baseline = if valid_id(identity) {
+        let slot_dir = app_data_dir.join(CLI_SLOTS_DIR).join(identity);
+        if safe_real_dir(&slot_dir) && private::parents(&slot_dir).is_ok() {
+            read_safe_value(&slot_dir.join("exit-baseline.json"), 8192)
+                .and_then(|value| value.get("ip")?.as_str().map(str::to_owned))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let baseline = baseline.or_else(|| {
+        browser_slots
+            .get(identity)
+            .and_then(|slot| direct_browser_baseline(&browser_root, slot))
+    });
+    slot_exit_key(None, baseline.as_deref())
+}
+
+fn exit_concurrency_counts(
     app_data_dir: &Path,
     home: &Path,
     active_id: &str,
     config: &SmartRelayConfig,
     cli_running: bool,
     active_slots: &[ActiveSlotView],
-) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
+    browser_slots: &HashMap<String, String>,
+) -> ExitConcurrency {
+    let mut counts = ExitConcurrency::default();
     if cli_running {
         let live_proxy = config
             .slot_proxies
             .get(active_id)
             .cloned()
             .or_else(|| read_claude_dir_http_proxy(&home.join(".claude")));
-        let key = exit_key(live_proxy.as_deref());
-        *counts.entry(key).or_insert(0) += 1;
+        let key = cli_exit_key(
+            app_data_dir,
+            browser_slots,
+            active_id,
+            live_proxy.as_deref(),
+        );
+        counts.add(key, active_id.to_string());
     }
-    for slot in active_slots {
-        if slot.lease_active {
-            let key = exit_key(slot.proxy.as_deref());
-            *counts.entry(key).or_insert(0) += 1;
-        }
+    for slot in active_slots.iter().filter(|slot| slot.lease_active) {
+        let key = cli_exit_key(
+            app_data_dir,
+            browser_slots,
+            &slot.record_id,
+            slot.proxy.as_deref(),
+        );
+        counts.add(key, slot.record_id.clone());
     }
     let browser_root = app_data_dir.join("browser");
     if browser_root.is_dir() {
-        for (_slot, profile_dir) in
+        let bound = browser_slots
+            .iter()
+            .map(|(id, slot)| (slot, id))
+            .collect::<HashMap<_, _>>();
+        for (slot, profile_dir) in
             crate::browser::kill_switch::running_managed_profiles(&browser_root)
         {
             let b_proxy = profile_dir
@@ -493,8 +603,16 @@ pub(super) fn exit_concurrency_counts(
                 .and_then(|scope| crate::browser::config::load(scope).ok())
                 .map(|cfg| cfg.proxy)
                 .filter(|p| !p.trim().is_empty());
-            let key = exit_key(b_proxy.as_deref());
-            *counts.entry(key).or_insert(0) += 1;
+            let baseline = if b_proxy.is_none() {
+                direct_browser_baseline(&browser_root, &slot)
+            } else {
+                None
+            };
+            let key = slot_exit_key(b_proxy.as_deref(), baseline.as_deref());
+            let id = bound
+                .get(&slot)
+                .map_or_else(|| format!("browser:{slot}"), |id| (*id).clone());
+            counts.add(key, id);
         }
     }
     counts
@@ -533,6 +651,14 @@ fn copy_dir_bounded_excluding(
         files: usize,
         bytes: u64,
     }
+    fn entry_key(name: &std::ffi::OsStr) -> std::ffi::OsString {
+        if cfg!(windows) {
+            name.to_string_lossy().to_lowercase().into()
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn walk_copy(
         src: &Path,
         dst: &Path,
@@ -540,32 +666,26 @@ fn copy_dir_bounded_excluding(
         exclude_top_dir: Option<&str>,
         budget: &mut Budget,
     ) -> Result<(), String> {
-        if depth > MAX_COPY_DEPTH {
-            return Ok(());
+        if fs::symlink_metadata(dst).is_ok_and(|meta| cleaner::linked(&meta) || !meta.is_dir()) {
+            safe_remove_slot_entry(dst)?;
         }
         private::directory(dst)?;
         let entries = fs::read_dir(src).map_err(|e| format!("读取槽位资源失败: {e}"))?;
-        for entry in entries.flatten() {
-            if depth == 0 {
-                if let Some(ex) = exclude_top_dir {
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(ex))
-                    {
-                        continue;
-                    }
-                }
+        let mut retained = HashSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取槽位资源失败: {e}"))?;
+            let name = entry.file_name();
+            if depth == 0 && exclude_top_dir.is_some_and(|ex| name.eq_ignore_ascii_case(ex)) {
+                continue;
             }
             let src_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&src_path) else {
-                continue;
-            };
+            let meta =
+                fs::symlink_metadata(&src_path).map_err(|e| format!("读取槽位资源失败: {e}"))?;
             if cleaner::linked(&meta) {
                 continue;
             }
-            let dst_path = dst.join(entry.file_name());
-            if meta.is_dir() {
+            let dst_path = dst.join(&name);
+            if meta.is_dir() && depth < MAX_COPY_DEPTH {
                 walk_copy(&src_path, &dst_path, depth + 1, None, budget)?;
             } else if meta.is_file() {
                 budget.files += 1;
@@ -573,8 +693,51 @@ fn copy_dir_bounded_excluding(
                 if budget.files > MAX_COPY_FILES || budget.bytes > MAX_COPY_BYTES {
                     return Err("relay.error.slotResourceTooLarge".into());
                 }
-                let data = fs::read(&src_path).map_err(|e| format!("读取槽位资源失败: {e}"))?;
-                private::write(&dst_path, &data)?;
+                let modified = meta
+                    .modified()
+                    .map_err(|e| format!("读取槽位资源时间失败: {e}"))?;
+                let mut unchanged = false;
+                if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+                    if cleaner::linked(&dst_meta) || !dst_meta.is_file() {
+                        safe_remove_slot_entry(&dst_path)?;
+                    } else {
+                        unchanged = dst_meta.len() == meta.len()
+                            && dst_meta.modified().ok() == Some(modified)
+                            && private::safe(&dst_path).is_ok();
+                    }
+                }
+                if !unchanged {
+                    let input = fs::File::open(&src_path)
+                        .map_err(|e| format!("打开源槽位资源失败: {e}"))?;
+                    let mut data = Vec::with_capacity(meta.len() as usize);
+                    (&input)
+                        .take(meta.len() + 1)
+                        .read_to_end(&mut data)
+                        .map_err(|e| format!("读取槽位资源失败: {e}"))?;
+                    if data.len() as u64 != meta.len()
+                        || input.metadata().and_then(|meta| meta.modified()).ok() != Some(modified)
+                    {
+                        return Err("槽位资源在复制期间发生变化，请重试。".into());
+                    }
+                    private::write(&dst_path, &data)?;
+                    let dst_file = fs::OpenOptions::new()
+                        .write(true)
+                        .open(&dst_path)
+                        .map_err(|e| format!("打开槽位资源失败: {e}"))?;
+                    dst_file
+                        .set_modified(modified)
+                        .map_err(|e| format!("设置槽位资源时间失败: {e}"))?;
+                }
+            } else {
+                continue;
+            }
+            retained.insert(entry_key(&name));
+        }
+        for entry in fs::read_dir(dst).map_err(|e| format!("读取目标槽位资源失败: {e}"))?
+        {
+            let entry = entry.map_err(|e| format!("读取目标槽位资源失败: {e}"))?;
+            if !retained.contains(&entry_key(&entry.file_name())) {
+                safe_remove_slot_entry(&entry.path())?;
             }
         }
         Ok(())
@@ -583,19 +746,24 @@ fn copy_dir_bounded_excluding(
     walk_copy(src, dst, 0, exclude_top_dir, &mut budget)
 }
 
-fn link_or_copy_shared_subdir(
+pub(super) fn link_or_copy_shared_subdir(
     src_root: &Path,
     slot_dir: &Path,
     name: &str,
 ) -> Result<Option<String>, String> {
     let dst = slot_dir.join(name);
-    safe_remove_slot_entry(&dst)?;
     let src = src_root.join(name);
-    let Ok(meta) = fs::symlink_metadata(&src) else {
-        return Ok(None);
-    };
-    if cleaner::linked(&meta) || !meta.is_dir() || private::safe(&src).is_err() {
-        return Ok(None);
+    match fs::symlink_metadata(&src) {
+        Ok(meta) if meta.is_dir() && !cleaner::linked(&meta) && private::safe(&src).is_ok() => {}
+        Ok(_) => {
+            safe_remove_slot_entry(&dst)?;
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            safe_remove_slot_entry(&dst)?;
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("读取槽位资源失败: {e}")),
     }
     // Never expose account-bound remote `skills/synced` or executable `hooks`/shared dirs via NTFS junction.
     if name == "skills" {
@@ -1220,6 +1388,24 @@ pub(crate) fn slot_acquire_in(
         }
     }
 
+    let db = match database::Database::open(vault) {
+        Ok(d) => d,
+        Err(e) => return slot_acquire_error("error", &e),
+    };
+    let summaries = db.summaries().unwrap_or_default();
+    let mut browser_slots = HashMap::new();
+    if app_data_dir.join("browser").is_dir() {
+        for account in &eval.accounts {
+            if let Ok(Some(slot)) = db.browser_for(&account.id) {
+                browser_slots.insert(account.id.clone(), slot);
+            }
+        }
+        if eval.active == "current" && db.browser_draft().ok().flatten().is_some() {
+            if let Ok(slot) = db.browser_slot() {
+                browser_slots.entry(eval.active.clone()).or_insert(slot);
+            }
+        }
+    }
     let exit_counts = exit_concurrency_counts(
         app_data_dir,
         home,
@@ -1227,14 +1413,9 @@ pub(crate) fn slot_acquire_in(
         &eval.config,
         eval.cli_running,
         &eval.active_slots,
+        &browser_slots,
     );
     let max_conc = eval.config.max_same_exit_concurrency;
-    let db = match database::Database::open(vault) {
-        Ok(d) => d,
-        Err(e) => return slot_acquire_error("error", &e),
-    };
-    let summaries = db.summaries().unwrap_or_default();
-
     let excluded_ids: HashSet<String> = exclude_record_ids
         .unwrap_or(&[])
         .iter()
@@ -1303,8 +1484,8 @@ pub(crate) fn slot_acquire_in(
             Ok(p) => p,
             Err(e) => return slot_acquire_error("error", &e),
         };
-        let key = exit_key(proxy.as_deref());
-        let active_on_exit = exit_counts.get(&key).copied().unwrap_or(0);
+        let key = cli_exit_key(app_data_dir, &browser_slots, &acct.id, proxy.as_deref());
+        let active_on_exit = exit_counts.other_identities(&key, &acct.id);
         if active_on_exit >= max_conc as usize {
             return SlotAcquireResult {
                 schema: 1,
@@ -1351,8 +1532,8 @@ pub(crate) fn slot_acquire_in(
                     Ok(p) => p,
                     Err(e) => return slot_acquire_error("error", &e),
                 };
-            let key = exit_key(proxy.as_deref());
-            let active_on_exit = exit_counts.get(&key).copied().unwrap_or(0);
+            let key = cli_exit_key(app_data_dir, &browser_slots, &acct.id, proxy.as_deref());
+            let active_on_exit = exit_counts.other_identities(&key, &acct.id);
             if active_on_exit >= max_conc as usize {
                 if first_capped.is_none() {
                     first_capped = Some((acct.id, proxy, active_on_exit));
@@ -1409,7 +1590,12 @@ pub(crate) fn slot_acquire_in(
         Ok(r) => r,
         Err(e) => return slot_acquire_error("error", &e),
     };
-    let chosen_exit_key = exit_key(resolved_proxy.as_deref());
+    let chosen_exit_key = cli_exit_key(
+        app_data_dir,
+        &browser_slots,
+        &acct.id,
+        resolved_proxy.as_deref(),
+    );
     let jitter_ms =
         reserve_exit_launch_jitter_ms(app_data_dir, &chosen_exit_key, active_on_exit, now_sec);
     let clean_tag = session_tag_opt.and_then(|t| truncate_display(t, 64));

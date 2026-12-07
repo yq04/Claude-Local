@@ -52,6 +52,10 @@ pub struct MihomoAudit {
     pub dns_enabled: Option<bool>,
     pub dns_enhanced_mode: Option<String>,
     pub dns_respect_rules: Option<bool>,
+    #[serde(default)]
+    pub dns_ipv6_enabled: Option<bool>,
+    #[serde(default)]
+    pub dns_respect_rules_prefer_h3_conflict: bool,
     pub dns_has_remote_doh: bool,
     pub dns_has_domestic_plain: bool,
     pub dns_has_nameserver_policy: bool,
@@ -68,6 +72,14 @@ pub struct MihomoAudit {
     pub dedicated_listener_ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_rules_fake_ip_guarded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_rules_leak_guarded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_listener_exposed_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_listener_udp_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_listener_target_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,6 +163,8 @@ pub struct DnsResolverExitResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SlotExitPurityAudit {
     pub slot_label: String,
+    #[serde(default)]
+    pub slot_labels: Vec<String>,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
@@ -179,6 +193,14 @@ pub struct SlotExitPurityAudit {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitClusterWarning {
+    pub kind: String,
+    pub value: String,
+    pub asns: Vec<String>,
+    pub slot_labels: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConsistencyProbeReport {
     pub context_id: Option<String>,
@@ -193,6 +215,10 @@ pub struct ConsistencyProbeReport {
     pub dns_resolver: Option<DnsResolverExitResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_audits: Vec<SlotExitPurityAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_clusters: Vec<ExitClusterWarning>,
+    #[serde(default)]
+    pub slot_audit_omitted: usize,
 }
 
 #[tauri::command]
@@ -242,11 +268,8 @@ fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<(String, String, St
     let relay_cfg = crate::identities::orchestrator::load_config(&app_data_dir);
     let mut relay_entries: Vec<(String, String)> = relay_cfg.slot_proxies.into_iter().collect();
     relay_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (idx, (id, raw_proxy)) in relay_entries.into_iter().take(16).enumerate() {
+    for (idx, (id, raw_proxy)) in relay_entries.into_iter().filter(|(_, proxy)| !proxy.trim().is_empty()).enumerate() {
         let trimmed = raw_proxy.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let short: String = id.chars().take(6).collect();
         targets.push((
             format!("relay#{}:{short}", idx + 1),
@@ -255,9 +278,26 @@ fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<(String, String, St
         ));
     }
     let browser_root = app_data_dir.join("browser");
-    for (label, proxy) in crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
-    {
-        targets.push((label, "browser".to_string(), proxy));
+    let Ok(entries) = std::fs::read_dir(browser_root.join("contexts")) else {
+        targets.extend(crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
+            .into_iter().map(|(label, proxy)| (label, "browser".to_string(), proxy)));
+        return targets;
+    };
+    let mut slots: Vec<_> = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|slot| crate::identities::browser_link::valid_slot(slot) && slot != "legacy")
+        .collect();
+    slots.push("legacy".to_string());
+    slots.sort();
+    for (index, slot) in slots.into_iter().enumerate() {
+        let Ok(scope) = crate::browser::managed_slot_scope(&browser_root, &slot) else {
+            continue;
+        };
+        if let Ok(config) = crate::browser::config::load(&scope) {
+            if !config.proxy.trim().is_empty() {
+                let short: String = slot.chars().take(6).collect();
+                targets.push((format!("browser#{}:{short}", index + 1), "browser".into(), config.proxy));
+            }
+        }
     }
     targets
 }
@@ -296,7 +336,9 @@ pub async fn risk_probe_consistency(
     let mut report = trace_handle
         .await
         .map_err(|_| "风控一致性探测被中断。".to_string())?;
-    let slot_audits = batch_handle.await.unwrap_or_default();
+    let (slot_audits, omitted) = batch_handle.await.unwrap_or_default();
+    report.exit_clusters = probe::exit_cluster_warnings(&slot_audits);
+    report.slot_audit_omitted = omitted;
     report.slot_audits = slot_audits;
     let after = tauri::async_runtime::spawn_blocking(move || {
         crate::browser::current_risk_browser_context(&app)

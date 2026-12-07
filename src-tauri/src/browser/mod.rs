@@ -37,7 +37,14 @@ pub(crate) fn sync_identity_browser_proxy(app: &tauri::AppHandle, id: &str) -> R
             &profile::running,
         )?;
         if changed {
+            let scope = workspaces::slot_path(&browser_root, &slot)?;
+            let mut cfg = config::load(&scope)?;
+            if cfg.acknowledged_purity_ip.take().is_some() {
+                config::save(&scope, &cfg)?;
+            }
+            config::invalidate_exit_country_cache(Some(&cfg.proxy));
             state.last_observations.lock().unwrap().remove(&slot);
+            state.invalidate_slot_sessions(&slot);
         }
         if is_active && (changed || !browser_root.join("launch.args").is_file()) {
             refresh_launch_args(app)?;
@@ -267,13 +274,46 @@ pub struct Browser {
     pub(crate) slot_gates: Mutex<std::collections::HashMap<String, std::sync::Arc<SlotGate>>>,
     pub(crate) launched_configs: Mutex<std::collections::HashMap<String, LaunchRuntimeSnapshot>>,
     pub(crate) warning: Mutex<Option<String>>,
-    session: Mutex<Option<Session>>,
+    // Publication marker used by the existing workspace and lifecycle code.
+    session: Mutex<Option<String>>,
+    sessions: Mutex<SessionRegistry>,
     pub(crate) last_observations: Mutex<std::collections::HashMap<String, CachedObservation>>,
     host: Mutex<Option<Exit>>,
     pub(crate) kill_switch: Mutex<kill_switch::KillSwitchState>,
 }
 
 impl Browser {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, SessionRegistry> {
+        let publication = self.session.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.reconcile_publication(publication.is_some());
+        sessions
+    }
+
+    fn publish_session(&self, token: String, session: Session) {
+        let mut publication = self.session.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.reconcile_publication(publication.is_some());
+        sessions.published_slot = Some(session.slot.clone());
+        sessions.insert(token.clone(), session);
+        *publication = Some(token);
+    }
+
+    pub(crate) fn invalidate_slot_sessions(&self, slot: &str) {
+        let mut publication = self.session.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.reconcile_publication(publication.is_some());
+        sessions.remove_slot(slot);
+        if sessions.published_slot.as_deref() == Some(slot) {
+            *publication = None;
+            sessions.published_slot = None;
+        }
+    }
+
+    fn has_slot_session(&self, slot: &str) -> bool {
+        self.sessions().by_token.values().any(|session| session.slot == slot)
+    }
+
     pub(crate) fn slot_gate(&self, slot: &str) -> std::sync::Arc<SlotGate> {
         let mut gates = self.slot_gates.lock().unwrap_or_else(|e| e.into_inner());
         gates
@@ -448,8 +488,45 @@ pub(crate) fn load_config_ensured_seed(
     }
     Ok(config)
 }
+const MAX_VERIFICATION_SESSIONS: usize = 16;
+
+#[derive(Default)]
+struct SessionRegistry {
+    by_token: std::collections::HashMap<String, Session>,
+    next_order: u64,
+    published_slot: Option<String>,
+}
+
+impl SessionRegistry {
+    fn remove_slot(&mut self, slot: &str) {
+        self.by_token.retain(|_, session| session.slot != slot);
+    }
+
+    fn reconcile_publication(&mut self, published: bool) {
+        if !published {
+            if let Some(slot) = self.published_slot.take() {
+                self.remove_slot(&slot);
+            }
+        }
+    }
+
+    fn insert(&mut self, token: String, mut session: Session) {
+        self.remove_slot(&session.slot);
+        if self.by_token.len() >= MAX_VERIFICATION_SESSIONS {
+            if let Some(oldest) = self.by_token.iter().min_by_key(|(_, session)| session.order)
+                .map(|(token, _)| token.clone())
+            {
+                self.by_token.remove(&oldest);
+            }
+        }
+        self.next_order += 1;
+        session.order = self.next_order;
+        self.by_token.insert(token, session);
+    }
+}
+
 struct Session {
-    token: String,
+    order: u64,
     slot: String,
     config: Config,
     received_at: Option<u64>,
@@ -486,6 +563,8 @@ pub struct Snapshot {
     running: bool,
     profile: String,
     active_browser_slot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_relay_record_id: Option<String>,
     identity_linked: bool,
     identity: Option<crate::identities::browser_link::BrowserIdentity>,
     cli_identity: Option<crate::identities::browser_link::BrowserIdentity>,
@@ -514,6 +593,12 @@ fn root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "应用目录不可用。")?
         .join("browser"))
 }
+pub(crate) fn managed_slot_scope(root: &Path, slot: &str) -> Result<PathBuf, String> {
+    let scope = workspaces::slot_path(root, slot)?;
+    profile::check_path(root, &scope.join("config.json"))?;
+    Ok(scope)
+}
+
 pub(crate) fn configured_or_system_proxy(app: &tauri::AppHandle) -> String {
     let configured = root(app)
         .and_then(|r| workspaces::scope(&r))
@@ -771,9 +856,10 @@ fn open_session(
         .port();
     let token = server::nonce()?;
     let page = format!("http://127.0.0.1:{port}/{token}/browser.html");
-    let mask = crate::ui_privacy::effective_privacy_mask(app);
+    let mut identity = identity_context(app)?;
+    identity.cli_proxy = None;
     let context = Context {
-        identity: mask_browser_identity(identity_context(app)?, mask),
+        identity,
         ui_language: crate::ui_language::ui_language_read(app.clone()),
         exit_services: &network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
@@ -786,16 +872,16 @@ fn open_session(
     let web = web(app)?;
     let root = root(app)?;
     let slot = workspaces::database(&root)?.browser_slot()?;
-    *state.session.lock().unwrap() = Some(Session {
-        token: token.clone(),
+    crate::identities::private::directory(&root)?;
+    crate::identities::private::write(&root.join("start.url"), format!("{page}\n").as_bytes())?;
+    state.publish_session(token.clone(), Session {
+        order: 0,
         slot,
         config: config.clone(),
         report: None,
         received_at: None,
     });
     server::start(app.clone(), listener, token, web, context);
-    crate::identities::private::directory(&root)?;
-    crate::identities::private::write(&root.join("start.url"), format!("{page}\n").as_bytes())?;
     Ok(page)
 }
 
@@ -1014,11 +1100,10 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
     let active_browser_slot = workspaces::database(&root)?.browser_slot()?;
     let (mut report, mut report_received_at) = app
         .state::<Browser>()
-        .session
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|s| s.slot == active_browser_slot && s.config == config)
+        .sessions()
+        .by_token
+        .values()
+        .find(|s| s.slot == active_browser_slot && s.config == config)
         .and_then(|x| x.report.clone().map(|r| (Some(r), x.received_at)))
         .unwrap_or((None, None));
     if report.is_none() {
@@ -1049,6 +1134,15 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
     let identity = identity_context(app)
         .ok()
         .map(|id| mask_browser_identity(id, crate::ui_privacy::effective_privacy_mask(app)));
+    let db = workspaces::database(&root)?;
+    let link = db.browser_link()?;
+    let bound_relay_record_id = if link.enabled {
+        db.records()?.into_iter().filter(|record| !record.empty).find(|record| {
+            db.browser_for(&record.id).ok().flatten().as_deref() == Some(active_browser_slot.as_str())
+        }).map(|record| record.id)
+    } else {
+        None
+    };
     let (cli_identity, cli_expected_identity) = lifecycle::snapshot_cli(app);
     Ok(Snapshot {
         ui_language: crate::ui_language::ui_language_read(app.clone()),
@@ -1062,7 +1156,8 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
         running,
         profile: profile.to_string_lossy().into(),
         active_browser_slot,
-        identity_linked: workspaces::database(&root)?.browser_link()?.enabled,
+        bound_relay_record_id,
+        identity_linked: link.enabled,
         identity,
         cli_identity,
         cli_expected_identity,
@@ -1105,20 +1200,17 @@ pub fn evaluate_proxy_migration_guard(
     next: &network::Exit,
 ) -> ProxyMigrationAssessment {
     let mut reasons: Vec<String> = Vec::new();
-    if next.is_broadcast == Some(true) {
-        reasons.push("exit_broadcast".into());
+    if crate::regions::is_unsupported_exit_country(&next.country) {
+        reasons.push("exit_unsupported_country".into());
     }
-    if next.is_residential == Some(false) {
-        reasons.push("exit_non_residential".into());
-    }
-    if next.subnet_proxy_count.is_some_and(|n| n > 0) {
-        reasons.push("exit_dirty_subnet".into());
-    }
-    if network::has_rir_geo_conflict(&next.country, next.rir.as_deref()) {
-        reasons.push("exit_rir_conflict".into());
-    }
-    if network::is_hard_datacenter_exit(next) {
-        reasons.push("exit_hosting".into());
+    if let Some(reason) = network::exit_purity_risk_reason(next) {
+        reasons.push(match reason {
+            "broadcast" => "exit_broadcast",
+            "non_residential" => "exit_non_residential",
+            "dirty_subnet" => "exit_dirty_subnet",
+            "rir_geo_mismatch" => "exit_rir_conflict",
+            _ => "exit_hosting",
+        }.into());
     }
     if let Some(prev) = previous {
         let next_country = next.country.trim().to_ascii_uppercase();
@@ -1170,17 +1262,14 @@ pub async fn browser_check_proxy_migration(
     let trimmed_proxy = proxy.trim().to_string();
     config::proxy(&trimmed_proxy)?;
     let prep_app = app.clone();
-    let (current_proxy, previous_baseline, system_proxy) = run(move || {
+    let (current_proxy, previous_baseline) = run(move || {
         let state = prep_app.state::<Browser>();
         let _guard = state.gate.lock().unwrap();
         let root_dir = root(&prep_app)?;
         let scope = workspaces::scope(&root_dir)?;
         let current = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
         let prev_base = workspaces::load_slot_exit_baseline(&root_dir, &scope);
-        let sys_proxy = config::machine()
-            .map(|m| m.system_proxy)
-            .unwrap_or_default();
-        Ok((current, prev_base, sys_proxy))
+        Ok((current, prev_base))
     })
     .await?;
 
@@ -1195,14 +1284,9 @@ pub async fn browser_check_proxy_migration(
         });
     }
 
-    let effective_proxy = if trimmed_proxy.is_empty() {
-        system_proxy
-    } else {
-        trimmed_proxy
-    };
     match tokio::time::timeout(
         std::time::Duration::from_secs(6),
-        network::probe(&effective_proxy),
+        network::probe(&trimmed_proxy),
     )
     .await
     {
@@ -1237,44 +1321,81 @@ pub async fn browser_check_proxy_migration(
     }
 }
 
+fn with_identity_write<T>(
+    app: &tauri::AppHandle,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    struct WriteGuard<'a>(&'a crate::cleaner::Cleaner);
+    impl Drop for WriteGuard<'_> {
+        fn drop(&mut self) {
+            self.0.leave();
+        }
+    }
+    let cleaner = app.state::<crate::cleaner::Cleaner>();
+    cleaner.enter()?;
+    let _guard = WriteGuard(&cleaner);
+    action()
+}
+
+fn save_bound_exit_baseline(
+    root: &Path,
+    scope: &Path,
+    slot: &str,
+    baseline: Option<&network::ExitBaseline>,
+) -> Result<(), String> {
+    let previous = workspaces::load_slot_exit_baseline(root, scope);
+    match baseline {
+        Some(base) => workspaces::save_slot_exit_baseline(root, scope, base)?,
+        None => workspaces::clear_slot_exit_baseline(root, scope)?,
+    }
+    let result = crate::identities::warming::sync_bound_exit_baseline(root, slot, baseline);
+    if result.is_err() {
+        match &previous {
+            Some(base) => workspaces::save_slot_exit_baseline(root, scope, base)?,
+            None => workspaces::clear_slot_exit_baseline(root, scope)?,
+        }
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn browser_save(
     app: tauri::AppHandle,
     config: Config,
     confirm_migration: Option<bool>,
+    confirmed_exit_ip: Option<String>,
+    expected_slot: Option<String>,
 ) -> Result<Snapshot, String> {
     let confirmed = confirm_migration == Some(true);
     let prep_app = app.clone();
     let cfg_check = config.clone();
-    let (initial_slot, initial_prev_proxy, proxy_changed, previous_baseline, effective_target_proxy) =
+    let (initial_slot, initial_config, proxy_changed, previous_baseline) =
         run(move || {
             let state = prep_app.state::<Browser>();
             let _guard = state.gate.lock().unwrap();
             let root_dir = root(&prep_app)?;
             workspaces::ready(&root_dir)?;
             let slot_id = workspaces::database(&root_dir)?.browser_slot()?;
+            if expected_slot.as_ref().is_some_and(|expected| expected != &slot_id) {
+                return Err("浏览器身份或代理配置已变化，请重试。".into());
+            }
             let scope = workspaces::slot_path(&root_dir, &slot_id)?;
             if profile::running(&scope.join("profile"))? {
                 return Err("先退出浏览器，再保存指纹设置。".into());
             }
             let machine = config::machine()?;
             cfg_check.validate(&machine)?;
-            let prev_proxy = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
-            let changed = prev_proxy.trim() != cfg_check.proxy.trim();
+            let previous = config::load(&scope)?;
+            let changed = previous.proxy.trim() != cfg_check.proxy.trim();
             let prev_base = workspaces::load_slot_exit_baseline(&root_dir, &scope);
-            let eff = if cfg_check.proxy.trim().is_empty() {
-                machine.system_proxy
-            } else {
-                cfg_check.proxy.trim().to_string()
-            };
-            Ok((slot_id, prev_proxy, changed, prev_base, eff))
+            Ok((slot_id, previous, changed, prev_base))
         })
         .await?;
 
     let probed_exit = if proxy_changed {
         match tokio::time::timeout(
             std::time::Duration::from_secs(6),
-            network::probe(&effective_target_proxy),
+            network::probe(config.proxy.trim()),
         )
         .await
         {
@@ -1285,6 +1406,9 @@ pub async fn browser_save(
         None
     };
 
+    if probed_exit.as_ref().is_some_and(|exit| crate::regions::is_unsupported_exit_country(&exit.country)) {
+        return Err("browser.error.unsupportedExitCountry".into());
+    }
     if proxy_changed && !confirmed {
         if let Some(ref exit) = probed_exit {
             let assessment = evaluate_proxy_migration_guard(previous_baseline.as_ref(), exit);
@@ -1296,7 +1420,7 @@ pub async fn browser_save(
         }
     }
 
-    run(move || {
+    run(move || with_identity_write(&app, || {
         let state = app.state::<Browser>();
         state.with_slot_then_gate(
             || workspaces::database(&root(&app)?)?.browser_slot(),
@@ -1310,41 +1434,69 @@ pub async fn browser_save(
                 if profile::running(&scope.join("profile"))? {
                     return Err("先退出浏览器，再保存指纹设置。".into());
                 }
-                let current_proxy = config::load(&scope).map(|c| c.proxy).unwrap_or_default();
-                if current_proxy.trim() != initial_prev_proxy.trim() {
+                if config::load(&scope)? != initial_config
+                    || workspaces::load_slot_exit_baseline(&root, &scope) != previous_baseline
+                {
                     return Err("浏览器身份或代理配置已变化，请重试。".into());
+                }
+                let mut config = config;
+                let mut next_baseline = None;
+                if proxy_changed {
+                    config.acknowledged_purity_ip = None;
+                    if let Some(exit) = &probed_exit {
+                        let expected = kill_switch::slot_expected_country(
+                            Some(&root), Some(slot), &config, &config::machine()?,
+                        );
+                        let same_country = expected.as_deref().is_none_or(|cc| cc.eq_ignore_ascii_case(exit.country.trim()))
+                            && previous_baseline.as_ref().and_then(|b| b.country.as_deref())
+                                .is_none_or(|cc| cc.eq_ignore_ascii_case(exit.country.trim()));
+                        let confirmed_target = confirmed
+                            && config::ip_matches_acknowledged(confirmed_exit_ip.as_deref(), &exit.ip);
+                        let assessment = evaluate_proxy_migration_guard(previous_baseline.as_ref(), exit);
+                        if same_country && (!assessment.requires_confirmation || confirmed_target) {
+                            let timestamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs()).unwrap_or(1);
+                            next_baseline = Some(network::ExitBaseline::from_exit(exit, timestamp.max(1)));
+                            if confirmed_target && network::exit_purity_risk_reason(exit).is_some() {
+                                config.acknowledged_purity_ip =
+                                    config::normalize_acknowledged_purity_ip(Some(&exit.ip))?;
+                            }
+                        }
+                    }
+                } else {
+                    // IPC may revoke a saved exception; granting a new IP requires a live probe.
+                    config.acknowledged_purity_ip = config::normalize_acknowledged_purity_ip(
+                        config.acknowledged_purity_ip.as_deref(),
+                    )?.filter(|ip| initial_config.acknowledged_purity_ip.as_ref() == Some(ip));
                 }
                 config.validate(&config::machine()?)?;
                 config::save(&scope, &config)?;
+                if let Some(base) = &next_baseline {
+                    if let Err(err) = save_bound_exit_baseline(&root, &scope, slot, Some(base)) {
+                        config::save(&scope, &initial_config)?;
+                        return Err(err);
+                    }
+                } else if proxy_changed && confirmed && probed_exit.is_none() && previous_baseline.is_some() {
+                    if let Err(err) = save_bound_exit_baseline(&root, &scope, slot, None) {
+                        config::save(&scope, &initial_config)?;
+                        return Err(err);
+                    }
+                }
                 workspaces::set_explicit_direct_proxy(
                     &root,
                     &scope,
                     config.proxy.trim().is_empty(),
                 )?;
-                if proxy_changed {
-                    if let Some(ref exit) = probed_exit {
-                        if !crate::regions::is_unsupported_exit_country(&exit.country) {
-                            let now_secs = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(1);
-                            let baseline = network::ExitBaseline::from_exit(exit, now_secs);
-                            let _ = workspaces::save_slot_exit_baseline(&root, &scope, &baseline);
-                        } else if confirmed {
-                            let _ = workspaces::clear_slot_exit_baseline(&root, &scope);
-                        }
-                    } else if confirmed {
-                        let _ = workspaces::clear_slot_exit_baseline(&root, &scope);
-                    }
-                }
                 config::invalidate_exit_country_cache(None);
                 state.last_observations.lock().unwrap().remove(slot);
+                state.invalidate_slot_sessions(slot);
                 refresh_launch_args_inner(&app, false)?;
                 renew_session(&app);
                 snapshot(&app)
             },
         )
-    })
+    }))
     .await
 }
 #[tauri::command]
@@ -1398,6 +1550,7 @@ pub async fn browser_quit(app: tauri::AppHandle) -> Result<Snapshot, String> {
             let _slot_guard = slot_gate.lock();
             profile::quit(&profile)?;
             state.clear_launched_config(&scope, &slot);
+            state.invalidate_slot_sessions(&slot);
         }
         let state = app.state::<Browser>();
         let _guard = state.gate.lock().unwrap();

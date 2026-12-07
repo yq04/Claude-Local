@@ -712,7 +712,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
             ))}
           </div>
 
-          {probe && (probe.dns_resolver?.checked || (probe.slot_audits && probe.slot_audits.length > 0)) && (
+          {probe && (probe.dns_resolver?.checked || !!probe.slot_audits?.length || !!probe.exit_clusters?.length || !!probe.slot_audit_omitted) && (
             <div className="risk-panoramic-audit" data-risk-panoramic-audit>
               <strong className="risk-panoramic-title">{t('risk.panoramic.title')}</strong>
               {probe.dns_resolver?.checked && (
@@ -736,13 +736,33 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                   {probe.dns_resolver.resolver_ip ? ` · ${maskIpAddress(probe.dns_resolver.resolver_ip, privacyMask)}` : ''}
                 </p>
               )}
+              {!!probe.exit_clusters?.length && (
+                <section className="risk-exit-clusters" aria-label={t('risk.panoramic.exitClustersTitle')} data-risk-exit-clusters>
+                  <strong>{t('risk.panoramic.exitClustersTitle')}</strong>
+                  <ul>
+                    {probe.exit_clusters.map(cluster => (
+                      <li key={cluster.kind + ':' + cluster.value}>
+                        <strong>
+                          {t(cluster.kind === 'same_ip' ? 'risk.panoramic.sameExitIp' : 'risk.panoramic.sameExitSubnet', {
+                            value: maskIpAddress(cluster.value, privacyMask) + (privacyMask && cluster.kind === 'same_subnet24' ? '/24' : ''),
+                          })}
+                        </strong>
+                        <span>{[cluster.asns.join(', '), cluster.slot_labels.join(' · ')].filter(Boolean).join(' · ')}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {!!probe.slot_audit_omitted && (
+                <p className="risk-inline-warn">{t('risk.panoramic.slotAuditsOmitted', {count: probe.slot_audit_omitted})}</p>
+              )}
               {probe.slot_audits && probe.slot_audits.length > 0 && (
                 <div className="risk-panoramic-slots" data-risk-slot-audits>
                   <small>{t('risk.panoramic.slotAuditsTitle', {count: probe.slot_audits.length})}</small>
                   <ul>
                     {probe.slot_audits.map(slot => (
                       <li key={`${slot.slot_label}:${slot.proxy_port ?? 'direct'}`} data-slot-audit-status={!slot.ok ? 'fail' : !slot.purity_risk ? 'ok' : slot.purity_risk === 'unverified' ? 'warn' : 'fail'}>
-                        <code>{slot.slot_label}</code>
+                        <code>{slot.slot_labels?.length ? slot.slot_labels.join(" / ") : slot.slot_label}</code>
                         {slot.proxy_port ? ` :${slot.proxy_port}` : ''} ·{' '}
                         {slot.ok ? (
                           <>

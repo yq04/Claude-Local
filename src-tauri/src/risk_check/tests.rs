@@ -865,6 +865,7 @@ sub-rules:
     - MATCH,US-Res-1
   claude-slot-2-rules:
     - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
     - MATCH,US-Res-2
   direct-only-rules:
     - MATCH,DIRECT
@@ -881,8 +882,11 @@ prepend-rules:
         let audit = audit_mihomo_yaml_structure(sub_rules_yaml, Some("mihomo"));
         assert_eq!(audit.dedicated_listener_ports, vec![7899, 7901]);
         assert_eq!(audit.dedicated_listener_port, Some(7899));
+        // direct-only-rules (MATCH,DIRECT) must NOT poison proxy sub-rule audit or dedicated UDP port warnings.
         assert_eq!(audit.sub_rules_fake_ip_guarded, Some(true));
         assert!(audit.has_quic_reject);
+        assert!(audit.dedicated_listener_udp_ports.is_empty());
+        assert!(audit.dedicated_listener_exposed_ports.is_empty());
         assert!(audit.has_claude_rules);
         assert!(audit.has_persona_rules);
         assert!(audit.has_sift_rules);
@@ -893,6 +897,35 @@ prepend-rules:
         let audit_unguarded = audit_mihomo_yaml_structure(&unguarded, Some("mihomo"));
         assert_eq!(audit_unguarded.dedicated_listener_ports, vec![7899, 7901]);
         assert_eq!(audit_unguarded.sub_rules_fake_ip_guarded, Some(false));
+
+        // SUB-RULE,(IN-NAME,...) with quoted MATCH target routes listener port while ignoring DIRECT-only SUB-RULE.
+        let sub_rule_in_name_yaml = r#"
+listeners:
+  - name: s-proxy
+    type: mixed
+    listen: 127.0.0.1
+    port: 7911
+    udp: false
+  - name: s-direct
+    type: mixed
+    listen: 127.0.0.1
+    port: 7912
+sub-rules:
+  slot-proxy:
+    - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - 'MATCH,"US-Res-Quoted"'
+  slot-direct:
+    - MATCH,DIRECT
+rules:
+  - SUB-RULE,(IN-NAME,s-proxy),"slot-proxy"
+  - SUB-RULE,(IN-NAME,s-direct),slot-direct
+"#;
+        let in_name_audit = audit_mihomo_yaml_structure(sub_rule_in_name_yaml, Some("mihomo"));
+        assert_eq!(in_name_audit.dedicated_listener_ports, vec![7911]);
+        assert_eq!(in_name_audit.sub_rules_fake_ip_guarded, Some(true));
+        assert!(in_name_audit.has_quic_reject);
+        assert!(in_name_audit.dedicated_listener_udp_ports.is_empty());
     }
 
     #[test]
@@ -1034,7 +1067,7 @@ prepend-rules:
             ..Default::default()
         };
         let a_clean = probe::build_slot_purity_audit_from_exit(
-            "relay#1:abc123".into(),
+            vec!["relay#1:abc123".into()],
             "relay".into(),
             Some(7899),
             clean,
@@ -1055,7 +1088,7 @@ prepend-rules:
             ..Default::default()
         };
         let a_bcast = probe::build_slot_purity_audit_from_exit(
-            "relay#2:def456".into(),
+            vec!["relay#2:def456".into()],
             "relay".into(),
             Some(7901),
             bcast,
@@ -1078,7 +1111,22 @@ sub-rules:
         let flow_audit = audit_mihomo_yaml_structure(flow_yaml, Some("mihomo"));
         assert_eq!(flow_audit.dedicated_listener_ports, vec![7899, 7901]);
         assert_eq!(flow_audit.sub_rules_fake_ip_guarded, Some(true));
-        assert!(flow_audit.has_quic_reject);
+        // slot2 omits UDP/443 REJECT, so partial sub-rule coverage must NOT green-light has_quic_reject.
+        assert!(!flow_audit.has_quic_reject);
+        assert_eq!(flow_audit.sub_rules_leak_guarded, Some(false));
+
+        let full_quic_flow_yaml = r#"
+listeners:
+  - { name: s1, type: mixed, listen: 127.0.0.1, port: 7899, rule: slot1 }
+  - { name: s2, type: mixed, listen: 127.0.0.1, port: 7901, rule: slot2 }
+sub-rules:
+  slot1: ["IP-CIDR,198.18.0.0/15,REJECT,no-resolve", "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT", "MATCH,US-Res-1"]
+  slot2: ['IP-CIDR,198.18.0.0/15,REJECT,no-resolve', 'AND,((NETWORK,UDP),(DESTINATION-PORT,443)),REJECT', 'MATCH,US-Res-2']
+"#;
+        let full_quic_flow_audit = audit_mihomo_yaml_structure(full_quic_flow_yaml, Some("mihomo"));
+        assert_eq!(full_quic_flow_audit.dedicated_listener_ports, vec![7899, 7901]);
+        assert_eq!(full_quic_flow_audit.sub_rules_fake_ip_guarded, Some(true));
+        assert!(full_quic_flow_audit.has_quic_reject);
 
         let dead_after_match = r#"
 listeners:

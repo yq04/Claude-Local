@@ -1,8 +1,8 @@
-// [INPUT]: 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
-// [OUTPUT]: 零配置扰动防封交接检查点（捕获只读 HandoffDraft 与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
+// [INPUT]: Optional relay workspace/session scope; 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
+// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft 与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
 // [POS]: 身份切换后的跨账号断点续接与防封隔离防火墙；绝不写入 ~/.claude/settings.json 或 ~/.claude/projects/*.jsonl。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-use super::{private, profile};
+use super::{codec, private, profile};
 use crate::cleaner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,10 @@ pub struct HandoffSummary {
     pub items: Vec<HandoffItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,12 +79,20 @@ pub(crate) struct HandoffSessionBrief {
     pub rate_limited: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HandoffScope<'a> {
+    pub cwd: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HandoffDraft {
     pub created_at_sec: u64,
     pub sessions: Vec<HandoffSessionBrief>,
     pub context_notes: Vec<String>,
     pub items: Vec<HandoffDraftItem>,
+    source_cwd: Option<String>,
+    source_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1010,7 +1022,9 @@ fn read_bounded_head_tail(path: &Path) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     if len <= MAX_HEAD_BYTES + MAX_TAIL_BYTES {
         let mut buf = Vec::with_capacity(len);
-        file.read_to_end(&mut buf).ok()?;
+        file.take((MAX_HEAD_BYTES + MAX_TAIL_BYTES) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
         let text = String::from_utf8_lossy(&buf);
         for line in text.lines() {
             if !line.trim().is_empty() {
@@ -1506,15 +1520,62 @@ fn inspect_jsonl_lines(
     }
 }
 
-fn scan_recent_sessions(home: &Path, now_sec: u64) -> Vec<(u64, PathBuf, PathBuf)> {
+fn same_workspace(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        let normalize = |cwd: &str| {
+            cwd.trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        };
+        normalize(a) == normalize(b)
+    } else {
+        Path::new(a.trim()) == Path::new(b.trim())
+    }
+}
+
+fn scan_recent_sessions(
+    home: &Path,
+    now_sec: u64,
+    scope: HandoffScope<'_>,
+) -> Vec<(SystemTime, PathBuf, PathBuf)> {
     let projects_dir = home.join(".claude/projects");
-    if !safe_dir(&projects_dir) {
+    if !safe_dir(&projects_dir) || private::parents(&projects_dir).is_err() {
+        return Vec::new();
+    }
+    if let Some(session_id) = scope.session_id.filter(|id| {
+        id.len() <= 128
+            && id
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+    }) {
+        let name = format!("{session_id}.jsonl");
+        if let Ok(entries) = fs::read_dir(&projects_dir) {
+            let newest = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let project = entry.path();
+                    if !safe_dir(&project) {
+                        return None;
+                    }
+                    let path = project.join(&name);
+                    let meta = safe_regular_file(&path, None)?;
+                    (now_sec.saturating_sub(file_mtime_sec(&meta)) <= HANDOFF_TTL_SEC)
+                        .then(|| (meta.modified().unwrap_or(UNIX_EPOCH), project, path))
+                })
+                .max();
+            if let Some(session) = newest {
+                return vec![session];
+            }
+        }
+    }
+    if scope.session_id.is_some() && scope.cwd.is_none() {
         return Vec::new();
     }
     let Ok(proj_entries) = fs::read_dir(&projects_dir) else {
         return Vec::new();
     };
-    let mut found: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
+    let mut found = Vec::new();
     for proj_entry in proj_entries.flatten() {
         let proj_path = proj_entry.path();
         if !safe_dir(&proj_path) {
@@ -1531,13 +1592,32 @@ fn scan_recent_sessions(home: &Path, now_sec: u64) -> Vec<(u64, PathBuf, PathBuf
             let Some(meta) = safe_regular_file(&p, None) else {
                 continue;
             };
-            let mtime = file_mtime_sec(&meta);
-            if now_sec.saturating_sub(mtime) <= HANDOFF_TTL_SEC {
-                found.push((mtime, proj_path.clone(), p));
+            if now_sec.saturating_sub(file_mtime_sec(&meta)) <= HANDOFF_TTL_SEC {
+                found.push((meta.modified().unwrap_or(UNIX_EPOCH), proj_path.clone(), p));
             }
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    if let Some(cwd) = scope.cwd {
+        return found
+            .into_iter()
+            .filter(|(_, _, path)| {
+                read_bounded_head_tail(path).is_some_and(|lines| {
+                    lines.iter().any(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .ok()
+                            .is_some_and(|entry| {
+                                entry
+                                    .get("cwd")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|entry_cwd| same_workspace(entry_cwd, cwd))
+                            })
+                    })
+                })
+            })
+            .take(1)
+            .collect();
+    }
     found.truncate(MAX_JSONL_SESSIONS);
     found
 }
@@ -1600,6 +1680,7 @@ fn collect_adopt_job_items(
     ctx: &mut ScrubContext,
     next_idx: &mut usize,
     items: &mut Vec<HandoffDraftItem>,
+    session_id: Option<&str>,
 ) {
     let jobs_dir = home.join(".claude/jobs");
     if !safe_dir(&jobs_dir) {
@@ -1630,7 +1711,11 @@ fn collect_adopt_job_items(
         let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
+        let job_session = val.get("sessionId").and_then(Value::as_str);
+        if session_id.is_some() && session_id != job_session {
+            continue;
+        }
+        if let Some(sid) = job_session {
             ctx.add_exact(sid);
         }
         let mut desc_parts = Vec::new();
@@ -1689,12 +1774,29 @@ pub(crate) fn capture_handoff_draft(
     home: &Path,
     extra_exact: &[String],
     extra_aliases: &[String],
+    scope: HandoffScope<'_>,
 ) -> Option<HandoffDraft> {
+    let scope = HandoffScope {
+        cwd: scope.cwd.map(str::trim).filter(|cwd| !cwd.is_empty()),
+        session_id: scope.session_id.map(str::trim).filter(|id| !id.is_empty()),
+    };
+    let scoped = scope.cwd.is_some() || scope.session_id.is_some();
     let now_sec = now_epoch_sec();
     let mut ctx = ScrubContext::from_home_and_metadata(home, extra_exact, extra_aliases);
     collect_live_secrets_from_claude_json(home, &mut ctx);
 
-    let recent_sessions = scan_recent_sessions(home, now_sec);
+    let recent_sessions = scan_recent_sessions(home, now_sec, scope);
+    if scoped && recent_sessions.is_empty() {
+        return None;
+    }
+    let source_session_id = if scoped {
+        recent_sessions
+            .first()
+            .and_then(|(_, _, path)| path.file_stem()?.to_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mut sessions = Vec::new();
     let mut items = Vec::new();
     let mut next_idx = 1usize;
@@ -1898,14 +2000,26 @@ pub(crate) fn capture_handoff_draft(
         }
     }
 
-    collect_adopt_job_items(home, &mut ctx, &mut next_idx, &mut items);
-    let context_notes = collect_recent_aux_notes(home, now_sec, &ctx);
+    collect_adopt_job_items(
+        home,
+        &mut ctx,
+        &mut next_idx,
+        &mut items,
+        source_session_id.as_deref(),
+    );
+    let context_notes = if scoped {
+        Vec::new()
+    } else {
+        collect_recent_aux_notes(home, now_sec, &ctx)
+    };
 
     Some(HandoffDraft {
         created_at_sec: now_sec,
         sessions,
         context_notes,
         items,
+        source_cwd: scope.cwd.map(str::to_owned),
+        source_session_id,
     })
 }
 
@@ -1930,11 +2044,46 @@ fn clear_stale_subagent_outputs(outputs_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn prune_scoped_handoffs(handoff_dir: &Path, now_sec: u64) {
+    let Ok(entries) = fs::read_dir(handoff_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .and_then(|name| name.strip_prefix("relay-"))
+            .is_some_and(super::valid_id)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir()
+                && !cleaner::linked(&meta)
+                && now_sec.saturating_sub(file_mtime_sec(&meta)) > HANDOFF_TTL_SEC
+                && private::safe(&path).is_ok()
+            {
+                let _ = cleaner::file_io::remove_dir_all_retry(&path);
+            }
+        }
+    }
+}
+
 pub(crate) fn commit_handoff_draft(
     app_data_dir: &Path,
     draft: &HandoffDraft,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let handoff_dir = app_data_dir.join(HANDOFF_DIR);
+    let root = app_data_dir.join(HANDOFF_DIR);
+    private::directory(&root)?;
+    prune_scoped_handoffs(&root, draft.created_at_sec);
+    let scoped = draft.source_session_id.is_some();
+    let handoff_dir = if scoped {
+        let id = format!("{:032x}", u128::from_be_bytes(codec::random::<16>()?));
+        root.join(format!("relay-{id}"))
+    } else {
+        root.clone()
+    };
     let outputs_dir = handoff_dir.join(HANDOFF_OUTPUTS_DIR);
     private::directory(&handoff_dir)?;
     private::directory(&outputs_dir)?;
@@ -2088,16 +2237,59 @@ pub(crate) fn commit_handoff_draft(
         copy_prompt,
         items: summary_items,
         handoff_reason: None,
+        source_cwd: draft.source_cwd.clone(),
+        source_session_id: draft.source_session_id.clone(),
     };
 
     let json_bytes = serde_json::to_vec_pretty(&summary)
         .map_err(|_| "无法序列化交接摘要。".to_string())?;
     private::write(&json_path, &json_bytes)?;
+    if scoped {
+        // The GUI reads the latest index; the calling terminal stages an immutable bundle.
+        private::write(&root.join(HANDOFF_JSON_FILE), &json_bytes)?;
+    }
 
     Ok((md_path, json_path))
 }
 
+fn update_handoff_reason_file(handoff_dir: &Path, json_path: &Path, clean: &str) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(json_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("无法读取交接状态。".into()),
+    };
+    if cleaner::linked(&meta) || !meta.is_file() || meta.len() > MAX_JSON_READ_BYTES {
+        return Err("交接文件状态异常。".into());
+    }
+    let parent = json_path.parent().unwrap_or(handoff_dir);
+    private::parents(parent)?;
+    private::safe(handoff_dir)?;
+    if parent != handoff_dir {
+        private::safe(parent)?;
+    }
+    private::safe(json_path)?;
+    let bytes = crate::cleaner::file_io::read_bytes_retry(json_path)
+        .map_err(|_| "无法读取交接摘要。".to_string())?;
+    let Ok(mut summary) = serde_json::from_slice::<HandoffSummary>(&bytes) else {
+        return Ok(());
+    };
+    summary.handoff_reason = Some(clean.to_string());
+    let updated = serde_json::to_vec_pretty(&summary)
+        .map_err(|_| "无法更新交接摘要。".to_string())?;
+    private::write(json_path, &updated)?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn set_handoff_reason_in(app_data_dir: &Path, reason: &str) -> Result<(), String> {
+    set_handoff_reason_at_in(app_data_dir, None, reason)
+}
+
+pub(crate) fn set_handoff_reason_at_in(
+    app_data_dir: &Path,
+    scoped_json_path: Option<&Path>,
+    reason: &str,
+) -> Result<(), String> {
     let clean = reason.trim();
     if clean.is_empty()
         || clean.len() > 64
@@ -2108,27 +2300,13 @@ pub(crate) fn set_handoff_reason_in(app_data_dir: &Path, reason: &str) -> Result
         return Ok(());
     }
     let handoff_dir = app_data_dir.join(HANDOFF_DIR);
-    let json_path = handoff_dir.join(HANDOFF_JSON_FILE);
-    let meta = match fs::symlink_metadata(&json_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("无法读取交接状态。".into()),
-    };
-    if cleaner::linked(&meta) || !meta.is_file() || meta.len() > MAX_JSON_READ_BYTES {
-        return Err("交接文件状态异常。".into());
+    let root_json = handoff_dir.join(HANDOFF_JSON_FILE);
+    update_handoff_reason_file(&handoff_dir, &root_json, clean)?;
+    if let Some(scoped) = scoped_json_path {
+        if scoped != root_json && scoped.starts_with(&handoff_dir) {
+            update_handoff_reason_file(&handoff_dir, scoped, clean)?;
+        }
     }
-    private::parents(&handoff_dir)?;
-    private::safe(&handoff_dir)?;
-    private::safe(&json_path)?;
-    let bytes = crate::cleaner::file_io::read_bytes_retry(&json_path)
-        .map_err(|_| "无法读取交接摘要。".to_string())?;
-    let Ok(mut summary) = serde_json::from_slice::<HandoffSummary>(&bytes) else {
-        return Ok(());
-    };
-    summary.handoff_reason = Some(clean.to_string());
-    let updated = serde_json::to_vec_pretty(&summary)
-        .map_err(|_| "无法更新交接摘要。".to_string())?;
-    private::write(&json_path, &updated)?;
     Ok(())
 }
 
@@ -2457,6 +2635,7 @@ mod tests {
             &fx.home,
             &[],
             &["AlphaAlias".into()],
+            HandoffScope::default(),
         )
         .expect("draft captured");
         assert_eq!(draft.sessions.len(), 1);
@@ -2589,7 +2768,8 @@ mod tests {
             .as_bytes(),
         );
 
-        let draft = capture_handoff_draft(&fx.home, &[], &[]).expect("draft");
+        let draft =
+            capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default()).expect("draft");
         assert_eq!(draft.sessions.len(), 1);
         let captured = &draft.sessions[0].last_progress;
         assert!(
@@ -2613,7 +2793,8 @@ mod tests {
             )
             .as_bytes(),
         );
-        let capped_draft = capture_handoff_draft(&fx.home, &[], &[]).expect("capped draft");
+        let capped_draft = capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default())
+            .expect("capped draft");
         let capped = &capped_draft.sessions[0].last_progress;
         assert_eq!(capped.chars().count(), 1200);
         assert!(capped.ends_with('…'));
@@ -2656,7 +2837,8 @@ mod tests {
             )
             .as_bytes(),
         );
-        let draft = capture_handoff_draft(&fx.home, &[], &[]).expect("draft");
+        let draft =
+            capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default()).expect("draft");
         commit_handoff_draft(&fx.root, &draft).expect("commit");
         let raw_before: serde_json::Value = serde_json::from_slice(
             &fs::read(fx.root.join("handoff/latest-handoff.json")).unwrap(),
@@ -2799,7 +2981,8 @@ mod tests {
             .as_bytes(),
         );
 
-        let draft = capture_handoff_draft(&fx.home, &[], &[]).expect("draft");
+        let draft =
+            capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default()).expect("draft");
         assert_eq!(draft.sessions.len(), 1);
         assert!(
             !draft.sessions[0].rate_limited,
@@ -3003,8 +3186,12 @@ mod tests {
         ]
         .join("\n")
             + "\n";
-        fx.write(&format!(".claude/projects/demo/{sess_id}.jsonl"), lines.as_bytes());
-        let draft = capture_handoff_draft(&fx.home, &[], &["zzh".into()]).expect("draft");
+        fx.write(
+            &format!(".claude/projects/demo/{sess_id}.jsonl"),
+            lines.as_bytes(),
+        );
+        let draft = capture_handoff_draft(&fx.home, &[], &["zzh".into()], HandoffScope::default())
+            .expect("draft");
         assert_eq!(draft.sessions[0].goal, "Verify solver convergence");
         let (md_path, json_path) = commit_handoff_draft(&fx.app_data, &draft).unwrap();
         let md_text = fs::read_to_string(&md_path).unwrap();

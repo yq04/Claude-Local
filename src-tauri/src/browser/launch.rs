@@ -135,11 +135,7 @@ fn cleanup_unverified_pending(
     mut child: std::process::Child,
     reap_in_background: bool,
 ) {
-    let mut session = state.session.lock().unwrap();
-    if session.as_ref().is_some_and(|s| s.slot == slot) {
-        *session = None;
-    }
-    drop(session);
+    state.invalidate_slot_sessions(slot);
     state.clear_launched_config(scope, slot);
     if reap_in_background {
         std::thread::spawn(move || {
@@ -158,7 +154,7 @@ fn wait_child_running_with_lock(
     for &delay_ms in LAUNCH_BACKOFF_MS {
         match profile::running_uncached(&pending.profile) {
             Ok(true) => {
-                super::kill_switch::on_managed_browser_spawned(app, true);
+                super::kill_switch::on_managed_browser_spawned(app, &pending.slot, true);
                 let ok_msg = if pending.urls.iter().any(|u| u == USAGE_SETTINGS_URL) {
                     "已请求打开官方用量页。"
                 } else {
@@ -209,7 +205,7 @@ fn wait_child_running_with_lock(
     }
     match profile::running_uncached(&pending.profile) {
         Ok(true) => {
-            super::kill_switch::on_managed_browser_spawned(app, true);
+            super::kill_switch::on_managed_browser_spawned(app, &pending.slot, true);
             let ok_msg = if pending.urls.iter().any(|u| u == USAGE_SETTINGS_URL) {
                 "已请求打开官方用量页。"
             } else {
@@ -295,7 +291,7 @@ pub(super) fn spawn_with_urls_locked(
         .open(settings.join("engine.log"))
         .map_err(|_| "浏览器诊断日志不可用。")?;
 
-    let has_session = state.session.lock().unwrap().is_some();
+    let has_session = state.has_slot_session(&slot);
     if running && has_session && !urls.is_empty() {
         log.log(
             "browser",
@@ -318,7 +314,7 @@ pub(super) fn spawn_with_urls_locked(
             .stderr(file)
             .spawn()
             .map_err(|_| "无法在已运行的伴生浏览器中打开目标页面。")?;
-        super::kill_switch::on_managed_browser_spawned(app, true);
+        super::kill_switch::on_managed_browser_spawned(app, &slot, true);
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -366,7 +362,7 @@ pub(super) fn spawn_with_urls_locked(
     if !running {
         state.record_launched_config(&settings, &slot, &desired);
     }
-    super::kill_switch::on_managed_browser_spawned(app, false);
+    super::kill_switch::on_managed_browser_spawned(app, &slot, false);
     Ok(SpawnOutcome::WaitRunning(PendingLaunch {
         slot,
         scope: settings,
@@ -430,8 +426,8 @@ mod tests {
         state.record_launched_config(&scope, "slot_a", &snap);
         assert!(scope.join("launch.snapshot.json").is_file());
 
-        *state.session.lock().unwrap() = Some(Session {
-            token: "tok-other".into(),
+        state.publish_session("tok-other".into(), Session {
+            order: 0,
             slot: "slot_other".into(),
             config: Config::default(),
             received_at: None,
@@ -444,17 +440,15 @@ mod tests {
         assert!(!scope.join("launch.snapshot.json").exists());
         assert_eq!(
             state
-                .session
-                .lock()
-                .unwrap()
-                .as_ref()
+                .sessions()
+                .by_token.values().next()
                 .map(|s| s.slot.as_str()),
             Some("slot_other")
         );
 
         state.record_launched_config(&scope, "slot_a", &snap);
-        *state.session.lock().unwrap() = Some(Session {
-            token: "tok-a".into(),
+        state.publish_session("tok-a".into(), Session {
+            order: 0,
             slot: "slot_a".into(),
             config: Config::default(),
             received_at: None,
@@ -464,7 +458,8 @@ mod tests {
         cleanup_unverified_pending(&state, &scope, "slot_a", child2, true);
         assert!(state.read_launched_config(&scope, "slot_a").is_none());
         assert!(!scope.join("launch.snapshot.json").exists());
-        assert!(state.session.lock().unwrap().is_none());
+        assert!(state.has_slot_session("slot_other"));
+        assert!(!state.has_slot_session("slot_a"));
 
         fs::remove_dir_all(scope).unwrap();
     }

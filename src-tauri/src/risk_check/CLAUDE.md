@@ -8,4 +8,5 @@ cli.rs: `.claude/settings(.local).json`、`.claude.json`、`.claude/.mcp.json` �
 probe.rs: `parse_browser_dns_guard`（对齐 `browser::config::proxy`，覆盖 `http`/`https`/`socks5`/`socks5h` 显式代理远端 DNS 锁定）、`parse_cloudflare_trace` 及经冻结代理并发探测 `claude.ai`、`withpersona.com` 与 `cloudflare-dns.com` trace 的 `probe_consistency_urls`（含同 IP 校验与 IPQuery 回退）。
 tests.rs: 合成 Mihomo YAML、中英文 ipconfig 样本、临时 CLI 目录与回环 mock trace HTTP 服务的离线单元测试回归（`#[cfg(test)]`）。
 2.36（P1-1 + P1-2 全景体检增强）：`mihomo.rs` 新增 `Section::SubRules` 与 `listeners[].rule` 解析，识别经 `rule: <sub-rule>` 路由至非 `DIRECT`/`REJECT` 代理组的专属端口并校验子规则内含 `198.18.0.0/15,REJECT`（输出 `sub_rules_fake_ip_guarded`），支持子规则 QUIC 阻断与 TUN `REJECT-DROP` fail-closed 覆盖并保持 `proxy:`/`IN-NAME` 100% 向下兼容；`probe.rs` 新增远端 DNS 解析器出口核验（`DnsResolverExitResult`，校验无 CN/HK/JP 泄露）与并发批量巡检 `smart_relay_v1.json` `slotProxies` 及绑定浏览器槽位出口纯净度（`SlotExitPurityAudit`）；`cli.rs` 新增项目目录 `.claude/settings(.local).json` 代理覆写/冲突扫描（`ProjectProxyConflict`，仅记录叶子目录名，零绝对路径泄露）。
+2.37（批量巡检回环混合端口去重）：`probe.rs` 新增 `batch_probe_group_key` 将同一回环端口的 `socks5://` 与 `http://` 绑定合并为单次探测（优先 `socks5://` 并放宽单组预算至 `10s`），消除浏览器槽位与接力账号并发探测同端口导致的重复假超时。
 [PROTOCOL]: 变更时更新此头部，然后检查 ../CLAUDE.md

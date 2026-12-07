@@ -112,46 +112,67 @@ fn project_resolvers(raw: &str, audit: &mut MihomoAudit) {
 
 fn split_yaml_flow_sequence(inner: &str) -> Vec<String> {
     let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
+    let mut start = 0;
+    let mut quote = None;
     let mut escaped = false;
-    for ch in inner.chars() {
+    let mut nesting = 0usize;
+    for (i, ch) in inner.char_indices() {
         if escaped {
-            cur.push(ch);
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote == Some('"') {
-            escaped = true;
-            cur.push(ch);
-            continue;
-        }
-        if matches!(ch, '"' | '\'') {
-            if quote == Some(ch) {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
                 quote = None;
-                continue;
             }
-            if quote.is_none() && cur.trim().is_empty() {
-                cur.clear();
-                quote = Some(ch);
-                continue;
-            }
-        }
-        if ch == ',' && quote.is_none() {
-            let cleaned = cur.trim().trim_matches(['"', '\'']).trim();
-            if !cleaned.is_empty() {
-                items.push(cleaned.to_string());
-            }
-            cur.clear();
             continue;
         }
-        cur.push(ch);
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '{' => nesting += 1,
+            ']' | '}' => nesting = nesting.saturating_sub(1),
+            ',' if nesting == 0 => {
+                items.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
-    let cleaned = cur.trim().trim_matches(['"', '\'']).trim();
-    if !cleaned.is_empty() {
-        items.push(cleaned.to_string());
-    }
+    items.push(inner[start..].trim().to_string());
+    items.retain(|value| !value.is_empty());
     items
+}
+
+fn extract_in_name_from_sub_rule_expr(expr: &str) -> Vec<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let unwrapped = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let upper = unwrapped.to_ascii_uppercase();
+    if upper.starts_with("AND,") || upper.starts_with("OR,") {
+        let synthetic = format!("{unwrapped},PROXY");
+        return extract_in_name_from_compound_rule(&synthetic);
+    }
+    if let Some((rtype, val)) = unwrapped.split_once(',') {
+        if rtype.trim().eq_ignore_ascii_case("IN-NAME") {
+            let name = val.trim().trim_matches(['"', '\'']).trim();
+            if !name.is_empty() {
+                return vec![name.to_string()];
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn is_reject_target(target: &str) -> bool {
+    ["REJECT", "REJECT-DROP", "REJECT-NO-DROP"].iter().any(|value| target.eq_ignore_ascii_case(value))
 }
 
 fn is_non_proxy_target(target: &str) -> bool {
@@ -273,7 +294,10 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     struct ParsedListener {
         name: Option<String>,
         port: Option<u16>,
-        has_proxy: bool,
+        proxy_target: Option<String>,
+        loopback: bool,
+        udp: Option<bool>,
+        supports_udp: bool,
         explicit_non_proxy: bool,
         is_proxy_type: bool,
         rule: Option<String>,
@@ -281,6 +305,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
 
     let mut section = Section::Root;
     let mut dns_subkey = "";
+    let mut dns_prefer_h3 = None;
     let mut dns_child_indent = None;
     let mut tun_child_indent = None;
     let mut tun_list_subkey = false;
@@ -312,19 +337,17 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 let lower = v.to_ascii_lowercase();
                 if matches!(lower.as_str(), "mixed" | "socks" | "socks5" | "http") {
                     cur.is_proxy_type = true;
+                    cur.supports_udp = lower != "http";
                 }
             }
             "port" => cur.port = parse_yaml_u16(v),
             "rule" if !v.is_empty() => cur.rule = Some(v.to_string()),
             "proxy" => {
-                if is_non_proxy_target(v) {
-                    cur.has_proxy = false;
-                    cur.explicit_non_proxy = true;
-                } else {
-                    cur.has_proxy = true;
-                    cur.explicit_non_proxy = false;
-                }
+                cur.explicit_non_proxy = !v.is_empty() && is_non_proxy_target(v);
+                cur.proxy_target = (!is_non_proxy_target(v)).then(|| v.to_string());
             }
+            "listen" => cur.loopback = v.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+            "udp" => cur.udp = parse_yaml_bool(v),
             _ => {}
         }
     };
@@ -461,6 +484,8 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                                 }
                             }
                             "respect-rules" => audit.dns_respect_rules = parse_yaml_bool(v),
+                            "ipv6" => audit.dns_ipv6_enabled = parse_yaml_bool(v),
+                            "prefer-h3" => dns_prefer_h3 = parse_yaml_bool(v),
                             "nameserver-policy" => audit.dns_has_nameserver_policy = true,
                             _ => {}
                         }
@@ -514,7 +539,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 }
                 let cur = current_listener.get_or_insert_with(ParsedListener::default);
                 if let Some(inner) = item.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                    for pair in inner.split(',') {
+                    for pair in split_yaml_flow_sequence(inner) {
                         if let Some((k, v)) = pair.split_once(':') {
                             parse_listener_kv(cur, k, v);
                         }
@@ -601,6 +626,8 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         flush_listener(&mut parsed_listeners, &mut current_listener);
     }
 
+    audit.dns_respect_rules_prefer_h3_conflict = audit.dns_respect_rules == Some(true) && dns_prefer_h3 == Some(true);
+    let mut enabled_sub_rules = HashSet::new();
     let mut seen_unresolved_ip_rule = false;
     let mut in_name_routed_listeners: HashSet<String> = HashSet::new();
     let mut claude_group: Option<String> = None;
@@ -791,64 +818,61 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     #[derive(Default)]
     struct SubRuleSummary {
         routes_to_proxy: bool,
-        has_catchall_proxy: bool,
+        match_target: Option<String>,
+        has_stun_reject: bool,
+        lan_direct: HashSet<String>,
         has_fake_ip_reject: bool,
         has_quic_reject: bool,
     }
 
     let inspect_sub_rule_table = |lines: &[String]| -> SubRuleSummary {
         let mut summary = SubRuleSummary::default();
-        let mut match_target: Option<String> = None;
         let mut has_explicit_proxy_rule = false;
         for line in lines {
-            let lower = line.to_ascii_lowercase();
-            if (lower.contains("443") && lower.contains("udp") && lower.contains("reject"))
-                || (lower.contains("quic") && lower.contains("reject"))
-            {
-                summary.has_quic_reject = true;
-            }
-            let Some(rule_item) = line.strip_prefix('-') else {
-                continue;
-            };
+            let Some(rule_item) = line.strip_prefix('-') else { continue; };
             let cleaned = rule_item.trim().trim_matches(['"', '\'']).trim();
+            let compact = cleaned.split_whitespace().collect::<String>().to_ascii_uppercase();
+            if compact.starts_with("AND,") && compact.contains("(NETWORK,UDP)") {
+                let rejects = compact.rsplit_once(',').is_some_and(|(_, action)| is_reject_target(action));
+                if rejects
+                    && (compact.contains("(DST-PORT,443)")
+                        || compact.contains("(DESTINATION-PORT,443)"))
+                {
+                    summary.has_quic_reject = true;
+                }
+            }
             let parts: Vec<&str> = cleaned.split(',').map(str::trim).collect();
-            if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("MATCH") {
-                match_target = Some(parts[1].to_string());
+            if parts.len() == 2 && parts[0].eq_ignore_ascii_case("MATCH") {
+                let target = parts[1].trim_matches(['"', '\'']).trim();
+                if !is_non_proxy_target(target) {
+                    summary.match_target = Some(target.to_string());
+                }
                 break;
             }
-            if parts.len() >= 3 {
-                let rtype = parts[0].to_ascii_uppercase();
-                let pattern = parts[1].trim().to_ascii_lowercase();
-                let target = parts[2].trim();
-                if rtype == "IP-CIDR"
-                    && pattern == "198.18.0.0/15"
-                    && (target.eq_ignore_ascii_case("REJECT")
-                        || target.eq_ignore_ascii_case("REJECT-DROP")
-                        || target.eq_ignore_ascii_case("REJECT-NO-DROP"))
-                {
-                    summary.has_fake_ip_reject = true;
-                    continue;
-                }
-                if !is_non_proxy_target(target)
-                    && matches!(
-                        rtype.as_str(),
-                        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "GEOSITE" | "IP-CIDR" | "IP-CIDR6"
-                    )
-                {
-                    has_explicit_proxy_rule = true;
-                }
+            let [rtype, pattern, target, extra @ ..] = parts.as_slice() else { continue; };
+            if rtype.eq_ignore_ascii_case("IP-CIDR")
+                && *pattern == "198.18.0.0/15" && is_reject_target(target)
+            {
+                summary.has_fake_ip_reject = true;
+            }
+            if rtype.eq_ignore_ascii_case("DOMAIN-KEYWORD") && pattern.eq_ignore_ascii_case("stun")
+                && is_reject_target(target)
+            {
+                summary.has_stun_reject = true;
+            }
+            if rtype.eq_ignore_ascii_case("IP-CIDR") && target.eq_ignore_ascii_case("DIRECT")
+                && extra.iter().any(|flag| flag.eq_ignore_ascii_case("no-resolve"))
+            {
+                summary.lan_direct.insert((*pattern).to_string());
+            }
+            if !is_non_proxy_target(target)
+                && matches!(rtype.to_ascii_uppercase().as_str(),
+                    "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "GEOSITE" | "IP-CIDR" | "IP-CIDR6")
+            {
+                has_explicit_proxy_rule = true;
             }
         }
-        if let Some(ref mt) = match_target {
-            if !is_non_proxy_target(mt) {
-                summary.has_catchall_proxy = true;
-                summary.routes_to_proxy = true;
-            } else {
-                summary.routes_to_proxy = has_explicit_proxy_rule;
-            }
-        } else {
-            summary.routes_to_proxy = has_explicit_proxy_rule;
-        }
+        summary.routes_to_proxy = summary.match_target.is_some() || has_explicit_proxy_rule;
         summary
     };
 
@@ -857,55 +881,92 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
         .map(|(name, lines)| (name.clone(), inspect_sub_rule_table(lines)))
         .collect();
 
-    let mut matched_sub_rule_count = 0usize;
-    let mut guarded_sub_rule_count = 0usize;
-    let mut has_catchall_sub_rule_listener = false;
-
-    for listener in parsed_listeners {
-        let Some(port) = listener.port else {
-            continue;
-        };
-        if !listener.is_proxy_type {
-            continue;
+    for line in prepend_rule_lines.iter().chain(&main_rule_lines).chain(&append_rule_lines) {
+        let rule = line.trim_start_matches('-').trim().trim_matches(['"', '\'']);
+        let Some((kind, rest)) = rule.split_once(',') else { continue; };
+        if kind.eq_ignore_ascii_case("MATCH") {
+            break;
         }
-        let routed_by_in_name = !listener.explicit_non_proxy
-            && listener
-                .name
-                .as_deref()
-                .is_some_and(|n| in_name_routed_listeners.contains(n));
-        let sub_rule_match = if !listener.explicit_non_proxy {
-            listener
-                .rule
-                .as_deref()
-                .and_then(|rn| sub_rule_summaries.get(rn))
-                .filter(|s| s.routes_to_proxy)
-        } else {
-            None
-        };
-        if let Some(sr) = sub_rule_match {
-            matched_sub_rule_count += 1;
-            if sr.has_fake_ip_reject {
-                guarded_sub_rule_count += 1;
+        if kind.eq_ignore_ascii_case("SUB-RULE") {
+            if let Some((expr, raw_name)) = rest.rsplit_once(',') {
+                let name = raw_name.trim().trim_matches(['"', '\'']).trim();
+                if !name.is_empty() {
+                    let summary = sub_rule_summaries.get(name);
+                    if summary.is_none_or(|s| s.routes_to_proxy) {
+                        enabled_sub_rules.insert(name.to_string());
+                    }
+                    if summary.is_some_and(|s| s.routes_to_proxy) {
+                        for listener_name in extract_in_name_from_sub_rule_expr(expr) {
+                            in_name_routed_listeners.insert(listener_name);
+                        }
+                    }
+                }
             }
-            if sr.has_quic_reject {
-                audit.has_quic_reject = true;
-            }
-            if sr.has_catchall_proxy {
-                has_catchall_sub_rule_listener = true;
-            }
-        }
-        if (listener.has_proxy || routed_by_in_name || sub_rule_match.is_some())
-            && !audit.dedicated_listener_ports.contains(&port)
-        {
-            audit.dedicated_listener_ports.push(port);
         }
     }
+    let mut groups = BTreeMap::<String, std::collections::BTreeSet<u16>>::new();
+    let mut catchall_count = 0;
+    let mut routed_sub_rule_count = 0;
+    for listener in parsed_listeners {
+        let Some(port) = listener.port else { continue; };
+        if !listener.is_proxy_type || listener.explicit_non_proxy {
+            continue;
+        }
+        let routed_by_in_name = listener.name.as_ref().is_some_and(|n| in_name_routed_listeners.contains(n));
+        let sub_rule = if listener.proxy_target.is_none() {
+            listener.rule.as_ref().and_then(|rule| {
+                let summary = sub_rule_summaries.get(rule);
+                if summary.is_none_or(|s| s.routes_to_proxy) {
+                    enabled_sub_rules.insert(rule.clone());
+                }
+                summary
+            })
+        } else { None };
+        let routes_by_sub_rule = sub_rule.is_some_and(|rule| rule.routes_to_proxy);
+        if routes_by_sub_rule {
+            routed_sub_rule_count += 1;
+        }
+        let terminal = sub_rule.and_then(|rule| rule.match_target.as_ref());
+        if terminal.is_some() {
+            catchall_count += 1;
+        }
+        let dedicated = routes_by_sub_rule || routed_by_in_name || listener.proxy_target.is_some();
+        if let Some(group) = listener.proxy_target.or_else(|| terminal.cloned()) {
+            groups.entry(group).or_default().insert(port);
+        }
+        if dedicated {
+            if !audit.dedicated_listener_ports.contains(&port) {
+                audit.dedicated_listener_ports.push(port);
+            }
+            if !listener.loopback {
+                audit.dedicated_listener_exposed_ports.push(port);
+            }
+            if listener.udp.unwrap_or(listener.supports_udp) {
+                audit.dedicated_listener_udp_ports.push(port);
+            }
+        }
+    }
+    audit.shared_listener_target_groups = groups.into_values().filter(|ports| ports.len() > 1)
+        .map(|ports| ports.into_iter().map(|port| format!(":{port}")).collect::<Vec<_>>().join(" / "))
+        .collect();
+    audit.shared_listener_target_groups.sort();
+    audit.dedicated_listener_exposed_ports.sort_unstable();
+    audit.dedicated_listener_exposed_ports.dedup();
+    audit.dedicated_listener_udp_ports.sort_unstable();
+    audit.dedicated_listener_udp_ports.dedup();
     audit.dedicated_listener_port = audit.dedicated_listener_ports.first().copied();
-    audit.sub_rules_fake_ip_guarded = if matched_sub_rule_count > 0 {
-        Some(guarded_sub_rule_count == matched_sub_rule_count)
-    } else {
-        None
-    };
+    if !enabled_sub_rules.is_empty() {
+        let all_enabled = |predicate: fn(&SubRuleSummary) -> bool| enabled_sub_rules.iter()
+            .all(|name| sub_rule_summaries.get(name).is_some_and(predicate));
+        audit.sub_rules_fake_ip_guarded = Some(all_enabled(|s| s.has_fake_ip_reject));
+        audit.sub_rules_leak_guarded = Some(all_enabled(|s| {
+            s.has_fake_ip_reject && s.has_quic_reject && s.has_stun_reject && s.match_target.is_some()
+                && ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+                    .iter().all(|cidr| s.lan_direct.contains(*cidr))
+        }));
+        audit.has_quic_reject |= all_enabled(|s| s.has_quic_reject);
+    }
+    let has_catchall_sub_rule_listener = catchall_count > 0 && catchall_count == routed_sub_rule_count;
 
     audit.has_claude_rules =
         claude_group.is_some() || (has_catchall_sub_rule_listener && fail_closed_claude);

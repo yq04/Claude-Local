@@ -1,8 +1,8 @@
 /**
  * [INPUT]: Smart Relay pool evaluation, slot/browser proxy alignment, CLI launcher/wrapper controls, and parent relay/browser/verification callbacks.
- * [OUTPUT]: Controlled `SmartRelayModal` dialog (`identity-relay-dialog`, width 720) with pool summary, account rows, one-click bulk browser-proxy lock, per-slot proxy editors with bidirectional CLI<->browser alignment and active-account safe apply-to-CLI control, routing strategy controls, and CLI handoff/toolchain controls.
+ * [OUTPUT]: Controlled `SmartRelayModal` dialog (`identity-relay-dialog`, width 720) with pool summary, account rows, one-click bulk browser-proxy lock, per-slot proxy editors with bidirectional CLI<->browser alignment and active-account safe apply-to-CLI control, routing strategy controls, and CLI handoff/toolchain controls with per-exit concurrency.
  * [POS]: Submodule of `src/identities.tsx`; preserves single-axis layout, `.identity-relay-banner-actions`, `.identity-relay-awaiting-pill`, and `{open ? (...) : null}` lazy mount.
- * [PROTOCOL]: Update this header and `src/CLAUDE.md` when changing Smart Relay modal props or DOM structure.
+ * [PROTOCOL]: Update this header and `src/identities/CLAUDE.md` when changing Smart Relay modal props or DOM structure.
  */
 import {useEffect, useRef, useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
@@ -32,6 +32,7 @@ import {
   RELAY_CLI_EFFORTS,
   RELAY_CLI_MODELS,
   RELAY_HANDOFF_MODES,
+  RELAY_MAX_SAME_EXIT_CONCURRENCIES,
   RELAY_RATE_LIMIT_MODES,
   RELAY_SPENT_THRESHOLDS,
   RELAY_STRATEGIES,
@@ -1277,6 +1278,26 @@ export function SmartRelayModal({
                   <p className="identity-relay-form-desc">
                     {t(smartRelay.autoContinueOnRelay ? 'relay.autoContinueOnDesc' : 'relay.autoContinueOffDesc')}
                   </p>
+                </div>
+              </div>
+
+              <div className="identity-relay-form-row">
+                <span className="identity-relay-form-label">{t('identities.smartRelay.maxSameExitConcurrency')}</span>
+                <div className="identity-relay-form-body">
+                  <div className="identity-wakeup-presets" role="group" aria-label={t('identities.smartRelay.maxSameExitConcurrency')}>
+                    {RELAY_MAX_SAME_EXIT_CONCURRENCIES.map(limit => (
+                      <button
+                        key={limit}
+                        type="button"
+                        aria-pressed={smartRelay.maxSameExitConcurrency === limit}
+                        className={`wakeup-preset-chip${smartRelay.maxSameExitConcurrency === limit ? ' active' : ''}`}
+                        onClick={() => updateSmartRelayConfig({maxSameExitConcurrency: limit})}
+                      >
+                        {limit}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="identity-relay-form-desc">{t('identities.smartRelay.maxSameExitConcurrencyDesc')}</p>
                 </div>
               </div>
 

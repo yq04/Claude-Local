@@ -1,5 +1,5 @@
 // [INPUT]: vault（records/summaries/web_metadata/manual_subscriptions）、SmartRelayConfig、cli-slots 实时会话与当前时间锚点。
-// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、统一以 `proxy_baseline` 为全局回退源的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
+// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、槽位锁 > 全局 `proxy_baseline` > 历史身份代理的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
 // [POS]: orchestrator 纯计算与状态投影层；只读聚合身份与配额状态，不修改归档或槽位凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -266,10 +266,9 @@ pub(super) fn resolve_slot_proxy_with_fallback(
     if let Some(configured) = config.slot_proxies.get(id) {
         return Ok(Some(validate_http_proxy(configured)?));
     }
-    if let Some(from_summary) = summary.proxy.as_deref().and_then(normalize_proxy_to_http) {
-        return Ok(Some(from_summary));
-    }
-    Ok(global_default_proxy.map(str::to_string))
+    Ok(global_default_proxy
+        .map(str::to_string)
+        .or_else(|| summary.proxy.as_deref().and_then(normalize_proxy_to_http)))
 }
 
 pub(super) fn resolve_slot_proxy(
@@ -1205,7 +1204,7 @@ fn evaluate_pool_with_context(
         } else if (cur_spent_for_affinity || cm.magpie_tier >= 3 || cur.cooldown_until_sec.is_some())
             && !ranked_auto_targets.is_empty()
         {
-            (true, Some("threshold_reached".to_string()))
+            (true, Some("current_spent".to_string()))
         } else {
             (false, None)
         }
@@ -1243,7 +1242,7 @@ fn evaluate_pool_with_context(
         if cur_awaiting_reset {
             (true, Some("awaiting_manual_reset".to_string()))
         } else if cur_max >= thresh || cur_auth_bad || cur_sub_expired || cur_in_cooldown {
-            (true, Some("threshold_reached".to_string()))
+            (true, Some("current_spent".to_string()))
         } else {
             (false, None)
         }

@@ -203,7 +203,7 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
             workspaces::unblock(&root)?;
             crate::startup_trace("preferences ready");
             let reuse_running =
-                !urls.is_empty() && running && state.session.lock().unwrap().is_some();
+                !urls.is_empty() && running && state.has_slot_session(slot);
             let mut cmd_args = if reuse_running {
                 let mut a = config::arguments_with_options(
                     &config,
@@ -242,7 +242,7 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
                 launch::wait_scope_launch_ready(&profile, &mut child)?;
                 state.record_launched_config(&settings, slot, &desired);
             }
-            kill_switch::on_managed_browser_spawned(app, true);
+            kill_switch::on_managed_browser_spawned(app, slot, true);
             crate::startup_trace("companion spawned");
             std::thread::spawn(move || {
                 let _ = child.wait();

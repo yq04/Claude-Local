@@ -34,6 +34,8 @@ type MismatchPrompt = {
   mode: WarmingOpenMode;
   registeredCountry: string;
   currentCountry: string;
+  message?: string | null;
+  currentIp?: string;
 };
 type Props = {
   cards: WarmingCard[]; blocked: boolean; promotionBlocked: boolean; busy: boolean; privacyMask: boolean; nowSec: number;
@@ -125,7 +127,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     }
     setCheckingId(card.id);
     try {
-      const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id}).catch(() => null);
+      const res = await invoke<WarmingProbeCheckResult & {current_ip?: string}>('identities_warming_probe_check', {id: card.id}).catch(() => null);
       if (res?.state) onProbeState?.(res.state);
       if (res?.status === 'mismatch') {
         const regCountry = res.registered_country || card.registered_country || '-';
@@ -137,6 +139,8 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
           card,
           mode,
           registeredCountry: showTz && regTz ? `${regCountry} (${regTz})` : regCountry,
+          message: res.message,
+          currentIp: res.current_ip,
           currentCountry: showTz && curTz ? `${curCountry} (${curTz})` : curCountry,
         });
         return;
@@ -149,10 +153,22 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
   async function confirmUpdateRegionAndOpen() {
     if (!mismatchPrompt || busy || blocked) return;
     const {card, mode} = mismatchPrompt;
-    setMismatchPrompt(null);
-    const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id, lockCurrent: true}).catch(() => null);
-    if (res?.state) onProbeState?.(res.state);
-    await onOpen(card, mode);
+    if (checkingId) return;
+    setCheckingId(card.id);
+    try {
+      const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id, lockCurrent: true, expectedIp: mismatchPrompt.currentIp});
+      if (res.state) onProbeState?.(res.state);
+      if (res.status !== 'locked_initial') {
+        setMismatchPrompt({...mismatchPrompt, message: res.message || 'warming.operationFailed'});
+        return;
+      }
+      setMismatchPrompt(null);
+      await onOpen(card, mode);
+    } catch (err) {
+      setMismatchPrompt({...mismatchPrompt, message: String(err)});
+    } finally {
+      setCheckingId(null);
+    }
   }
   async function save() {
     if (!editor || busy || blocked) return;
@@ -285,17 +301,18 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
       description={mismatchPrompt ? t('identities.warming.mismatchBody', {registered: mismatchPrompt.registeredCountry, current: mismatchPrompt.currentCountry}) : ''}
       footer={<>
         <Button variant="secondary" data-dialog-cancel disabled={busy} onClick={() => setMismatchPrompt(null)}>{t('取消')}</Button>
-        <Button variant="secondary" data-warming-mismatch-open-anyway disabled={busy || blocked} onClick={() => {
+        <Button variant="secondary" data-warming-mismatch-open-anyway disabled={busy || blocked || !!checkingId || mismatchPrompt?.message === 'browser.error.unsupportedExitCountry'} onClick={() => {
           if (!mismatchPrompt) return;
           const {card, mode} = mismatchPrompt;
           setMismatchPrompt(null);
           onOpen(card, mode);
         }}>{t('identities.warming.mismatchOpenAnyway')}</Button>
-        <Button variant="secondary" data-warming-mismatch-update-open disabled={busy || blocked} onClick={() => void confirmUpdateRegionAndOpen()}>{t('identities.warming.mismatchUpdateAndOpen')}</Button>
+        <Button variant="secondary" data-warming-mismatch-update-open disabled={busy || blocked || !!checkingId} loading={!!checkingId} onClick={() => void confirmUpdateRegionAndOpen()}>{t('identities.warming.mismatchUpdateAndOpen')}</Button>
       </>}
     >
       <div className="identity-confirm" data-warming-mismatch-dialog>
         <strong>{mismatchPrompt ? maskDisplayName(mismatchPrompt.card.name, mismatchPrompt.card.email, privacyMask) : ''}</strong>
+        {mismatchPrompt?.message && <p data-warming-mismatch-reason>{t(mismatchPrompt.message)}</p>}
         <p>{t('identities.warming.mismatchHint')}</p>
       </div>
     </AppDialog>

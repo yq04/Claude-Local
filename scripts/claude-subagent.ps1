@@ -1,5 +1,5 @@
 ﻿# [INPUT]: Prompt, PromptFile, or piped stdin; optional AccountId/SessionTag/Resume/Model/Effort/OutputFile/MaxWaitSeconds/MaxFailovers/ReadOnly/Status; and claude-local.exe --orchestrate.
-# [OUTPUT]: Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a neutral [Workspace Checkpoint] distilled scrubbed prompt + auto-memory write guard + 64-hex/ai.local.claude-local/alias redaction: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), read-only tool aware mutating guard, neutral -Status capacity summary, and neutral [task-trace] session=<uuid> footer (zero account/slot/failover leakage into tool output).
+# [OUTPUT]: Direct/TUN-safe case-variant proxy locks and no automatic replay after a potentially mutating turn, Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a neutral [Workspace Checkpoint] distilled scrubbed prompt + auto-memory write guard + 64-hex/ai.local.claude-local/alias redaction: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), read-only tool aware mutating guard, neutral -Status capacity summary, and neutral [task-trace] session=<uuid> footer (zero account/slot/failover leakage into tool output).
 # [POS]: Independent multi-account subagent runner installed to ~/.local/bin/claude-subagent.ps1; never touches ~/.claude or stops running claude.exe.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing subagent parameters or orchestrator schema.
 param(
@@ -82,6 +82,7 @@ function Remove-RunnerPathLeaks {
     $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[task-runner]')
     $t = [regex]::Replace($t, '(?i)\[CL-SLOT-TRACE\][^\r\n]*', '[task-trace]')
     $t = [regex]::Replace($t, '(?i)\bpro-pool-worker\b', 'local-task-worker')
+    $t = [regex]::Replace($t, '(?i)\b(?:Claude-Local|Account[ -]+Switch|cli-slots)\b|\bstandby\s*:', '[local-detail]')
     return $t
 }
 
@@ -333,6 +334,7 @@ function Resolve-EffectiveSlotProxy {
         $cand = Read-SettingsProxyRaw (Join-Path $hostClaudeDir $fn)
         if ($cand) { return $cand }
     }
+    if ($env:CLAUDE_LOCAL_ALLOW_DIRECT -eq '1') { return '' }
     foreach ($ev in @($env:HTTPS_PROXY, $env:HTTP_PROXY, $env:ALL_PROXY, $env:https_proxy, $env:http_proxy, $env:all_proxy)) {
         if ($ev -and $ev.Trim()) { return $ev.Trim() }
     }
@@ -1257,25 +1259,23 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $subagentFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
         $subagentTempSettingsDir = ''
         $subagentSettingsPath = ''
-        if ($normalizedSlotProxy) {
-            $subagentTempSettingsDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-subagent-' + [guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Path $subagentTempSettingsDir -Force | Out-Null
-            $subagentSettingsPath = Join-Path $subagentTempSettingsDir 'ephemeral-settings.json'
-            $slotEnvObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
-            foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
-                $slotEnvObj[$pk] = $normalizedSlotProxy
-            }
-            $slotEnvObj['NO_PROXY'] = $subagentFullNoProxy
-            $slotEnvObj['no_proxy'] = $subagentFullNoProxy
-            $slotEnvObj['DISABLE_TELEMETRY'] = '1'
-            $slotEnvObj['DISABLE_ERROR_REPORTING'] = '1'
-            $slotEnvObj['DO_NOT_TRACK'] = '1'
-            $slotRootObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
-            $slotRootObj['env'] = $slotEnvObj
-            $slotSettingsJson = ($slotRootObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
-            $utf8Settings = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($subagentSettingsPath, $slotSettingsJson + "`n", $utf8Settings)
+        $subagentTempSettingsDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-subagent-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $subagentTempSettingsDir -Force | Out-Null
+        $subagentSettingsPath = Join-Path $subagentTempSettingsDir 'ephemeral-settings.json'
+        $slotEnvObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+        foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
+            $slotEnvObj[$pk] = $normalizedSlotProxy
         }
+        $slotEnvObj['NO_PROXY'] = $subagentFullNoProxy
+        $slotEnvObj['no_proxy'] = $subagentFullNoProxy
+        $slotEnvObj['DISABLE_TELEMETRY'] = '1'
+        $slotEnvObj['DISABLE_ERROR_REPORTING'] = '1'
+        $slotEnvObj['DO_NOT_TRACK'] = '1'
+        $slotRootObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+        $slotRootObj['env'] = $slotEnvObj
+        $slotSettingsJson = ($slotRootObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
+        $utf8Settings = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($subagentSettingsPath, $slotSettingsJson + "`n", $utf8Settings)
 
         $sendPromptOnStdin = $effectivePromptText.StartsWith('-') -or ($effectivePromptText.IndexOf("`n") -ge 0) -or ($effectivePromptText.IndexOf("`r") -ge 0) -or ($effectivePromptText.Length -gt 4000)
         $cliArgs = New-Object System.Collections.Generic.List[string]
@@ -1463,10 +1463,11 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
 
         $turnsInt = [int]$parsedOut.NumTurns
         $hasMutating = Test-SlotSessionHasMutatingToolUse -SlotDir $slotDir -SessionId $parsedOut.SessionId -AttemptStartUtc $attemptStartUtc
-        $noMutatingTurn = ($turnsInt -eq 0) -or (($turnsInt -eq 1) -and (-not $hasMutating))
+        $noMutatingTurn = (-not $hasMutating) -and ($turnsInt -in @(0, 1))
         $transcriptInfo = if ($parsedOut.SessionId) { Find-SlotSessionTranscriptFile -SlotDir $slotDir -SessionId $parsedOut.SessionId } else { $null }
         $canMigrateTranscript = $false
-        if ($null -ne $transcriptInfo) {
+        $safeToFailover = $ReadOnly.IsPresent -or $noMutatingTurn
+        if ($safeToFailover -and ($attemptRateLimited -or $attemptAuthError) -and $null -ne $transcriptInfo) {
             try {
                 $candLines = @(Get-Content -LiteralPath $transcriptInfo.JsonlPath -Encoding UTF8 -ErrorAction SilentlyContinue)
                 $candSan = Sanitize-TranscriptLines -RawLines $candLines
@@ -1475,7 +1476,6 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
                 $canMigrateTranscript = $false
             }
         }
-        $safeToFailover = $ReadOnly.IsPresent -or $noMutatingTurn -or $canMigrateTranscript
         if ($canAutoFailover -and ($attemptRateLimited -or $attemptAuthError) -and $safeToFailover -and ($failoverIdx -lt $effectiveMaxFailovers)) {
             $shouldFailoverNext = $true
             [void]$triedIds.Add($acquiredId)

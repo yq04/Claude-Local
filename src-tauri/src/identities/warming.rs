@@ -70,6 +70,8 @@ pub struct WarmingCardView {
     pub browser_active: bool,
     pub region_summary: Option<String>,
     pub has_custom_proxy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_local_port: Option<u16>,
     pub subscription_expiry_ymd: Option<String>,
     pub subscription_recharge_ymd: Option<String>,
     pub subscription_date_source: Option<String>,
@@ -82,6 +84,8 @@ pub struct WarmingProbeCheckResult {
     pub registered_country: Option<String>,
     pub registered_timezone: Option<String>,
     pub current_country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_ip: Option<String>,
     pub current_timezone: Option<String>,
     pub message: Option<String>,
     pub state: State,
@@ -212,6 +216,29 @@ pub(crate) fn read_cards(vault: &Path) -> Result<Vec<WarmingCardRecord>, String>
         .collect()
 }
 
+pub(crate) fn sync_bound_exit_baseline(
+    browser_root: &Path,
+    slot: &str,
+    baseline: Option<&crate::browser::network::ExitBaseline>,
+) -> Result<(), String> {
+    let vault = browser_root.parent().ok_or_else(problem)?.join("identity-vault");
+    let mut cards = read_cards(&vault)?;
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let db = Database::open(&vault)?;
+    for card in &mut cards {
+        if db.browser_for(&card.id)?.as_deref() == Some(slot) {
+            if card.exit_baseline.as_ref() != baseline {
+                card.exit_baseline = baseline.cloned();
+                return write_cards(&vault, &cards);
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write_cards(vault: &Path, cards: &[WarmingCardRecord]) -> Result<(), String> {
     if cards.len() > MAX_CARDS {
         return Err("最多可创建 128 张养号卡。".into());
@@ -317,6 +344,12 @@ pub(crate) fn views(vault: &Path, db: &Database) -> Result<Vec<WarmingCardView>,
                 has_custom_proxy: config
                     .as_ref()
                     .is_some_and(|cfg| !cfg.proxy.trim().is_empty()),
+                proxy_local_port: config.as_ref().and_then(|cfg| {
+                    let url = crate::browser::config::proxy(&cfg.proxy).ok()??;
+                    let host = url.host_str()?.trim_matches(['[', ']']);
+                    (host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+                        .then(|| url.port_or_known_default()).flatten()
+                }),
                 subscription_expiry_ymd: sub.map(|s| s.expiry_ymd.clone()),
                 subscription_recharge_ymd: sub.and_then(|s| s.recharge_ymd.clone()),
                 subscription_date_source: sub.map(|_| "manual".into()),
@@ -490,7 +523,7 @@ fn apply_card_update(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn apply_probe_outcome(
     card: WarmingCardRecord,
     exit_country: &str,
@@ -503,11 +536,32 @@ fn apply_probe_outcome(
     Ok((updated, status))
 }
 
+#[cfg(test)]
 fn apply_probe_outcome_with_exit(
+    card: WarmingCardRecord,
+    exit_country: &str,
+    exit_timezone: &str,
+    exit: Option<&crate::browser::network::Exit>,
+    lock_current: bool,
+    probe_at: u64,
+) -> Result<(WarmingCardRecord, &'static str, Option<String>), String> {
+    apply_probe_outcome_with_exit_and_ack(
+        card,
+        exit_country,
+        exit_timezone,
+        exit,
+        None,
+        lock_current,
+        probe_at,
+    )
+}
+
+fn apply_probe_outcome_with_exit_and_ack(
     mut card: WarmingCardRecord,
     exit_country: &str,
     exit_timezone: &str,
     exit: Option<&crate::browser::network::Exit>,
+    acknowledged_purity_ip: Option<&str>,
     lock_current: bool,
     probe_at: u64,
 ) -> Result<(WarmingCardRecord, &'static str, Option<String>), String> {
@@ -524,9 +578,21 @@ fn apply_probe_outcome_with_exit(
             .ok()
     });
     let purity_risk = exit.and_then(crate::browser::network::exit_purity_risk_reason);
+    let exit_supported = !crate::regions::is_unsupported_exit_country(exit_country);
+    let purity_acknowledged = exit_supported && exit.is_some_and(|e| {
+        crate::browser::config::ip_matches_acknowledged(acknowledged_purity_ip, &e.ip)
+    });
     let mut message: Option<String> = None;
 
     let status = if lock_current {
+        if !exit_supported || exit_country.trim().is_empty() {
+            return Err("browser.error.unsupportedExitCountry".into());
+        }
+        if purity_risk.is_some() && card.registered_country.as_deref()
+            .is_some_and(|cc| !cc.eq_ignore_ascii_case(exit_country))
+        {
+            return Err("当前出口跨国且存在纯净度风险，无法放行。".into());
+        }
         card.registered_country = Some(exit_country.to_string());
         card.registered_timezone = card.last_probe_timezone.clone();
         if let Some(base) = incoming_baseline {
@@ -536,7 +602,10 @@ fn apply_probe_outcome_with_exit(
             message = Some(format!("出口存在纯净度风险（{reason}）。"));
         }
         "locked_initial"
-    } else if let Some(reason) = purity_risk {
+    } else if !exit_supported {
+        message = Some("browser.error.unsupportedExitCountry".into());
+        "mismatch"
+    } else if let Some(reason) = purity_risk.filter(|_| !purity_acknowledged) {
         message = Some(format!("当前出口未通过多源纯净度核验（{reason}）。"));
         "mismatch"
     } else if card.registered_country.is_none() {
@@ -544,6 +613,9 @@ fn apply_probe_outcome_with_exit(
         card.registered_timezone = card.last_probe_timezone.clone();
         if let Some(base) = incoming_baseline {
             card.exit_baseline = Some(base);
+        }
+        if let Some(reason) = purity_risk {
+            message = Some(format!("当前出口已按已确认 IP 放行纯净度核验（{reason}）。"));
         }
         "locked_initial"
     } else {
@@ -576,6 +648,9 @@ fn apply_probe_outcome_with_exit(
         } else {
             if card.exit_baseline.is_none() {
                 card.exit_baseline = incoming_baseline;
+            }
+            if let Some(reason) = purity_risk {
+                message = Some(format!("当前出口已按已确认 IP 放行纯净度核验（{reason}）。"));
             }
             "matched"
         }
@@ -623,11 +698,12 @@ pub async fn identities_warming_probe_check(
     app: tauri::AppHandle,
     id: String,
     lock_current: Option<bool>,
+    expected_ip: Option<String>,
 ) -> Result<WarmingProbeCheckResult, String> {
     let prep_app = app.clone();
     let prep_id = id.clone();
-    let (initial_card, effective_proxy) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(WarmingCardRecord, String), String> {
+    let (initial_card, initial_slot, initial_config) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<_, String> {
             let vault = super::vault(&prep_app)?;
             let db = Database::open(&vault)?;
             let card = available(&vault, &db, &prep_id)?;
@@ -636,29 +712,15 @@ pub async fn identities_warming_probe_check(
                 return Err(problem());
             }
             let root = vault.parent().ok_or_else(problem)?.join("browser");
-            let scope = if slot == "legacy" {
-                root
-            } else {
-                root.join("contexts").join(&slot)
-            };
-            private::parents(&scope)?;
-            let configured = crate::browser::config::load(&scope)
-                .ok()
-                .map(|c| c.proxy)
-                .filter(|p| !p.trim().is_empty());
-            let effective_proxy = configured.unwrap_or_else(|| {
-                crate::browser::config::machine()
-                    .ok()
-                    .map(|m| m.system_proxy)
-                    .unwrap_or_default()
-            });
-            Ok((card, effective_proxy))
+            let scope = crate::browser::managed_slot_scope(&root, &slot)?;
+            let cfg = crate::browser::config::load(&scope)?;
+            Ok((card, slot, cfg))
         },
     )
     .await
     .map_err(|_| "养号卡操作中断，请刷新检查。".to_string())??;
 
-    match crate::browser::network::probe(&effective_proxy).await {
+    match crate::browser::network::probe(initial_config.proxy.trim()).await {
         Err(err) => {
             let state_app = app.clone();
             let state = tauri::async_runtime::spawn_blocking(move || super::state(&state_app))
@@ -669,6 +731,7 @@ pub async fn identities_warming_probe_check(
                 registered_country: initial_card.registered_country,
                 registered_timezone: initial_card.registered_timezone,
                 current_country: None,
+                current_ip: None,
                 current_timezone: None,
                 message: Some(err),
                 state,
@@ -681,42 +744,91 @@ pub async fn identities_warming_probe_check(
             let lock = lock_current == Some(true);
             let result = tauri::async_runtime::spawn_blocking(move || {
                 let vault = super::vault(&worker)?;
-                let db = Database::open(&vault)?;
-                let card = available(&vault, &db, &id)?;
-                let had_baseline_before = card.exit_baseline.is_some();
-                let (updated, status, probe_message) = apply_probe_outcome_with_exit(
-                    card,
-                    &exit.country,
-                    &exit.timezone,
-                    Some(&exit),
-                    lock,
-                    now().max(1),
-                )?;
-                let mut cards = read_cards(&vault)?;
-                *cards.iter_mut().find(|c| c.id == id).ok_or_else(problem)? = updated.clone();
-                write_cards(&vault, &cards)?;
-                if let Some(ref baseline) = updated.exit_baseline {
-                    if lock || status == "locked_initial" || !had_baseline_before {
-                        if let Ok(Some(slot)) = db.browser_for(&id) {
-                            if let Some(root) = vault.parent().map(|p| p.join("browser")) {
-                                let scope = if slot == "legacy" {
-                                    root.clone()
-                                } else {
-                                    root.join("contexts").join(&slot)
-                                };
-                                let _ = crate::browser::workspaces::save_slot_exit_baseline(
-                                    &root, &scope, baseline,
-                                );
-                            }
+                let browser = worker.state::<crate::browser::Browser>();
+                let root = vault.parent().ok_or_else(problem)?.join("browser");
+                let (updated, status, probe_message) = browser.with_slot_then_gate(
+                    || Database::open(&vault)?.browser_for(&id)?.ok_or_else(problem),
+                    |slot| {
+                        if slot != initial_slot {
+                            return Err("养号卡浏览器绑定已变化，请重试。".into());
                         }
-                    }
-                }
+                        let db = Database::open(&vault)?;
+                        let scope = crate::browser::managed_slot_scope(&root, slot)?;
+                        let previous_config = crate::browser::config::load(&scope)?;
+                        if previous_config != initial_config {
+                            return Err("养号卡代理配置已变化，请重试。".into());
+                        }
+                        if lock && previous_config.proxy.trim().is_empty()
+                            && !crate::risk_check::system_tun_and_dns_status().0
+                        {
+                            return Err("当前未检测到活跃 TUN 通道，不可锁定出口。".into());
+                        }
+                        if lock && (expected_ip.is_some()
+                            || crate::browser::network::exit_purity_risk_reason(&exit).is_some())
+                            && !crate::browser::config::ip_matches_acknowledged(expected_ip.as_deref(), &exit.ip)
+                        {
+                            return Err("当前出口 IP 已变化，请重新核验后再锁定。".into());
+                        }
+                        let previous_card = available(&vault, &db, &id)?;
+                        let previous_baseline = crate::browser::workspaces::load_slot_exit_baseline(&root, &scope);
+                        let (updated, status, probe_message) = apply_probe_outcome_with_exit_and_ack(
+                            previous_card.clone(), &exit.country, &exit.timezone, Some(&exit),
+                            previous_config.acknowledged_purity_ip.as_deref(), lock, now().max(1),
+                        )?;
+                        let mut cards = read_cards(&vault)?;
+                        *cards.iter_mut().find(|c| c.id == id).ok_or_else(problem)? = updated.clone();
+                        let write_baseline = status != "mismatch" && updated.exit_baseline.is_some()
+                            && (lock || previous_card.exit_baseline.is_none() || previous_baseline.is_none());
+                        let mut cfg = previous_config.clone();
+                        if lock {
+                            cfg.acknowledged_purity_ip = if crate::browser::network::exit_purity_risk_reason(&exit).is_some() {
+                                crate::browser::config::normalize_acknowledged_purity_ip(Some(&exit.ip))?
+                            } else {
+                                None
+                            };
+                        }
+                        let config_changed = cfg != previous_config;
+                        if config_changed {
+                            crate::browser::config::save(&scope, &cfg)?;
+                        }
+                        let commit = (|| {
+                            if write_baseline {
+                                if let Some(base) = updated.exit_baseline.as_ref() {
+                                    crate::browser::workspaces::save_slot_exit_baseline(&root, &scope, base)?;
+                                }
+                            }
+                            write_cards(&vault, &cards)
+                        })();
+                        if let Err(err) = commit {
+                            if config_changed {
+                                crate::browser::config::save(&scope, &previous_config)?;
+                            }
+                            if write_baseline {
+                                match previous_baseline {
+                                    Some(ref base) => crate::browser::workspaces::save_slot_exit_baseline(&root, &scope, base)?,
+                                    None => crate::browser::workspaces::clear_slot_exit_baseline(&root, &scope)?,
+                                }
+                            }
+                            return Err(err);
+                        }
+                        if lock {
+                            crate::browser::config::invalidate_exit_country_cache(Some(&cfg.proxy));
+                            if config_changed {
+                                browser.last_observations.lock().unwrap().remove(slot);
+                                browser.invalidate_slot_sessions(slot);
+                            }
+                            crate::browser::kill_switch::clear_slot_alert_after_probe(&worker, slot);
+                        }
+                        Ok((updated, status, probe_message))
+                    },
+                )?;
                 let state = super::state(&worker)?;
                 Ok(WarmingProbeCheckResult {
                     status: status.into(),
                     registered_country: updated.registered_country,
                     registered_timezone: updated.registered_timezone,
                     current_country: updated.last_probe_country,
+                    current_ip: Some(exit.ip),
                     current_timezone: updated.last_probe_timezone,
                     message: probe_message,
                     state,
@@ -1415,5 +1527,85 @@ mod tests {
             backfilled.exit_baseline.as_ref().unwrap().asn.as_deref(),
             Some("AS7922")
         );
+    }
+
+    #[test]
+    fn warming_acknowledged_purity_ip_allows_repeat_open_while_blocking_drift_or_new_dirty_ip() {
+        let non_res_exit = crate::browser::network::Exit {
+            ip: "198.51.100.57".into(),
+            country: "US".into(),
+            city: "New York".into(),
+            timezone: "America/New_York".into(),
+            isp: "GTT Communications".into(),
+            asn: Some("AS3257".into()),
+            hosting: Some(true),
+            is_residential: Some(false),
+            is_broadcast: Some(false),
+            subnet_proxy_count: Some(4),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+
+        // Initial lock_current=true stores exit_baseline even with purity risk.
+        let (locked, lock_status, lock_msg) = apply_probe_outcome_with_exit_and_ack(
+            card(),
+            "US",
+            "America/New_York",
+            Some(&non_res_exit),
+            Some("198.51.100.57"),
+            true,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(lock_status, "locked_initial");
+        assert!(lock_msg.as_deref().unwrap_or("").contains("non_residential"));
+
+        // Repeat probe on the SAME acknowledged IP returns matched instead of looping mismatch.
+        let (_, repeat_status, repeat_msg) = apply_probe_outcome_with_exit_and_ack(
+            locked.clone(),
+            "US",
+            "America/New_York",
+            Some(&non_res_exit),
+            Some("198.51.100.57"),
+            false,
+            1_700_000_060,
+        )
+        .unwrap();
+        assert_eq!(repeat_status, "matched");
+        assert!(repeat_msg.as_deref().unwrap_or("").contains("已确认 IP"));
+
+        // Different non-residential IP still fails mismatch!
+        let other_dirty = crate::browser::network::Exit {
+            ip: "198.51.100.88".into(),
+            ..non_res_exit.clone()
+        };
+        let (_, other_status, _) = apply_probe_outcome_with_exit_and_ack(
+            locked.clone(),
+            "US",
+            "America/New_York",
+            Some(&other_dirty),
+            Some("198.51.100.57"),
+            false,
+            1_700_000_120,
+        )
+        .unwrap();
+        assert_eq!(other_status, "mismatch");
+
+        // Restricted country HK still fails mismatch even if IP matches!
+        let hk_exit = crate::browser::network::Exit {
+            country: "HK".into(),
+            ..non_res_exit.clone()
+        };
+        let (_, hk_status, _) = apply_probe_outcome_with_exit_and_ack(
+            locked,
+            "HK",
+            "Asia/Hong_Kong",
+            Some(&hk_exit),
+            Some("198.51.100.57"),
+            false,
+            1_700_000_180,
+        )
+        .unwrap();
+        assert_eq!(hk_status, "mismatch");
     }
 }

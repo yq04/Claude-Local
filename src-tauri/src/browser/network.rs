@@ -794,34 +794,45 @@ pub fn merge_purity_signals(exit: &mut Exit, signals: &PuritySignals) {
     }
 }
 
+type PurityCacheEntry = std::sync::Arc<tokio::sync::Mutex<Option<(std::time::Instant, PuritySignals)>>>;
 static PURITY_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, PuritySignals)>>,
+    std::sync::Mutex<std::collections::HashMap<(String, String), PurityCacheEntry>>,
 > = std::sync::OnceLock::new();
 
 pub(crate) async fn probe_purity_for_ip(proxy: &str, ip: &str) -> PuritySignals {
     const CACHE_TTL: Duration = Duration::from_secs(15);
-    let cache_key = (
-        super::config::normalize_reqwest_proxy(proxy),
-        ip.trim().to_string(),
-    );
-    let cache = PURITY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut guard) = cache.lock() {
-        guard.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
-        if let Some((_, cached)) = guard.get(&cache_key) {
-            return cached.clone();
+    let normalized = super::config::normalize_reqwest_proxy(proxy);
+    let route = super::config::loopback_proxy_group_key(&normalized).map_or(normalized, |(key, _)| key);
+    let key = (route, ip.trim().to_string());
+    let cache = PURITY_CACHE.get_or_init(Default::default);
+    let entry = {
+        let mut cache = cache.lock().unwrap();
+        cache.retain(|_, entry| {
+            entry.try_lock().map_or(true, |value| {
+                value.as_ref().is_some_and(|(at, _)| at.elapsed() < CACHE_TTL)
+                    || std::sync::Arc::strong_count(entry) > 1
+            })
+        });
+        if let Some(entry) = cache.get(&key) {
+            entry.clone()
+        } else {
+            let entry = PurityCacheEntry::default();
+            if cache.len() < 32 {
+                cache.insert(key, entry.clone());
+            }
+            entry
         }
+    };
+    let mut cached = entry.lock().await;
+    if let Some((_, signals)) = cached.as_ref().filter(|(ts, _)| ts.elapsed() < CACHE_TTL) {
+        return signals.clone();
     }
     let Ok(client) = build_probe_client(proxy, 4, 7) else {
         return PuritySignals::default();
     };
     let signals = probe_purity_with_services(&client, ip, PurityServices::production()).await;
     if signals.sources_responded > 0 {
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 16 {
-                guard.clear();
-            }
-            guard.insert(cache_key, (std::time::Instant::now(), signals.clone()));
-        }
+        *cached = Some((std::time::Instant::now(), signals.clone()));
     }
     signals
 }

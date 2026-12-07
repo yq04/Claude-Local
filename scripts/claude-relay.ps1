@@ -1,5 +1,5 @@
-﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), external worker deferral, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, Esc x1-2, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and workspace/session-scoped claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -372,6 +372,7 @@ function Resolve-RelayProxyEndpoint {
     if ($fromLocal) { return $fromLocal }
     $fromMain = Get-SettingsProxyRaw (Join-Path $ClaudeDir 'settings.json')
     if ($fromMain) { return $fromMain }
+    if ($env:CLAUDE_LOCAL_ALLOW_DIRECT -eq '1') { return '' }
     foreach ($envVal in @($env:HTTPS_PROXY, $env:HTTP_PROXY, $env:ALL_PROXY, $env:https_proxy, $env:http_proxy, $env:all_proxy)) {
         if ($envVal -and $envVal.Trim()) { return $envVal.Trim() }
     }
@@ -757,12 +758,9 @@ function Find-ActiveSession {
                     $sid = ([string](Get-SafeProp $obj @('sessionId', 'session_id') '')).Trim()
                     $scwd = [string](Get-SafeProp $obj @('cwd') '')
                     if ($sid) {
-                        if (-not $scwd -or $scwd -ieq $WorkingDir) {
+                        if ($scwd -and $scwd.Replace('/', '\').TrimEnd('\') -ieq $WorkingDir.Replace('/', '\').TrimEnd('\')) {
                             $foundId = $sid
                             break
-                        }
-                        if (-not $foundId) {
-                            $foundId = $sid
                         }
                     }
                 } catch {}
@@ -781,9 +779,6 @@ function Find-ActiveSession {
             }
         }
         $allDirs = @(Get-ChildItem -LiteralPath $projRoot -Directory -ErrorAction SilentlyContinue)
-        if ($candidateDirs.Count -eq 0) {
-            $candidateDirs = $allDirs
-        }
 
         if ($foundId) {
             foreach ($d in $candidateDirs) {
@@ -810,13 +805,6 @@ function Find-ActiveSession {
                 $files = @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
                     Where-Object { $_.LastWriteTimeUtc -ge $cutoff -and $_.Name -notlike 'agent-*' })
                 foreach ($f in $files) { $recentJsonls += $f }
-            }
-            if ($recentJsonls.Count -eq 0 -and $allDirs.Count -gt 0) {
-                foreach ($d in $allDirs) {
-                    $files = @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
-                        Where-Object { $_.LastWriteTimeUtc -ge $cutoff -and $_.Name -notlike 'agent-*' })
-                    foreach ($f in $files) { $recentJsonls += $f }
-                }
             }
             if ($recentJsonls.Count -gt 0) {
                 $newest = $recentJsonls | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -1697,7 +1685,6 @@ function Write-EphemeralHookSettings {
     )
     if (-not $SettingsPath) { return }
     $normProxy = Normalize-HttpProxyUri $ResolvedProxy
-    if ((-not $HookCommand) -and (-not $normProxy) -and ($null -eq $UserSettingsArgs -or $UserSettingsArgs.Count -eq 0)) { return }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $settingsObj = Read-MergedUserSettingsForProxy -UserSettingsArgs $UserSettingsArgs -NormalizedProxy $normProxy
 
@@ -1719,10 +1706,8 @@ function Write-EphemeralHookSettings {
             $envMap[$ekStr] = $settingsObj['env'][$ek]
         }
     }
-    if ($normProxy) {
-        foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
-            $envMap[$pk] = $normProxy
-        }
+    foreach ($pk in @('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy')) {
+        $envMap[$pk] = $normProxy
     }
     $mergedNoProxy = Merge-RelaySafeNoProxy -ExistingValues ([string[]]$existingNoProxyVals.ToArray())
     $envMap['NO_PROXY'] = $mergedNoProxy
@@ -2620,7 +2605,7 @@ private static bool WriteRecordsToConIn(System.Collections.Generic.List<INPUT_RE
         if ((mode & 0x0006u) != 0u) return false;
         uint written = 0;
         INPUT_RECORD[] arr = recs.ToArray();
-        return WriteConsoleInputW(hIn, arr, (uint)arr.Length, out written) && written > 0;
+        return WriteConsoleInputW(hIn, arr, (uint)arr.Length, out written) && written == (uint)arr.Length;
     } finally {
         if (ownHandle) {
             CloseHandle(hIn);
@@ -2723,12 +2708,7 @@ function Send-ConsolePhasedExitCommand {
             return $false
         }
         if (-not (Wait-RelayProcessAliveMs -ChildProcess $ChildProcess -DelayMs 150)) { return $false }
-        if ($SendSecondEscape) {
-            if (-not [ClaudeLocal.ConsoleInputInjector]::TrySendStandaloneEscape()) {
-                return $false
-            }
-            if (-not (Wait-RelayProcessAliveMs -ChildProcess $ChildProcess -DelayMs 150)) { return $false }
-        }
+        # A second Escape opens Ink's Rewind menu and can restore the prior prompt.
         if (-not [ClaudeLocal.ConsoleInputInjector]::TrySendClearDraft()) {
             return $false
         }
@@ -2857,17 +2837,22 @@ function Test-HasActiveExternalWorker {
     if ($ChildPid -le 0) { return $false }
     $descendants = Get-DescendantProcessInfo $ChildPid
     if ($descendants.Count -eq 0) { return $false }
-    $hasUnfinishedExternalMeta = Test-HasUnfinishedSubagentMeta -JsonlPath $JsonlPath -RunStartUtc $RunStartUtc -ExternalOnly $true
     foreach ($p in $descendants) {
         $pName = [string]$p.Name
         $pCmd = [string]$p.CommandLine
-        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py)') { continue }
+        if ($pName -match '^(?i)(conhost|OpenConsole|werfault)(\.exe)?$') { continue }
         if ($pName -match '^(?i)(agy|codex)(\.exe)?$') {
             return $true
         }
+        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules)') { continue }
         if ($pName -match '^(?i)(pwsh|powershell)(\.exe)?$') {
             if ($pCmd -match '(?i)(claude-relay\.ps1|claude-subagent\.ps1)') { continue }
-            if ($hasUnfinishedExternalMeta -or ($pCmd -match '(?i)(\.(ps1|py|mjs|js)\b|agy|codex|gemini|gpt|argon|carbon|hydrogen|external|subagent|worker)')) {
+            if ($pCmd -match '(?i)(?:^|[\s"''\\/])(?:agy|codex|gemini|gpt|argon|carbon|hydrogen)(?:\.exe|[-_][A-Za-z0-9_-]+\.(?:ps1|py|mjs|js))?(?=$|[\s"''])' -or
+                $pCmd -match '(?i)\b(?:external|non[-_ ]claude)[-_ ]+(?:(?:sub)?agent|worker)\b') {
+                return $true
+            }
+            if ($pCmd -match '(?i)\b(?:worker|subagent)\.(?:ps1|py|mjs|js)\b' -and
+                (Test-HasUnfinishedSubagentMeta -JsonlPath $JsonlPath -RunStartUtc $RunStartUtc -ExternalOnly $true)) {
                 return $true
             }
         }
@@ -2890,7 +2875,7 @@ function Test-HasLiveChildShellOrWork {
         $pName = [string]$p.Name
         $pCmd = [string]$p.CommandLine
         if ($pName -match '^(?i)(conhost|OpenConsole|werfault)(\.exe)?$') { continue }
-        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local|node_modules)') { continue }
+        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules)') { continue }
         if ($pName -match '^(?i)(agy|codex|pwsh|powershell|bash|sh|cmd)(\.exe)?$') {
             return $true
         }
@@ -3676,17 +3661,47 @@ function Resolve-RelayHandoffFiles {
         $SwitchResp,
         [string]$AppDataDir,
         [string]$JsonlPath = '',
+        [string]$ExpectedSessionId = '',
         [string]$WorkingDir = '',
         [object[]]$SubagentItems = @(),
         [string[]]$Literals = @()
     )
     $native = ([string](Get-SafeProp $SwitchResp @('handoff_md_path', 'handoffMdPath') '')).Trim()
-    if ($native -and [IO.Path]::IsPathRooted($native) -and (Test-Path -LiteralPath $native -PathType Leaf)) {
-        return @{ MdPath = $native; Dir = (Split-Path -Parent $native); Source = 'native' }
+    $nativeJson = ([string](Get-SafeProp $SwitchResp @('handoff_json_path', 'handoffJsonPath') '')).Trim()
+    $expectedSession = if ($JsonlPath) { [IO.Path]::GetFileNameWithoutExtension($JsonlPath) } else { $ExpectedSessionId }
+    if ($native -and $nativeJson -and [IO.Path]::IsPathRooted($native) -and [IO.Path]::IsPathRooted($nativeJson)) {
+        try {
+            $mdItem = Get-Item -LiteralPath $native -Force -ErrorAction Stop
+            $jsonItem = Get-Item -LiteralPath $nativeJson -Force -ErrorAction Stop
+            $parent = $mdItem.Directory
+            if (-not $mdItem.PSIsContainer -and -not $jsonItem.PSIsContainer -and $null -ne $parent -and
+                $parent.FullName -ieq $jsonItem.DirectoryName -and $jsonItem.Length -le 262144 -and
+                (($mdItem.Attributes -bor $jsonItem.Attributes -bor $parent.Attributes) -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $summary = (Get-Content -LiteralPath $nativeJson -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json
+                $sourceCwd = [string](Get-SafeProp $summary @('sourceCwd') '')
+                $sourceSession = [string](Get-SafeProp $summary @('sourceSessionId') '')
+                $summaryMd = [string](Get-SafeProp $summary @('handoffMdPath') '')
+                if ($summaryMd -ieq $native -and $sourceSession -and
+                    (-not $expectedSession -or $sourceSession -ieq $expectedSession) -and
+                    (-not $WorkingDir -or ($sourceCwd -and
+                        $sourceCwd.Replace('/', '\').TrimEnd('\') -ieq $WorkingDir.Replace('/', '\').TrimEnd('\')))) {
+                    return @{ MdPath = $native; DisplayMdPath = $native }
+                }
+            }
+        } catch {}
     }
-    $dir = if ($AppDataDir) { Join-Path $AppDataDir 'handoff' } else { Join-Path ([IO.Path]::GetTempPath()) 'cl-relay-handoff' }
     try {
-        return (Write-LocalRelayHandoff -HandoffDir $dir -JsonlPath $JsonlPath -WorkingDir $WorkingDir -SubagentItems $SubagentItems -Literals $Literals)
+        $snapshotDir = Join-Path $relayTempDir ('handoff-' + [guid]::NewGuid().ToString('N'))
+        $files = Write-LocalRelayHandoff -HandoffDir $snapshotDir -JsonlPath $JsonlPath -WorkingDir $WorkingDir -SubagentItems $SubagentItems -Literals $Literals
+        $files.DisplayMdPath = $files.MdPath
+        # Publish the familiar diagnostic path independently of the bundle staged into the session.
+        if ($AppDataDir) {
+            try {
+                $latest = Write-LocalRelayHandoff -HandoffDir (Join-Path $AppDataDir 'handoff') -JsonlPath $JsonlPath -WorkingDir $WorkingDir -SubagentItems $SubagentItems -Literals $Literals
+                $files.DisplayMdPath = $latest.MdPath
+            } catch {}
+        }
+        return $files
     } catch {
         return $null
     }
@@ -3890,6 +3905,28 @@ function Get-ExternalWorkerTimeoutSec {
     return $timeoutSec
 }
 
+function Write-LiveRelayNotice {
+    param([string]$Message, [string]$TitleTag = 'Relay')
+    if ([Console]::IsOutputRedirected -or $env:CLAUDE_RELAY_TEST_FAST -eq '1') {
+        Write-Host $Message
+    } elseif ($null -ne $originalConsoleTitle) {
+        try { [Console]::Title = $TitleTag } catch {}
+    }
+}
+
+function Get-RelayLedgerStamp {
+    param([string]$LedgerPath)
+    if ($LedgerPath) {
+        try {
+            $li = Get-Item -LiteralPath $LedgerPath -Force -ErrorAction Stop
+            if (-not $li.PSIsContainer -and ($li.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                return ('{0}:{1}' -f $li.LastWriteTimeUtc.Ticks, $li.Length)
+            }
+        } catch {}
+    }
+    return ''
+}
+
 function Invoke-ClaudeRelayChild {
     param(
         [string]$ClaudeExe,
@@ -3908,7 +3945,8 @@ function Invoke-ClaudeRelayChild {
         [string]$KnownSessionId,
         [string]$ResolvedProxy = '',
         [hashtable]$PreRunOffsets = @{},
-        [string]$StandbyLabel = 'next'
+        [string]$StandbyLabel = 'next',
+        [string]$VerifiedIneligibleLedgerStamp = ''
     )
     $scrubRelayEnvKeys = @(
         'ANTHROPIC_API_KEY',
@@ -3978,14 +4016,13 @@ function Invoke-ClaudeRelayChild {
     } catch {}
 
     $ledgerPath = if ($AppDataDir) { Join-Path $AppDataDir 'quota_ledger.json' } else { '' }
-    $lastLedgerStamp = ''
-    if ($ledgerPath -and (Test-Path -LiteralPath $ledgerPath -PathType Leaf)) {
-        try {
-            $li = Get-Item -LiteralPath $ledgerPath -Force -ErrorAction Stop
-            if (($li.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
-                $lastLedgerStamp = ('{0}:{1}' -f $li.LastWriteTimeUtc.Ticks, $li.Length)
-            }
-        } catch {}
+    $lastLedgerStamp = if ($VerifiedIneligibleLedgerStamp) { $VerifiedIneligibleLedgerStamp } else { Get-RelayLedgerStamp $ledgerPath }
+    $lastLedgerEligibilityKnown = [bool]$VerifiedIneligibleLedgerStamp
+    $lastLedgerArmedEligible = $false
+    $lastLedgerTurnEligible = $false
+    $originalConsoleTitle = $null
+    if (-not [Console]::IsOutputRedirected -and $env:CLAUDE_RELAY_TEST_FAST -ne '1') {
+        try { $originalConsoleTitle = [Console]::Title } catch {}
     }
 
     $proc = $null
@@ -4063,21 +4100,22 @@ function Invoke-ClaudeRelayChild {
                         if (-not $MonitorAutoExit) {
                             if (-not $printedLiveHint) {
                                 $printedLiveHint = $true
-                                Write-Host '[Claude-Local Relay] Rate limit detected in live session; press Esc and type /exit (or Ctrl+C) to relay.'
+                                Write-LiveRelayNotice -Message '[Claude-Local Relay] Rate limit detected in live session; press Esc and type /exit (or Ctrl+C) to relay.' -TitleTag 'Rate limited | Esc, then /exit (or Ctrl+C)'
                             }
                         } else {
                             $rateLimitTriggered = $true
                             if ($cleanThresholdTriggered) {
                                 $cleanThresholdTriggered = $false
                                 $proactiveHandoffTriggered = $false
-                                $pendingExitInjection = $false
-                                $injectAttempts = 0
-                                $sentBgChoice = $false
-                                $bgChoiceSentCount = 0
-                                $bgChoiceGraceUntilUtc = [DateTime]::MinValue
-                                $cookedWaitLogged = $false
-                                $sentExitCommand = $false
-                                $lastInjectUtc = [DateTime]::MinValue
+                                if (-not $sentExitCommand) {
+                                    $pendingExitInjection = $false
+                                    $injectAttempts = 0
+                                    $sentBgChoice = $false
+                                    $bgChoiceSentCount = 0
+                                    $bgChoiceGraceUntilUtc = [DateTime]::MinValue
+                                    $cookedWaitLogged = $false
+                                    $lastInjectUtc = [DateTime]::MinValue
+                                }
                             }
                         }
                     }
@@ -4111,28 +4149,21 @@ function Invoke-ClaudeRelayChild {
                     if ($cleanThresholdTriggered) {
                         $cleanThresholdTriggered = $false
                         $proactiveHandoffTriggered = $false
-                        $pendingExitInjection = $false
-                        $injectAttempts = 0
-                        $sentBgChoice = $false
-                        $bgChoiceSentCount = 0
-                        $bgChoiceGraceUntilUtc = [DateTime]::MinValue
-                        $cookedWaitLogged = $false
-                        $sentExitCommand = $false
-                        $lastInjectUtc = [DateTime]::MinValue
+                        if (-not $sentExitCommand) {
+                            $pendingExitInjection = $false
+                            $injectAttempts = 0
+                            $sentBgChoice = $false
+                            $bgChoiceSentCount = 0
+                            $bgChoiceGraceUntilUtc = [DateTime]::MinValue
+                            $cookedWaitLogged = $false
+                            $lastInjectUtc = [DateTime]::MinValue
+                        }
                     }
                 }
             }
 
             if ((($tickCount % 2) -eq 0) -and (-not $rateLimitTriggered) -and (-not $pendingExitInjection) -and ($EffectiveThreshold -lt 100) -and $ledgerPath -and (Test-Path -LiteralPath $ledgerPath -PathType Leaf)) {
-                $curLedgerStamp = ''
-                try {
-                    $li = Get-Item -LiteralPath $ledgerPath -Force -ErrorAction Stop
-                    if (($li.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
-                        $curLedgerStamp = ('{0}:{1}' -f $li.LastWriteTimeUtc.Ticks, $li.Length)
-                    }
-                } catch {
-                    $curLedgerStamp = ''
-                }
+                $curLedgerStamp = Get-RelayLedgerStamp $ledgerPath
                 if ($curLedgerStamp -and ($curLedgerStamp -ne $lastLedgerStamp)) {
                     $stArmed = $null
                     try {
@@ -4142,7 +4173,10 @@ function Invoke-ClaudeRelayChild {
                     }
                     if ($null -ne $stArmed -and [bool](Get-SafeProp $stArmed @('ok') $false)) {
                         $lastLedgerStamp = $curLedgerStamp
-                        if (Test-StatusProactiveEligible -StatusResp $stArmed -RequireExplicitTargets) {
+                        $lastLedgerEligibilityKnown = $true
+                        $lastLedgerArmedEligible = Test-StatusProactiveEligible -StatusResp $stArmed -RequireExplicitTargets
+                        $lastLedgerTurnEligible = Test-StatusProactiveEligible -StatusResp $stArmed
+                        if ($lastLedgerArmedEligible) {
                             $armKind = [string](Get-SafeProp $stArmed @('relay_trigger_kind', 'relayTriggerKind') '')
                             $curUsed5h = $null
                             $curUsed7d = $null
@@ -4208,7 +4242,7 @@ function Invoke-ClaudeRelayChild {
                     }
                     if (-not $waitingExternalLogged) {
                         $waitingExternalLogged = $true
-                        Write-Host '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...'
+                        Write-LiveRelayNotice -Message '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...' -TitleTag 'Waiting for an external worker'
                     }
                     if (([DateTime]::UtcNow - $externalWaitStartUtc).TotalSeconds -ge $extWaitTimeoutSec) {
                         $extWaitTimedOutFinal = $true
@@ -4234,6 +4268,36 @@ function Invoke-ClaudeRelayChild {
                     if ((-not $turnEndExternalDeferred) -and ($ageMs -ge 10000)) {
                         Remove-Item -LiteralPath $TurnEndPath -Force -ErrorAction SilentlyContinue
                     } elseif ($ageMs -ge 1200) {
+                        $ledgerCheckedForTurn = $false
+                        if ($EffectiveThreshold -lt 100 -and -not $turnEnd.ProactiveWrapup -and
+                            (-not $ThresholdArmedPath -or -not (Test-Path -LiteralPath $ThresholdArmedPath -PathType Leaf)) -and
+                            (-not $ProactiveStatePath -or -not (Test-Path -LiteralPath $ProactiveStatePath -PathType Leaf))) {
+                            $curLedgerStamp = Get-RelayLedgerStamp $ledgerPath
+                            if ($curLedgerStamp) {
+                                if (-not $lastLedgerEligibilityKnown -or $curLedgerStamp -ne $lastLedgerStamp) {
+                                    $stTurn = $null
+                                    try {
+                                        $stTurn = Invoke-Orchestrate $ClaudeLocalExe (Build-StatusRequest $EffectiveStrategy $EffectiveThreshold)
+                                    } catch {}
+                                    if ($null -eq $stTurn -or -not [bool](Get-SafeProp $stTurn @('ok') $false)) {
+                                        continue
+                                    }
+                                    $lastLedgerStamp = $curLedgerStamp
+                                    $lastLedgerEligibilityKnown = $true
+                                    $lastLedgerArmedEligible = Test-StatusProactiveEligible -StatusResp $stTurn -RequireExplicitTargets
+                                    $lastLedgerTurnEligible = Test-StatusProactiveEligible -StatusResp $stTurn
+                                }
+                                if (-not $lastLedgerTurnEligible) {
+                                    $externalWaitStartUtc = [DateTime]::MinValue
+                                    $waitingExternalLogged = $false
+                                    $turnEndExternalDeferred = $false
+                                    Remove-Item -LiteralPath $TurnEndPath -Force -ErrorAction SilentlyContinue
+                                    Clear-ProactiveRelayStateFiles -ThresholdArmedPath $ThresholdArmedPath -ProactiveStatePath $ProactiveStatePath
+                                    continue
+                                }
+                                $ledgerCheckedForTurn = $true
+                            }
+                        }
                         $tPath = if ($turnEnd.TranscriptPath -and (Test-Path -LiteralPath $turnEnd.TranscriptPath -PathType Leaf)) {
                             $turnEnd.TranscriptPath
                         } else {
@@ -4251,7 +4315,7 @@ function Invoke-ClaudeRelayChild {
                                 $turnEndExternalDeferred = $true
                                 if (-not $waitingExternalLogged) {
                                     $waitingExternalLogged = $true
-                                    Write-Host '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...'
+                                    Write-LiveRelayNotice -Message '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...' -TitleTag 'Waiting for an external worker'
                                 }
                                 if (([DateTime]::UtcNow - $externalWaitStartUtc).TotalSeconds -ge $extWaitTimeoutSec) {
                                     $hasExtWorker = $false
@@ -4281,12 +4345,12 @@ function Invoke-ClaudeRelayChild {
                                 $skipCleanBg = $turnEnd.HasBg -or $unfinishedSubMeta -or $hasExtWorker
                                 if (-not $skipCleanBg) {
                                     $stTurn = $null
-                                    try {
-                                        $stTurn = Invoke-Orchestrate $ClaudeLocalExe (Build-StatusRequest $EffectiveStrategy $EffectiveThreshold)
-                                    } catch {
-                                        $stTurn = $null
+                                    if (-not $ledgerCheckedForTurn) {
+                                        try {
+                                            $stTurn = Invoke-Orchestrate $ClaudeLocalExe (Build-StatusRequest $EffectiveStrategy $EffectiveThreshold)
+                                        } catch {}
                                     }
-                                    if (Test-StatusProactiveEligible -StatusResp $stTurn) {
+                                    if ($ledgerCheckedForTurn -or (Test-StatusProactiveEligible -StatusResp $stTurn)) {
                                         if ($turnEnd.SessionId) { $discoveredSessionId = $turnEnd.SessionId }
                                         $cleanThresholdTriggered = $true
                                         $pendingExitInjection = $true
@@ -4367,9 +4431,9 @@ function Invoke-ClaudeRelayChild {
                                 if (-not $waitingExternalLogged) {
                                     $waitingExternalLogged = $true
                                     if ($hasForcedExtWorker) {
-                                        Write-Host '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...'
+                                        Write-LiveRelayNotice -Message '[Claude-Local Relay] External non-Claude worker agent is still running; deferring /exit up to 300s until completion...' -TitleTag 'Waiting for an external worker'
                                     } else {
-                                        Write-Host '[Claude-Local Relay] Internal background subagent(s) are still running; deferring /exit up to 300s until completion...'
+                                        Write-LiveRelayNotice -Message '[Claude-Local Relay] Internal background subagent(s) are still running; deferring /exit up to 300s until completion...' -TitleTag 'Waiting for background tasks'
                                     }
                                 }
                                 if (([DateTime]::UtcNow - $externalWaitStartUtc).TotalSeconds -ge $extWaitTimeoutSec) {
@@ -4408,7 +4472,7 @@ function Invoke-ClaudeRelayChild {
                 if ((-not [Console]::IsInputRedirected) -and ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -ne '1') -and (-not (Test-ConsoleRawMode))) {
                     if ($sentExitCommand -and (-not $cookedWaitLogged)) {
                         $cookedWaitLogged = $true
-                        Write-Host '[Claude-Local Relay] Console returned to cooked mode; waiting for claude.exe to exit...'
+                        Write-LiveRelayNotice -Message '[Claude-Local Relay] Console returned to cooked mode; waiting for claude.exe to exit...' -TitleTag 'Waiting for the CLI to exit'
                     }
                     continue
                 }
@@ -4421,7 +4485,7 @@ function Invoke-ClaudeRelayChild {
                         $hasBackgroundWork = $true
                     }
                 }
-                if (($injectAttempts -ge 1) -and (-not $sentBgChoice) -and ($elapsedMs -ge 800.0)) {
+                if ($sentExitCommand -and (-not $sentBgChoice) -and ($elapsedMs -ge 800.0)) {
                     $sentBgChoice = $true
                     if ($hasBackgroundWork) {
                         $bgOkFirst = Send-ConsoleBackgroundChoice
@@ -4431,21 +4495,9 @@ function Invoke-ClaudeRelayChild {
                             $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
                         }
                     }
-                } elseif ($injectAttempts -lt 6) {
+                } elseif ((-not $sentExitCommand) -and ($injectAttempts -lt 6)) {
                     $needWaitMs = if ($injectAttempts -eq 0) { 0.0 } else { [double]$retryDelaysMs[$injectAttempts - 1] }
                     if ($elapsedMs -ge $needWaitMs) {
-                        if (($injectAttempts -ge 1) -and $hasBackgroundWork -and $sentExitCommand -and ($bgChoiceSentCount -lt 2)) {
-                            $bgTryOk = Send-ConsoleBackgroundChoice
-                            $bgChoiceSentCount++
-                            if ($bgTryOk -and $proc.WaitForExit(600)) {
-                                break
-                            }
-                            if ($bgTryOk) {
-                                $lastInjectUtc = [DateTime]::UtcNow
-                                $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
-                                continue
-                            }
-                        }
                         $injectAttempts++
                         $sentBgChoice = $false
                         $lastInjectUtc = [DateTime]::UtcNow
@@ -4459,7 +4511,7 @@ function Invoke-ClaudeRelayChild {
                         $timedOutLogged = $true
                         $lastTimeoutPollUtc = [DateTime]::UtcNow
                         $nextName = if ($StandbyLabel -and $StandbyLabel -ne '(none)') { $StandbyLabel } else { 'next' }
-                        Write-Host ("[Claude-Local Relay] Auto-exit timed out; press Esc and type /exit to switch to [{0}]." -f $nextName)
+                        Write-LiveRelayNotice -Message ("[Claude-Local Relay] Auto-exit timed out; press Esc and type /exit to switch to [{0}]." -f $nextName) -TitleTag "Auto-exit timed out | Esc, then /exit"
                     } elseif ($timedOutLogged -and (([DateTime]::UtcNow - $lastTimeoutPollUtc).TotalSeconds -ge 15.0)) {
                         $lastTimeoutPollUtc = [DateTime]::UtcNow
                         if ((-not [Console]::IsInputRedirected) -and ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -ne '1')) {
@@ -4469,7 +4521,7 @@ function Invoke-ClaudeRelayChild {
                                     $lastInjectUtc = [DateTime]::UtcNow
                                     $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
                                 }
-                            } else {
+                            } elseif (-not $sentExitCommand) {
                                 $retryOk = Send-ConsolePhasedExitCommand -SendSecondEscape $sawAutoContinueNotice -ChildProcess $proc
                                 if ($retryOk) { $sentExitCommand = $true }
                             }
@@ -4510,6 +4562,9 @@ function Invoke-ClaudeRelayChild {
             ChildPid              = [int]$childPid
         }
     } finally {
+        if ($null -ne $originalConsoleTitle) {
+            try { [Console]::Title = $originalConsoleTitle } catch {}
+        }
         if ($cancelRegistered) {
             try { [Console]::remove_CancelKeyPress($cancelHandler) } catch {}
         }
@@ -4672,6 +4727,7 @@ function Build-CleanHandoffArgs {
         $SwitchResp,
         [string]$AppDataDir,
         [string]$SourceJsonl = '',
+        [string]$SourceSessionId = '',
         [string]$WorkingDir = '',
         [object[]]$SubagentItems = @(),
         [string[]]$Literals = @(),
@@ -4685,6 +4741,7 @@ function Build-CleanHandoffArgs {
         -SwitchResp $SwitchResp `
         -AppDataDir $AppDataDir `
         -JsonlPath $SourceJsonl `
+        -ExpectedSessionId $SourceSessionId `
         -WorkingDir $WorkingDir `
         -SubagentItems $SubagentItems `
         -Literals $Literals
@@ -4709,7 +4766,7 @@ function Build-CleanHandoffArgs {
     }
     return @{
         Args         = [string[]]$out.ToArray()
-        MdPath       = $handoffMdCanonical
+        MdPath       = if ($null -ne $handoffFiles) { [string]$handoffFiles.DisplayMdPath } else { '' }
         StagedMdPath = $handoffMdForNote
         StageDir     = $stagedDir
     }
@@ -4739,7 +4796,13 @@ $knownSessionId = Get-InitialSessionArg $rawInitialArgs
 $fastTurnStreak = 0
 $lastRelayMeta = $null
 
+$workDir = (Get-Location).Path
+$appDataDir = if ($env:APPDATA) { Join-Path $env:APPDATA 'ai.local.claude-local' } else { '' }
+$initialLedgerStamp = if ($appDataDir) { Get-RelayLedgerStamp (Join-Path $appDataDir 'quota_ledger.json') } else { '' }
 $preStatus = Invoke-Orchestrate $claudeLocalExe (Build-StatusRequest $Strategy $ThresholdPct)
+if (-not [bool](Get-SafeProp $preStatus @('ok') $false) -or (Test-StatusProactiveEligible -StatusResp $preStatus)) {
+    $initialLedgerStamp = ''
+}
 $preCfg = Get-SafeProp $preStatus @('config') $null
 $cfgAutoContinue = [bool](Get-SafeProp $preCfg @('autoContinueOnRelay') $false)
 $effectiveAutoContinue = if ($AutoContinueSpecified) { $AutoContinue } else { $cfgAutoContinue }
@@ -4758,7 +4821,6 @@ $effStrategy = if ($Strategy) {
     if ($cfgStratVal) { $cfgStratVal } else { 'smart' }
 }
 
-$appDataDir = if ($env:APPDATA) { Join-Path $env:APPDATA 'ai.local.claude-local' } else { '' }
 if ($PSScriptRoot -and ($env:PATH -notlike "*$PSScriptRoot*")) {
     $env:PATH = $PSScriptRoot + [IO.Path]::PathSeparator + $env:PATH
 }
@@ -4809,7 +4871,8 @@ try {
             $preShouldRelay = [bool](Get-SafeProp $preStatus @('should_relay_now') $false)
             $preCliRunning = [bool](Get-SafeProp $preStatus @('cli_running') $false)
             if ($preShouldRelay -and (-not $preCliRunning)) {
-                $preSwitchPayload = @{ schema = 1; op = 'relay_switch' }
+                $preSwitchPayload = @{ schema = 1; op = 'relay_switch'; cwd = $workDir }
+                if ($knownSessionId) { $preSwitchPayload['session_id'] = $knownSessionId }
                 if ($Strategy) { $preSwitchPayload['strategy'] = $Strategy }
                 if ($ThresholdPct -gt 0) { $preSwitchPayload['threshold_pct'] = $ThresholdPct }
                 $preSwitch = Invoke-RelaySwitchWithRetry -ClaudeLocalExe $claudeLocalExe -Payload $preSwitchPayload
@@ -4817,6 +4880,7 @@ try {
                     $targetName = [string](Get-SafeProp $preSwitch @('target_name', 'target', 'name') 'next')
                     $preTargetId = [string](Get-SafeProp $preSwitch @('target_id') '')
                     if ($preTargetId) { $activeRecordId = $preTargetId }
+                    $initialLedgerStamp = ''
                     $reason = Get-SafeProp $preSwitch @('reason') 'prelaunch_relay'
                     Write-Host ("[Claude-Local Relay] Pre-launch switched to [{0}] ({1})." -f $targetName, $reason)
                     Show-AwaitingResetReminders $preSwitch
@@ -4851,7 +4915,7 @@ try {
         }
 
         $monitorAutoExit = $isInteractiveSession -and $effectiveAutoContinue
-        $useProxySettingsLock = [bool]$normalizedProxy
+        $useProxySettingsLock = [bool]$normalizedProxy -or ($env:CLAUDE_LOCAL_ALLOW_DIRECT -eq '1')
         if ($useProxySettingsLock) {
             if (-not $ephemeral.SettingsPath) {
                 $ephemeral.SettingsPath = Join-Path $relayTempDir 'ephemeral-settings.json'
@@ -4947,7 +5011,9 @@ try {
             -KnownSessionId $knownSessionId `
             -ResolvedProxy $resolvedRelayProxy `
             -PreRunOffsets $preRunOffsets `
-            -StandbyLabel $bannerStandby
+            -StandbyLabel $bannerStandby `
+            -VerifiedIneligibleLedgerStamp $initialLedgerStamp
+        $initialLedgerStamp = ''
         $exitCode = [int]$childOutcome.ExitCode
         $cleanThresholdRelay = [bool]$childOutcome.CleanThresholdRelay
         $proactiveHandoffRelay = [bool]$childOutcome.ProactiveHandoffRelay
@@ -5062,6 +5128,7 @@ try {
                         -SwitchResp $lastRelayMeta.SwitchResp `
                         -AppDataDir $appDataDir `
                         -SourceJsonl ([string]$lastRelayMeta.SourceJsonl) `
+                        -SourceSessionId ([string]$lastRelayMeta.ParentSessionId) `
                         -WorkingDir (Get-Location).Path `
                         -SubagentItems $lastRelayMeta.SubItems `
                         -Literals ([string[]]$lastRelayMeta.HandoffLiterals) `
@@ -5120,7 +5187,9 @@ try {
                 Write-Host '[Claude-Local Relay] Anti-ban breather skipped (CLAUDE_RELAY_TEST_FAST=1).'
             }
         }
-        $switchPayload = @{ schema = 1; op = 'relay_switch' }
+        $switchPayload = @{ schema = 1; op = 'relay_switch'; cwd = $workDir }
+        $discoveredSessionId = [string]$sessInfo.SessionId
+        if ($discoveredSessionId) { $switchPayload['session_id'] = $discoveredSessionId }
         if ($Strategy) { $switchPayload['strategy'] = $Strategy }
         if ($ThresholdPct -gt 0) { $switchPayload['threshold_pct'] = $ThresholdPct }
         if ($rateLimited) { $switchPayload['rate_limited'] = $true }
@@ -5288,13 +5357,13 @@ try {
                 [void]$nextArgs.Add('--resume')
                 [void]$nextArgs.Add([string]$forkInfo.SessionId)
                 [void]$nextArgs.Add('--fork-session')
-                if ($shouldAutoContinue -and [bool]$cliSplit.HasPrint) {
+                if ([bool]$cliSplit.HasPrint) {
                     $pFlag = if ($cliSplit.PrintFlag) { [string]$cliSplit.PrintFlag } else { '--print' }
                     [void]$nextArgs.Add($pFlag)
                 }
                 foreach ($pArg in $basePersistentArgs) { [void]$nextArgs.Add($pArg) }
                 foreach ($eArg in $ephemeralExtraArgs) { [void]$nextArgs.Add($eArg) }
-                if ($shouldAutoContinue) {
+                if ($wantPrompt) {
                     $contText = if ($ContinuationPrompt) { $ContinuationPrompt } else { $DefaultContinuationPrompt }
                     if ('--' -notin $nextArgs) { [void]$nextArgs.Add('--') }
                     [void]$nextArgs.Add($contText)
@@ -5318,6 +5387,7 @@ try {
                     -SwitchResp $switchResp `
                     -AppDataDir $appDataDir `
                     -SourceJsonl $crossSrcJsonl `
+                    -SourceSessionId $discoveredSessionId `
                     -WorkingDir (Get-Location).Path `
                     -SubagentItems $subItems `
                     -Literals $handoffLiteralsArr `

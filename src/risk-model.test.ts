@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: risk-model.ts 与 risk-clash-template.ts 导出的风控核验、CLI 安全审计、移动桥与多端口 Mihomo 模板生成器。
+ * [OUTPUT]: 覆盖 RFC1918 校验、IP 脱敏、Mihomo 多口隔离审计、多端口模板验证与双语动态键解析的离线单元测试。
+ * [POS]: 风控与网络模板纯逻辑回归套件；不依赖 Tauri 原生运行时或外部网络。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
 import {expect, test} from 'bun:test';
 import {translate} from './i18n';
 import {encodeQrMatrix, renderQrSvgPath} from './qrcode-svg';
@@ -1168,9 +1174,46 @@ test('buildMultiPortClashYaml clamps port counts, emits TCP-only local listeners
   }
   expect(snippet.yaml).toContain('US-Res-1');
   expect(snippet.yaml).toContain('US-Res-3');
-  const clamped = buildMultiPortClashYaml({count: 9, startPort: 80});
-  expect(clamped.ports).toHaveLength(5);
+  const clamped = buildMultiPortClashYaml({count: 20, startPort: 80});
+  expect(clamped.ports).toHaveLength(12);
   expect(clamped.ports[0]).toBe(7899);
+});
+
+test('buildMultiPortClashYaml supports custom non-contiguous ports, validation, conflict hints, and dual-hop skeleton', () => {
+  const custom = buildMultiPortClashYaml({
+    ports: [7899, 7900, 7915],
+    groupNames: ['US-Res-A', 'US-Res-B', 'US-Res-C'],
+    notes: ['Primary slot', 'Secondary slot', 'Third slot'],
+    includeProxyGroups: true,
+    tunFailClosed: true,
+  });
+  expect(custom.ports).toEqual([7899, 7900, 7915]);
+  expect(custom.conflictPorts).toEqual([7900]);
+  expect(custom.invalidPortRows).toEqual([]);
+  expect(custom.duplicatePorts).toEqual([]);
+  expect(custom.duplicateGroups).toEqual([]);
+  expect(custom.yaml).toContain('keep-alive-idle: 30');
+  expect(custom.yaml).toContain('dialer-proxy:');
+  expect(custom.yaml).toContain('type: fallback');
+  expect(custom.yaml).toContain('DOMAIN-SUFFIX,ant.dev,REJECT-DROP');
+  expect(custom.yaml).toContain('DOMAIN-SUFFIX,stripe.com,REJECT-DROP');
+  expect(custom.yaml).toContain('DOMAIN-SUFFIX,statsigapi.net,REJECT-DROP');
+  expect(custom.yaml).toContain('# Primary slot');
+
+  const dup = buildMultiPortClashYaml({
+    ports: [7899, 7899],
+    groupNames: ['Same-Exit', 'Same-Exit'],
+  });
+  expect(dup.yaml).toBe('');
+  expect(dup.duplicatePorts).toEqual([7899]);
+  expect(dup.duplicateGroups).toEqual(['Same-Exit']);
+
+  const invalid = buildMultiPortClashYaml({
+    ports: [80, 7901],
+    groupNames: ['Exit-A', 'Exit-B'],
+  });
+  expect(invalid.yaml).toBe('');
+  expect(invalid.invalidPortRows).toEqual([0]);
 });
 
 test('getDedicatedListenerPorts and evaluateRiskChecks recognize secondary dedicated multi-port exits', () => {
@@ -1368,4 +1411,33 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
   const ispCheck = checks.find(c => c.id === 'exit_isp_kind')!;
   expect(ispCheck.status).toBe('fail');
   expect(ispCheck.summaryKey).toBe('risk.check.exitIspKind.failBroadcast');
+
+  const multiPortWarnChecks = evaluateRiskChecks(
+    {
+      ...baseLocal,
+      mihomo: {
+        ...baseLocal.mihomo,
+        sub_rules_fake_ip_guarded: true,
+        sub_rules_leak_guarded: false,
+        dns_ipv6_enabled: true,
+        dns_respect_rules_prefer_h3_conflict: true,
+        dedicated_listener_exposed_ports: [7902],
+        dedicated_listener_udp_ports: [7903],
+        shared_listener_target_groups: ['US-Shared-Exit'],
+      },
+    },
+    null,
+    false,
+  );
+  const dnsWarn = multiPortWarnChecks.find(c => c.id === 'mihomo_dns_leak')!;
+  expect(dnsWarn.status).toBe('warn');
+  expect([dnsWarn.summaryKey, ...(dnsWarn.detailKeys ?? [])]).toContain('risk.check.mihomoDnsLeak.ipv6Enabled');
+  expect([dnsWarn.summaryKey, ...(dnsWarn.detailKeys ?? [])]).toContain('risk.check.mihomoDnsLeak.respectRulesPreferH3');
+
+  const kycWarn = multiPortWarnChecks.find(c => c.id === 'kyc_routing_rules')!;
+  expect(kycWarn.status).toBe('warn');
+  expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.incompleteSubRuleGuards');
+  expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.exposedListenerPorts');
+  expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.udpListenerPorts');
+  expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.sharedListenerTargets');
 });

@@ -4,13 +4,17 @@
  * [POS]: 固定链接随软件分享，不接受本机自定义覆盖或外部自动导航；仅在点击检测后发起连通性探测；多端口生成器仅只读复制 YAML，不写入任何磁盘配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {Button, Checkbox, Input} from 'cromma-ui';
+import {Button, Checkbox, Input, Select} from 'cromma-ui';
 import {Refresh, CheckTickCircle, Share01, Server, Settings01, Globe, ShieldCheck} from 'cromma-ui/pika';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
 import {AppDialog} from './dialog';
 import {useI18n, type Locale} from './i18n';
-import {buildMultiPortClashYaml, maskIpAddress} from './risk-model';
+import {maskIpAddress, normalizeProxyEndpoint} from './risk-model';
+import {buildMultiPortClashYaml, DEFAULT_DEDICATED_LISTENER_PORT, isValidBridgePort} from './risk-clash-template';
+import type {IdentityState} from './identity-model';
+import type {SmartRelayConfig} from './smart-relay-model';
+import type {WarmingCard} from './warming-model';
 import {usePreferences} from './settings-model';
 import './env-pages.css';
 
@@ -86,25 +90,78 @@ export function VpsPanel() {
   const aiPrompt = buildAiProxyPrompt(locale);
   const [multiPortOpen, setMultiPortOpen] = useState(false);
   const [multiPortCount, setMultiPortCount] = useState(2);
-  const [multiPortStartInput, setMultiPortStartInput] = useState('7899');
+  const [multiPortStartInput, setMultiPortStartInput] = useState(String(DEFAULT_DEDICATED_LISTENER_PORT));
   const [multiPortTunFailClosed, setMultiPortTunFailClosed] = useState(true);
-  const [multiPortGroups, setMultiPortGroups] = useState<string[]>([
-    'Claude-Exit-1',
-    'Claude-Exit-2',
-    'Claude-Exit-3',
-    'Claude-Exit-4',
-    'Claude-Exit-5',
-  ]);
-  const multiPortSnippet = useMemo(
-    () =>
-      buildMultiPortClashYaml({
-        count: multiPortCount,
-        startPort: Number(multiPortStartInput),
-        groupNames: multiPortGroups,
-        tunFailClosed: multiPortTunFailClosed,
-      }),
-    [multiPortCount, multiPortStartInput, multiPortGroups, multiPortTunFailClosed],
-  );
+  const [includeProxyGroups, setIncludeProxyGroups] = useState(false);
+  const [rows, setRows] = useState<Array<{port?: string; group?: string; note?: string}>>([]);
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState<{key: string; count?: number; total?: number} | null>(null);
+  const start = Number(multiPortStartInput);
+  const startIsValid = isValidBridgePort(start) && start + multiPortCount - 1 <= 65535;
+  const defaultPorts = Array.from({length: multiPortCount}, (_, i) => startIsValid ? String(start + i) : '');
+  const multiPortSnippet = buildMultiPortClashYaml({
+    ports: defaultPorts.map((port, index) => Number(rows[index]?.port ?? port)),
+    groupNames: defaultPorts.map((_, index) => rows[index]?.group ?? ''),
+    notes: defaultPorts.map((_, index) => rows[index]?.note ?? ''),
+    tunFailClosed: multiPortTunFailClosed,
+    includeProxyGroups,
+  });
+
+  function changeRow(index: number, patch: Partial<(typeof rows)[number]>) {
+    setRows(previous => {
+      const next = [...previous];
+      next[index] = {...next[index], ...patch};
+      return next;
+    });
+  }
+
+  async function importBoundPorts() {
+    if (importing) return;
+    setImporting(true);
+    setImportMessage(null);
+    try {
+      const [identities, relay] = await Promise.all([
+        invoke<IdentityState>('identities_read'),
+        invoke<{config: SmartRelayConfig}>('identities_orchestrator_state').catch(() => null),
+      ]);
+      const ports = new Map<number, Set<string>>();
+      function add(port: number | undefined, note: string) {
+        if (port === undefined || !isValidBridgePort(port)) return;
+        const notes = ports.get(port) ?? new Set<string>();
+        if (note.trim()) notes.add(note.trim());
+        ports.set(port, notes);
+      }
+      for (const record of identities.records) {
+        if (!identities.browser.bound_ids.includes(record.id)) continue;
+        const browser = identities.slot_browser_proxies?.[record.id]?.proxy;
+        const route = normalizeProxyEndpoint(browser || relay?.config?.slotProxies?.[record.id]);
+        const port = route?.hostPort.match(/^127\.0\.0\.1:(\d+)$/)?.[1];
+        add(port ? Number(port) : undefined, privacyMask ? '' : record.name);
+      }
+      for (const card of (identities.warming_cards ?? []) as Array<WarmingCard & {proxy_local_port?: number}>) {
+        add(card.proxy_local_port, privacyMask ? '' : (card.note || card.name));
+      }
+      if (!ports.size) {
+        setImportMessage({key: 'network.multiPortImportEmpty'});
+        return;
+      }
+      const imported = [...ports].sort(([a], [b]) => a - b).slice(0, 12).map(([port, notes]) => ({
+        port: String(port),
+        note: [...notes].join(' / ').slice(0, 96),
+      }));
+      if (imported.length === 1) {
+        const port = Number(imported[0].port);
+        imported.push({port: String(port === 65535 ? port - 1 : port + 1), note: ''});
+      }
+      setRows(imported);
+      setMultiPortCount(imported.length);
+      setImportMessage({key: 'network.multiPortImported', count: Math.min(12, ports.size), total: ports.size});
+    } catch {
+      setImportMessage({key: 'network.multiPortImportFailed'});
+    } finally {
+      setImporting(false);
+    }
+  }
 
   async function copyText(id: string, value: string) {
     if (copyingId) return;
@@ -390,7 +447,7 @@ export function VpsPanel() {
               variant="primary"
               size="small"
               data-copy-multiport-yaml
-              disabled={copyingId !== ''}
+              disabled={copyingId !== '' || !multiPortSnippet.yaml}
               leftIcon={copiedId === 'multiport-yaml' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
               onClick={() => void copyText('multiport-yaml', multiPortSnippet.yaml)}
             >
@@ -403,19 +460,12 @@ export function VpsPanel() {
           <div className="network-multiport-controls">
             <div className="network-multiport-field">
               <span>{t('network.multiPortCountLabel')}</span>
-              <div className="network-multiport-count-row" role="group" aria-label={t('network.multiPortCountLabel')}>
-                {[2, 3, 4, 5].map(countOption => (
-                  <Button
-                    key={countOption}
-                    size="small"
-                    variant={multiPortCount === countOption ? 'primary' : 'secondary'}
-                    data-multiport-count={countOption}
-                    onClick={() => setMultiPortCount(countOption)}
-                  >
-                    {countOption}
-                  </Button>
-                ))}
-              </div>
+              <Select
+                aria-label={t('network.multiPortCountLabel')}
+                value={String(multiPortCount)}
+                items={Array.from({length: 11}, (_, index) => String(index + 2)).map(value => ({value, label: value}))}
+                onValueChange={value => { if (value) setMultiPortCount(Number(value)); }}
+              />
             </div>
             <label className="network-multiport-field" htmlFor="multiport-start-port">
               <span>{t('network.multiPortStartLabel')}</span>
@@ -423,32 +473,52 @@ export function VpsPanel() {
                 id="multiport-start-port"
                 type="number"
                 min={1024}
-                max={65530}
+                max={65536 - multiPortCount}
                 value={multiPortStartInput}
-                onChange={e => setMultiPortStartInput(e.currentTarget.value)}
+                onChange={e => {
+                  setMultiPortStartInput(e.currentTarget.value);
+                  setRows(previous => previous.map(row => row && ({...row, port: undefined})));
+                }}
               />
             </label>
           </div>
+          <div className="network-multiport-import">
+            <Button variant="secondary" size="small" loading={importing} disabled={importing} onClick={() => void importBoundPorts()}>
+              {t('network.multiPortImport')}
+            </Button>
+            {importMessage && <small role="status">{t(importMessage.key, {count: importMessage.count ?? 0, total: importMessage.total ?? 0})}</small>}
+          </div>
           <div className="network-multiport-groups">
-            {multiPortSnippet.ports.map((port, idx) => (
-              <label key={port} className="network-multiport-group-row" htmlFor={`multiport-group-${idx}`}>
-                <code>127.0.0.1:{port}</code>
-                <Input
-                  id={`multiport-group-${idx}`}
-                  value={multiPortGroups[idx] ?? `Claude-Exit-${idx + 1}`}
-                  placeholder={`Claude-Exit-${idx + 1}`}
-                  onChange={e => {
-                    const nextVal = e.currentTarget.value;
-                    setMultiPortGroups(prev => {
-                      const next = [...prev];
-                      next[idx] = nextVal;
-                      return next;
-                    });
-                  }}
-                />
-              </label>
+            {defaultPorts.map((port, index) => (
+              <div key={index} className="network-multiport-group-row">
+                <label className="network-multiport-field">
+                  <span>{t('network.multiPortPortLabel')}</span>
+                  <Input type="number" min={1024} max={65535} aria-invalid={multiPortSnippet.invalidPortRows.includes(index)}
+                    value={rows[index]?.port ?? port}
+                    onChange={e => changeRow(index, {port: e.currentTarget.value})} />
+                </label>
+                <label className="network-multiport-field">
+                  <span>{t('network.multiPortGroupLabel')}</span>
+                  <Input value={rows[index]?.group ?? ''} placeholder={'Claude-Exit-' + (index + 1)}
+                    onChange={e => changeRow(index, {group: e.currentTarget.value})} />
+                </label>
+                <label className="network-multiport-field">
+                  <span>{t('network.multiPortNoteLabel')}</span>
+                  <Input value={rows[index]?.note ?? ''} maxLength={96}
+                    onChange={e => changeRow(index, {note: e.currentTarget.value})} />
+                </label>
+              </div>
             ))}
           </div>
+          {multiPortSnippet.invalidPortRows.length > 0 && <p role="alert" className="system-hint">{t('network.multiPortInvalidPort')}</p>}
+          {multiPortSnippet.duplicatePorts.length > 0 && <p role="alert" className="system-hint">{t('network.multiPortDuplicatePort', {ports: multiPortSnippet.duplicatePorts.join(', ')})}</p>}
+          {multiPortSnippet.duplicateGroups.length > 0 && <p role="alert" className="system-hint">{t('network.multiPortDuplicateGroup', {groups: multiPortSnippet.duplicateGroups.join(', ')})}</p>}
+          {multiPortSnippet.conflictPorts.length > 0 && <p role="status" className="system-hint">{t('network.multiPortCommonPort', {ports: multiPortSnippet.conflictPorts.map(port => ':' + port).join(', ')})}</p>}
+          <label className="browser-toggle">
+            <Checkbox checked={includeProxyGroups} onCheckedChange={value => setIncludeProxyGroups(value === true)} />
+            {t('network.multiPortIncludeGroups')}
+          </label>
+          {includeProxyGroups && <p className="system-hint">{t('network.multiPortReplacePlaceholders')}</p>}
           <label className="browser-toggle" data-multiport-tun-fail-closed>
             <Checkbox
               checked={multiPortTunFailClosed}
@@ -457,9 +527,9 @@ export function VpsPanel() {
             {t('network.multiPortTunFailClosedLabel')}
           </label>
           <p className="system-hint">{t('network.multiPortReadonlyNote')}</p>
-          <pre className="network-multiport-yaml" data-multiport-yaml-preview>
-            {multiPortSnippet.yaml}
-          </pre>
+          {multiPortSnippet.yaml && (
+            <pre className="network-multiport-yaml" data-multiport-yaml-preview>{multiPortSnippet.yaml}</pre>
+          )}
         </div>
       </AppDialog>
     </section>

@@ -1,5 +1,5 @@
 # [INPUT]: Fictional statusLine payloads, smart_relay_v1.json fixtures, temporary ledgers and bounded Rust subprocess fixtures.
-# [OUTPUT]: Percentage-input validation, independent window persistence, SmartRelay statusLine hints, 80/85 threshold filter checks, and inferred-reset/bridge regressions.
+# [OUTPUT]: UTF-8 statusLine decoding, percentage-input validation, independent window persistence, SmartRelay statusLine hints, 80/85 threshold filter checks, and inferred-reset/bridge regressions.
 # [POS]: Synthetic quota tests; never open real Claude settings, account data or processes.
 # [PROTOCOL]: Keep scripts/CLAUDE.md aligned with the tested input and writer boundaries.
 """Synthetic ledger tests; never open the real Claude home or application data."""
@@ -24,6 +24,24 @@ spec.loader.exec_module(quota)
 
 
 class LocalQuotaTests(unittest.TestCase):
+    def test_statusline_decodes_utf8_even_with_legacy_text_encoding(self):
+        payload = {"model": {"display_name": "中文模型"}, "context_window": {"used_percentage": 23}}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with io.TextIOWrapper(io.BytesIO(raw), encoding="cp1252") as stdin, \
+                    patch.dict(os.environ, {
+                        "USERPROFILE": str(root / "home"),
+                        "APPDATA": str(root / "appdata"),
+                        "CLAUDE_CONFIG_DIR": str(root / "isolated-relay"),
+                    }, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", stdin), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                quota.handle_statusline()
+            self.assertIn("中文模型", stdout.getvalue())
+            self.assertIn("Ctx 23%", stdout.getvalue())
+
     def test_statusline_validates_percentage_without_poisoning_other_window(self):
         cases = [(value, None) for value in [1_800_000_000, float('nan'), float('inf'), -1, True, 'invalid']]
         cases += [(100.7, 100), (0, 0)]

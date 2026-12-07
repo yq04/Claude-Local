@@ -360,6 +360,7 @@ fn main() {
             browser::browser_open_usage,
             browser::kill_switch::browser_kill_switch_state,
             browser::kill_switch::browser_kill_switch_dismiss,
+            browser::kill_switch::browser_kill_switch_acknowledge_purity,
             browser::kill_switch::browser_kill_switch_set_enabled,
             network_links::network_diagnose_domains,
             risk_check::risk_inspect_local_env,

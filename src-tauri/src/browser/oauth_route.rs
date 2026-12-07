@@ -234,7 +234,7 @@ fn launch_authorization_locked(
         super::launch::wait_scope_launch_ready(&target.profile, &mut child)?;
         state.record_launched_config(&target.scope, &target.slot, &desired);
     }
-    super::kill_switch::on_managed_browser_spawned(app, true);
+    super::kill_switch::on_managed_browser_spawned(app, &target.slot, true);
     std::thread::spawn(move || {
         let _ = child.wait();
     });

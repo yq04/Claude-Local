@@ -1,3 +1,8 @@
+/**
+ * [INPUT]: Synthetic account snapshots, proxy preferences and persisted relay configuration.
+ * [OUTPUT]: Smart Relay ranking, trigger, proxy and configuration regressions.
+ * [POS]: Offline tests for smart-relay-model.ts.
+ */
 import {expect, test} from 'bun:test';
 import {summarizeCleanroomPipelineStages, type Progress} from './cleaner-activity';
 import {evaluateQuota} from './identity-quota';
@@ -672,6 +677,37 @@ test('validateSlotHttpProxy enforces strict http://host:port and rejects socks5:
   }
 });
 
+test('reset_harvest ranks finite grants ahead of earlier weekly resets and prioritizes the 72h boundary', () => {
+  const grant = (id: string, index: number, endsAt?: number): RelayAccountInput => {
+    const account = makeAccount(id, index, 10, 20, 3, 1);
+    return {
+      ...account,
+      summary: {
+        ...account.summary,
+        manual_resets_remaining: 1,
+        manual_resets_grant_ends_at: endsAt,
+      },
+    };
+  };
+  const cutoff = NOW + 72 * HOUR;
+  const evaluation = evaluateSmartRelay(
+    [
+      makeAccount('current', 0, 100, 20, 3, 4, true),
+      grant('open-ended-card', 1),
+      grant('finite-after-cutoff', 2, cutoff + 1),
+      grant('finite-at-cutoff', 3, cutoff),
+    ],
+    {...defaultSmartRelayConfig, enabled: true, strategy: 'reset_harvest'},
+    NOW,
+  );
+
+  expect(evaluation.candidates.filter(c => !c.isCurrent).map(c => c.id)).toEqual([
+    'finite-at-cutoff', 'finite-after-cutoff', 'open-ended-card',
+  ]);
+  expect(evaluation.recommended?.id).toBe('finite-at-cutoff');
+  expect(evaluation.relayTriggerKind).toBe('current_spent');
+});
+
 test('reset_harvest strategy prioritizes positive reset cards by earliest deadline, urgency, and smart fallback', () => {
   const accounts: RelayAccountInput[] = [
     makeAccount('current', 0, 99, 50, 2, 4, true),
@@ -808,7 +844,7 @@ test('awaitingManualReset demotes >=98% 7d accounts with Reset Cards out of auto
   expect(saved100.reasonParams).toEqual({count: 1});
 
   expect(evalAwaiting.shouldRelayNow).toBe(true);
-  expect(evalAwaiting.relayTriggerKind).toBe('current_spent');
+  expect(evalAwaiting.relayTriggerKind).toBe('awaiting_manual_reset');
   expect(evalAwaiting.recommended?.id).toBe('ready-backup');
   expect(evalAwaiting.awaitingResetCandidates.map(c => c.id)).toEqual([
     'current-awaiting-98',

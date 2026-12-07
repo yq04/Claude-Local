@@ -1,5 +1,5 @@
 // [INPUT]: 原生机器快照、独立浏览器配置、LaunchPurpose/LaunchOptions 与实际引擎版本。
-// [OUTPUT]: 含有效国家的机器快照、Windows NT 版本至标准三段式 UA-CH `UniversalApiContract` 映射（`windows_ua_platform_version`）、Windows 官方 Chrome 148 Stable 构建号映射（`effective_brand_version`）、持久化非零种子补全、默认真实设备指纹兼容（`native_graphics: true`，`--disable-spoofing=font,audio,gpu,canvas,clientrects` 避免反爬测谎陷阱；显式关闭时保留 `GPU/Audio/Font` 兼容并按槽位种子隔离 `Canvas/ClientRects`）、移除无效 `--fingerprint-screen-*` 死开关与 `--test-type`、按显式代理/TUN 分域的 Chromium 148 启动参数与 `effective_network_flags` 快照源、磁盘 `quota-bridge` 确定性短 SHA-256 修订摘要（`current_quota_bridge_revision`）、适配双跳代理握手的出口国家门禁（连接 `3000ms` / 单源 `4000ms` / 总预算 `6500ms`，受限主机强绑定代理 fail-closed）及阻塞探针桥接。
+// [OUTPUT]: 含有效国家的机器快照、Windows NT 版本至标准三段式 UA-CH `UniversalApiContract` 映射（`windows_ua_platform_version`）、Windows 官方 Chrome 148 Stable 构建号映射（`effective_brand_version`）、持久化非零种子补全、单槽位出口 IP 纯净度风险放行字段（`acknowledged_purity_ip`，仅精确匹配已确认 IP 且不豁免受限区/跨国/TUN/ASN 漂移）、默认真实设备指纹兼容（`native_graphics: true`，`--disable-spoofing=font,audio,gpu,canvas,clientrects` 避免反爬测谎陷阱；显式关闭时保留 `GPU/Audio/Font` 兼容并按槽位种子隔离 `Canvas/ClientRects`）、移除无效 `--fingerprint-screen-*` 死开关与 `--test-type`、按显式代理/TUN 分域的 Chromium 148 启动参数与 `effective_network_flags` 快照源、磁盘 `quota-bridge` 确定性短 SHA-256 修订摘要（`current_quota_bridge_revision`）、适配双跳代理握手的出口国家门禁（连接 `3000ms` / 单源 `4000ms` / 总预算 `6500ms`，受限主机强绑定代理 fail-closed）及阻塞探针桥接。
 // [POS]: 浏览器配置真相源；路径来自宿主，输入不能变成额外命令参数。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #[cfg(target_os = "linux")]
@@ -47,6 +47,8 @@ pub struct Config {
     pub language: String,
     pub timezone: String,
     pub native_graphics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_purity_ip: Option<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -57,8 +59,33 @@ impl Default for Config {
             language: "en-US".into(),
             timezone: "America/New_York".into(),
             native_graphics: true,
+            acknowledged_purity_ip: None,
         }
     }
+}
+
+pub fn normalize_acknowledged_purity_ip(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = trimmed
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "已放行的出口 IP 格式无效。".to_string())?;
+    Ok(Some(parsed.to_string()))
+}
+
+pub fn ip_matches_acknowledged(acknowledged: Option<&str>, observed_ip: &str) -> bool {
+    let Some(ack) = acknowledged
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    else {
+        return false;
+    };
+    observed_ip
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|obs| obs == ack)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +282,7 @@ impl Config {
             return Err("指纹种子必须是 1–4294967295 的整数。".into());
         }
         proxy(&self.proxy)?;
+        normalize_acknowledged_purity_ip(self.acknowledged_purity_ip.as_deref())?;
         if ![
             "en-US", "en-CA", "en-GB", "en-SG", "en-AU", "en", "zh-Hans", "zh-Hant", "fr", "de",
             "es", "it", "ja", "ko",
@@ -287,6 +315,35 @@ pub fn proxy(value: &str) -> Result<Option<reqwest::Url>, String> {
     }
     Ok(Some(url))
 }
+/// Mixed HTTP/SOCKS listeners share an endpoint only for the same credentials.
+pub(crate) fn loopback_proxy_group_key(normalized: &str) -> Option<(String, bool)> {
+    let url = reqwest::Url::parse(normalized).ok()?;
+    let socks = matches!(url.scheme(), "socks5" | "socks5h");
+    if !socks && url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let mut key = format!("loopback:{port}");
+    if !url.username().is_empty() || url.password().is_some() {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(url.username().as_bytes());
+        digest.update(&[0]);
+        digest.update(url.password().unwrap_or("").as_bytes());
+        key.push(':');
+        for byte in &digest.finish().as_ref()[..12] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut key, "{byte:02x}");
+        }
+    }
+    Some((key, socks))
+}
+
 // URL 会将 http:80 / https:443 归一化为 port() == None；原始 authority 仍须显式携带数字端口。
 fn url_has_explicit_port(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {

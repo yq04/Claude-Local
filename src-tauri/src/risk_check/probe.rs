@@ -4,9 +4,9 @@
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{
     is_valid_rfc1918_lan_ipv4, BrowserDnsGuard, ConsistencyProbeReport, DnsResolverExitResult,
-    SlotExitPurityAudit, TraceEndpointResult,
+    ExitClusterWarning, SlotExitPurityAudit, TraceEndpointResult,
 };
-use std::net::{IpAddr, Ipv4Addr};
+use std::{collections::{BTreeMap, BTreeSet}, net::{IpAddr, Ipv4Addr}};
 use std::time::{Duration, Instant};
 
 const TRACE_BODY_LIMIT: usize = 4096;
@@ -243,7 +243,7 @@ fn proxy_port_only(proxy: &str) -> Option<u16> {
 }
 
 pub(crate) fn build_slot_purity_audit_from_exit(
-    slot_label: String,
+    slot_labels: Vec<String>,
     source: String,
     proxy_port: Option<u16>,
     exit: crate::browser::network::Exit,
@@ -258,7 +258,8 @@ pub(crate) fn build_slot_purity_audit_from_exit(
             }
         });
     SlotExitPurityAudit {
-        slot_label,
+        slot_label: slot_labels.join(" / "),
+        slot_labels,
         source,
         proxy_port,
         ok: true,
@@ -276,53 +277,86 @@ pub(crate) fn build_slot_purity_audit_from_exit(
     }
 }
 
-pub(crate) async fn probe_slot_proxies_batch(
-    targets: Vec<(String, String, String)>,
-) -> Vec<SlotExitPurityAudit> {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    // Group distinct targets by normalized proxy endpoint to avoid duplicate network hits.
-    let mut grouped: BTreeMap<String, (Vec<String>, Vec<String>, String)> = BTreeMap::new();
+fn batch_probe_group_key(raw_proxy: &str) -> (String, bool) {
+    let normalized = crate::browser::config::normalize_reqwest_proxy(raw_proxy);
+    crate::browser::config::loopback_proxy_group_key(&normalized)
+        .unwrap_or((normalized, false))
+}
+
+#[derive(Default)]
+struct ProxyProbeGroup {
+    labels: BTreeSet<String>,
+    sources: BTreeSet<String>,
+    socks: Option<String>,
+    other: Option<String>,
+    http: Option<String>,
+}
+
+fn group_slot_probes(targets: Vec<(String, String, String)>) -> BTreeMap<String, ProxyProbeGroup> {
+    let mut groups = BTreeMap::<String, ProxyProbeGroup>::new();
     for (label, source, raw_proxy) in targets {
         let trimmed = raw_proxy.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let key = crate::browser::config::normalize_reqwest_proxy(trimmed);
-        if key.is_empty() {
-            continue;
-        }
-        let entry = grouped
-            .entry(key)
-            .or_insert_with(|| (Vec::new(), Vec::new(), trimmed.to_string()));
-        if !entry.0.contains(&label) {
-            entry.0.push(label);
-        }
-        if !entry.1.contains(&source) {
-            entry.1.push(source);
+        let (key, prefers_socks) = batch_probe_group_key(trimmed);
+        let entry = groups.entry(key).or_default();
+        entry.labels.insert(label);
+        entry.sources.insert(source);
+        if prefers_socks {
+            entry.socks.get_or_insert_with(|| trimmed.to_string());
+        } else {
+            entry.other.get_or_insert_with(|| trimmed.to_string());
+            if trimmed.to_ascii_lowercase().starts_with("http://") {
+                entry.http.get_or_insert_with(|| trimmed.to_string());
+            }
         }
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    groups
+}
+
+async fn probe_group_with<Fut>(
+    group: &ProxyProbeGroup,
+    probe: impl Fn(String) -> Fut,
+) -> Result<crate::browser::network::Exit, String>
+where
+    Fut: std::future::Future<Output = Result<crate::browser::network::Exit, String>>,
+{
+    let primary = group.socks.as_ref().or(group.other.as_ref())
+        .ok_or_else(|| "invalid_proxy".to_string())?;
+    let first = probe(primary.clone()).await;
+    if first.is_err() && group.socks.is_some() {
+        if let Some(http) = &group.http {
+            return probe(http.clone()).await;
+        }
+    }
+    first
+}
+
+pub(crate) async fn probe_slot_proxies_batch(
+    targets: Vec<(String, String, String)>,
+) -> (Vec<SlotExitPurityAudit>, usize) {
+    const MAX_PROXY_GROUPS: usize = 32;
+    let grouped = group_slot_probes(targets);
+    let omitted = grouped.len().saturating_sub(MAX_PROXY_GROUPS);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     let mut handles = Vec::new();
-    for (_key, (labels, sources, proxy_url)) in grouped.into_iter().take(16) {
+    for group in grouped.into_values().take(MAX_PROXY_GROUPS) {
         let permit_sem = sem.clone();
         handles.push(tauri::async_runtime::spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok();
-            let port = proxy_port_only(&proxy_url);
-            let slot_label = labels.join(" / ");
-            let source = sources.join("+");
-            match tokio::time::timeout(
-                Duration::from_secs(7),
-                crate::browser::network::probe(&proxy_url),
-            )
-            .await
-            {
-                Ok(Ok(exit)) => build_slot_purity_audit_from_exit(slot_label, source, port, exit),
-                Ok(Err(err)) => SlotExitPurityAudit {
-                    slot_label,
+            let port = group.socks.as_deref().or(group.other.as_deref()).and_then(proxy_port_only);
+            let result = probe_group_with(&group, |proxy| async move {
+                tokio::time::timeout(Duration::from_secs(10), crate::browser::network::probe(&proxy))
+                    .await.map_err(|_| "timeout".to_string())?
+            }).await;
+            let labels: Vec<_> = group.labels.into_iter().collect();
+            let source = group.sources.into_iter().collect::<Vec<_>>().join("+");
+            match result {
+                Ok(exit) => build_slot_purity_audit_from_exit(labels, source, port, exit),
+                Err(err) => SlotExitPurityAudit {
+                    slot_label: labels.join(" / "),
+                    slot_labels: labels,
                     source,
                     proxy_port: port,
                     ok: false,
@@ -338,23 +372,6 @@ pub(crate) async fn probe_slot_proxies_batch(
                     purity_risk: None,
                     error: Some(err),
                 },
-                Err(_) => SlotExitPurityAudit {
-                    slot_label,
-                    source,
-                    proxy_port: port,
-                    ok: false,
-                    ip: None,
-                    country: None,
-                    city: None,
-                    asn: None,
-                    isp: None,
-                    rir: None,
-                    is_residential: None,
-                    is_broadcast: None,
-                    subnet_proxy_count: None,
-                    purity_risk: None,
-                    error: Some("timeout".into()),
-                },
             }
         }));
     }
@@ -365,7 +382,70 @@ pub(crate) async fn probe_slot_proxies_batch(
         }
     }
     results.sort_by_key(|item| (item.proxy_port.unwrap_or(u16::MAX), item.slot_label.clone()));
-    results
+    (results, omitted)
+}
+
+fn public_exit_ip(raw: &str) -> Option<IpAddr> {
+    let ip = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let is_public = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !v4.is_private() && !v4.is_link_local() && !v4.is_documentation()
+                && !matches!((a,b,c), (0 | 127 | 224..=255, _, _) | (100,64..=127,_) |
+                    (192,0,0 | 2) | (192,88,99) | (198,18 | 19,_,))
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            segments[0] & 0xe000 == 0x2000
+                && !matches!((segments[0], segments[1]), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002 | 0x3fff, _))
+        }
+    };
+    is_public.then_some(ip)
+}
+
+pub(crate) fn exit_cluster_warnings(items: &[SlotExitPurityAudit]) -> Vec<ExitClusterWarning> {
+    let mut ips: BTreeMap<IpAddr, Vec<&SlotExitPurityAudit>> = BTreeMap::new();
+    let mut subnets: BTreeMap<Ipv4Addr, BTreeSet<IpAddr>> = BTreeMap::new();
+    for item in items.iter().filter(|a| a.ok) {
+        if let Some(ip) = item.ip.as_deref().and_then(public_exit_ip) {
+            ips.entry(ip).or_default().push(item);
+            if let IpAddr::V4(v4) = ip {
+                let [a,b,c,_] = v4.octets();
+                subnets.entry(Ipv4Addr::new(a,b,c,0)).or_default().insert(ip);
+            }
+        }
+    }
+    let warning = |kind: &str, value: String, items: Vec<&SlotExitPurityAudit>| {
+        let mut labels = BTreeSet::new();
+        let mut asns = BTreeSet::new();
+        for item in items {
+            if item.slot_labels.is_empty() {
+                labels.insert(item.slot_label.clone());
+            }
+            labels.extend(item.slot_labels.iter().cloned());
+            if let Some(asn) = crate::browser::network::parse_asn_number(item.asn.as_deref())
+                .or_else(|| crate::browser::network::parse_asn_number(item.isp.as_deref()))
+            {
+                asns.insert(format!("AS{asn}"));
+            }
+        }
+        ExitClusterWarning { kind: kind.into(), value, asns: asns.into_iter().collect(), slot_labels: labels.into_iter().collect() }
+    };
+    let mut warnings = Vec::new();
+    for (ip, rows) in &ips {
+        // A browser + CLI probe grouped at one listener can represent the same account.
+        let multiple_slots = rows.iter().any(|row| ["browser", "relay"].iter().any(|prefix| {
+            row.slot_labels.iter().filter(|label| label.starts_with(prefix)).take(2).count() > 1
+        }));
+        if rows.len() > 1 || multiple_slots {
+            warnings.push(warning("same_ip", ip.to_string(), rows.clone()));
+        }
+    }
+    for (subnet, members) in subnets.into_iter().filter(|(_, members)| members.len() > 1) {
+        let rows = members.iter().flat_map(|ip| ips[ip].iter().copied()).collect();
+        warnings.push(warning("same_subnet24", format!("{subnet}/24"), rows));
+    }
+    warnings
 }
 
 pub fn parse_browser_dns_guard(
@@ -588,6 +668,8 @@ pub(crate) async fn probe_consistency_urls(
                 unlisted_same_country: None,
                 dns_resolver: None,
                 slot_audits: Vec::new(),
+                exit_clusters: Vec::new(),
+                slot_audit_omitted: 0,
             };
         }
     };
@@ -729,5 +811,26 @@ pub(crate) async fn probe_consistency_urls(
         unlisted_same_country,
         dns_resolver,
         slot_audits: Vec::new(),
+        exit_clusters: Vec::new(),
+        slot_audit_omitted: 0,
+    }
+}
+
+#[cfg(test)]
+mod probe_batch_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_mixed_port_dedupes_socks5_and_http_onto_one_probe_preferring_socks5() {
+        let (k_socks, p_socks) = batch_probe_group_key("socks5://127.0.0.1:7899");
+        let (k_http, p_http) = batch_probe_group_key("http://127.0.0.1:7899");
+        let (k_localhost, _) = batch_probe_group_key("http://localhost:7899");
+        let (k_other, _) = batch_probe_group_key("socks5://127.0.0.1:7901");
+        assert_eq!(k_socks, "loopback:7899");
+        assert_eq!(k_http, "loopback:7899");
+        assert_eq!(k_localhost, "loopback:7899");
+        assert_eq!(k_other, "loopback:7901");
+        assert!(p_socks);
+        assert!(!p_http);
     }
 }

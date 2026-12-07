@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Local identity records, passive/online quota snapshots (including Reset Card grants), current timestamp, browser localStorage, and native orchestrator view (`cli_default_proxy`, handoff checkpoints).
- * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
+ * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock, finite and soon-expiring Reset Card priority, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
  * [POS]: Pure frontend multi-account rotation & smart relay model; default OFF, never terminates running claude.exe or bypasses vault isolation.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -12,7 +12,8 @@ export type RelayStrategy = 'smart' | 'reset_harvest' | 'pace' | 'least_used' | 
 export type RelayRateLimitMode = 'keep_position' | 'sink_to_end';
 export type RelayAffinityMode = 'auto' | 'session' | 'manual';
 export type RelaySpentThreshold = 80 | 85 | 90 | 95 | 98 | 100;
-export type RelayMaxSameExitConcurrency = 1 | 2 | 3 | 4 | 5;
+export const RELAY_MAX_SAME_EXIT_CONCURRENCIES = [1, 2, 3, 4, 5] as const;
+export type RelayMaxSameExitConcurrency = (typeof RELAY_MAX_SAME_EXIT_CONCURRENCIES)[number];
 export const RELAY_CLI_MODELS = [
   '',
   'claude-opus-5-5',
@@ -1232,7 +1233,7 @@ export type RelayEvaluation = {
   preferredCandidate: RelayCandidate | null;
   awaitingResetCandidates: RelayCandidate[];
   shouldRelayNow: boolean;
-  relayTriggerKind: 'preferred_recovered' | 'current_spent' | 'better_candidate' | null;
+  relayTriggerKind: 'preferred_recovered' | 'current_spent' | 'awaiting_manual_reset' | 'better_candidate' | null;
 };
 
 export interface RelayPoolSummary {
@@ -1782,6 +1783,12 @@ export function evaluateSmartRelay(
         if (!aHasReset && !bHasReset) {
           return compareSmartTier0(a, b);
         }
+        const aFinite = a.earliestResetGrantEndsAt !== null;
+        const bFinite = b.earliestResetGrantEndsAt !== null;
+        if (aFinite !== bFinite) return aFinite ? -1 : 1;
+        const aExpiring = hasExpiringGrant72h(a);
+        const bExpiring = hasExpiringGrant72h(b);
+        if (aExpiring !== bExpiring) return aExpiring ? -1 : 1;
         const deadlineCmp = compareHourBucket(
           a.earliestResetGrantEndsAt ?? a.r7,
           b.earliestResetGrantEndsAt ?? b.r7,
@@ -1878,7 +1885,7 @@ export function evaluateSmartRelay(
   if (currentSpentOrMissing) {
     if (spentTarget) {
       recommended = spentTarget;
-      relayTriggerKind = 'current_spent';
+      relayTriggerKind = currentCandidate?.awaitingManualReset ? 'awaiting_manual_reset' : 'current_spent';
       shouldRelayNow = config.affinityMode !== 'manual' && Boolean(recommended && !recommended.isCurrent);
     }
   } else if (preferredReadyToReturn && preferredCandidate) {

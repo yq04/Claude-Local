@@ -1,5 +1,5 @@
 # [INPUT]: scripts/claude-relay.ps1, scripts/claude-subagent.ps1, and temporary mock claude/claude-local shims.
-# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up & forced_stop via quota_ledger.json watcher), continued-in background session resume, 1200-char progress digest, proxy preflight, and subagent 429 failover regressions.
+# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up & forced_stop via quota_ledger.json watcher), continued-in background session resume, 1200-char progress digest, proxy preflight, worker gating, scoped handoff validation, TUN proxy clearing, and subagent 429 replay guards.
 # [POS]: Offline orchestrator script tests; never runs real claude.exe, modifies %APPDATA%, or stops live processes.
 # [PROTOCOL]: Update scripts/CLAUDE.md when adding or altering orchestrator wrapper flags or protocol fields.
 """Synthetic end-to-end tests for claude-relay.ps1 and claude-subagent.ps1."""
@@ -416,30 +416,8 @@ elif mode == "claude":
                     patch_call(**updates)
 
     sleep_ms = int(run_spec.get("sleep_after_hook_ms") or 0)
-    ext_worker_proc = None
-    ext_worker_ms = int(run_spec.get("spawn_ext_worker_ms") or 0)
-    if ext_worker_ms > 0:
-        import shutil as _shutil
-        sh_bin = _shutil.which("pwsh") or _shutil.which("powershell.exe")
-        if sh_bin:
-            ext_worker_proc = subprocess.Popen(
-                [sh_bin, "-NoProfile", "-Command", f"Start-Sleep -Milliseconds {ext_worker_ms} # external worker"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-    try:
-        if sleep_ms > 0:
-            time.sleep(sleep_ms / 1000.0)
-    finally:
-        if ext_worker_proc is not None:
-            try:
-                ext_worker_proc.wait(timeout=10)
-            except Exception:
-                try:
-                    ext_worker_proc.kill()
-                except Exception:
-                    pass
+    if sleep_ms > 0:
+        time.sleep(sleep_ms / 1000.0)
 
     if run_spec.get("capture_ephemeral_after_sleep") and "--settings" in args:
         s_idx = args.index("--settings")
@@ -475,8 +453,9 @@ elif mode == "claude":
 
 
 def _mock_env(home: Path, local_cmd: Path, claude_cmd: Path, **extra: str) -> dict[str, str]:
+    proxy_keys = {"http_proxy", "https_proxy", "all_proxy", "grpc_proxy", "no_proxy"}
     base = {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if key.lower() not in proxy_keys},
         "USERPROFILE": str(home),
         "APPDATA": str(home / "AppData" / "Roaming"),
         "CLAUDE_LOCAL_EXE": str(local_cmd),
@@ -508,6 +487,30 @@ def _run_ps(
         encoding="utf-8",
         timeout=45,
     )
+
+
+def _run_relay_with_external_worker(
+    ps_exe: str, root: Path, args: list[str], env: dict[str, str], cwd: Path
+) -> subprocess.CompletedProcess:
+    """Inject a descendant snapshot in the test shell, including when CIM is unavailable."""
+    harness = root / "worker-snapshot.ps1"
+    harness.write_text(r"""
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_Process' -and $RootPid -gt 0) {
+        [pscustomobject]@{
+            ProcessId = $RootPid + 1
+            ParentProcessId = $RootPid
+            Name = 'pwsh.exe'
+            CommandLine = 'pwsh -NoProfile -Command Start-Sleep # external worker'
+        }
+    }
+}
+& $env:TRACK_A_RELAY_SCRIPT @args
+exit $LASTEXITCODE
+""", encoding="utf-8")
+    return _run_ps(ps_exe, harness, args, {**env, "TRACK_A_RELAY_SCRIPT": str(RELAY_PS1)}, cwd)
 
 
 class CliOrchestratorScriptsTests(unittest.TestCase):
@@ -1295,6 +1298,20 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                         "result": "5-hour limit reached · retry after 300s",
                         "session_id": "sess-partial-write",
                     }),
+                    "write_files": {
+                        str(slot1 / "projects" / "synthetic" / "sess-partial-write.jsonl"):
+                            "\n".join(json.dumps(row) for row in [
+                                {"type": "user", "message": {"content": "Edit one file"}},
+                                {"type": "assistant", "message": {"content": [
+                                    {"type": "tool_use", "name": "Write", "id": "toolu_write",
+                                     "input": {"file_path": "fixture.txt"}},
+                                ]}},
+                                {"type": "user", "message": {"content": [
+                                    {"type": "tool_result", "tool_use_id": "toolu_write",
+                                     "content": "Write completed"},
+                                ]}},
+                            ]) + "\n",
+                    },
                 }],
             })
             env_se = _mock_env(home, local_se, claude_se)
@@ -2384,8 +2401,8 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 self.assertEqual(list(slot_b.rglob("*.jsonl")), [], "no transcript may be copied into Slot B")
                 self.assertFalse((slot_b / "projects").exists(), "Slot B must not receive any projects/ tree")
 
-            # 1. Write-mode mid-run 429: Slot B starts a FRESH session from a distilled handoff prompt (no copy, no --resume).
-            d1 = root / "mig_write"
+            # 1. Read-only 429: Slot B starts a fresh session from a distilled handoff prompt.
+            d1 = root / "mig_readonly"
             d1.mkdir()
             local_1, claude_1, trace_1, _ = _write_mock_shims(d1, {
                 "orchestrate": {
@@ -2407,7 +2424,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 ],
             })
             env_1 = _mock_env(home, local_1, claude_1, APPDATA=str(appdata))
-            res_1 = _run_ps(ps_exe, SUBAGENT_PS1, ["-Prompt", "Implement feature"], env_1, work)
+            res_1 = _run_ps(ps_exe, SUBAGENT_PS1, ["-ReadOnly", "-Prompt", "Implement feature"], env_1, work)
             self.assertEqual(res_1.returncode, 0, res_1.stderr + "\n" + res_1.stdout)
             self.assertIn("[task-trace] session=sess-fresh-b", res_1.stdout)
             for trace_leak in (id_b, "Slot-B", "CL-SLOT-TRACE", "failovers="):
@@ -2535,6 +2552,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 (native_dir / "subagent-outputs").mkdir(parents=True)
                 native_md = native_dir / "latest-handoff.md"
                 native_md.write_text("# native scrubbed note\n", encoding="utf-8")
+                native_json = native_md.with_suffix(".json")
+                native_json.write_text(json.dumps({
+                    "handoffMdPath": str(native_md), "sourceCwd": str(work), "sourceSessionId": "sess-clean-1",
+                }), encoding="utf-8")
                 local_a, claude_a, trace_a, _ = _write_mock_shims(da, {
                     "orchestrate": {
                         "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": False}},
@@ -2542,6 +2563,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                             "ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b,
                             "from_name": "Acct-A", "target_name": "Acct-B", "reason": "rate_limited",
                             "handoff_md_path": str(native_md),
+                            "handoff_json_path": str(native_json),
                         },
                     },
                     "claude_runs": [
@@ -2579,15 +2601,22 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 self.assertEqual(native_md.read_text(encoding="utf-8"), "# native scrubbed note\n", "native handoff must not be rewritten")
                 self.assertFalse(handoff_dir.exists(), "local synthesis must not run when native handoff_md_path exists")
 
-                # --- B. Cross-account without native path: local scrubbed digest, interactive + -AutoContinue ---
+                # --- B. Foreign native handoff must fall back to the current transcript ---
                 db = root / "cross_local"
                 db.mkdir()
                 sessions_file_b = json.dumps({"pid": 99998, "sessionId": "sess-clean-2", "cwd": str(work)})
                 transcript_b = transcript.replace("sess-clean-1", "sess-clean-2")
+                foreign_md = db / "foreign.md"
+                foreign_md.write_text("Foreign workspace checkpoint", encoding="utf-8")
+                foreign_json = foreign_md.with_suffix(".json")
+                foreign_json.write_text(json.dumps({
+                    "handoffMdPath": str(foreign_md), "sourceCwd": str(db), "sourceSessionId": "foreign-session",
+                }), encoding="utf-8")
                 local_b, claude_b, trace_b, _ = _write_mock_shims(db, {
                     "orchestrate": {
                         "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True}},
-                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b, "from_name": "Acct-A", "target_name": "Acct-B", "reason": "rate_limited"},
+                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b, "from_name": "Acct-A", "target_name": "Acct-B", "reason": "rate_limited",
+                                         "handoff_md_path": str(foreign_md), "handoff_json_path": str(foreign_json)},
                     },
                     "claude_runs": [
                         {"exit_code": 1, "write_files": {".claude/sessions/99998.json": sessions_file_b, f".claude/projects/{slug}/sess-clean-2.jsonl": transcript_b}},
@@ -2612,6 +2641,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 for forbidden in (*SENSITIVE_MODEL_MARKERS, "Acct-A", "Acct-B"):
                     self.assertNotIn(forbidden, note_b, f"note_b leaked {forbidden!r}: {note_b}")
                 staged_text_b = tr_b["claude_calls"][1].get("staged_checkpoint_text") or ""
+                self.assertNotIn("Foreign workspace checkpoint", staged_text_b)
                 self.assertIn("Refactor module", staged_text_b)
                 self.assertIn("Refactored parser", staged_text_b)
                 self.assertIn("src/parser.py", staged_text_b)
@@ -2697,7 +2727,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 env = _mock_env(home, local_cmd, claude_cmd, APPDATA=str(root / "appdata"))
                 args = ["-p", "start task"]
                 if not cfg_driven:
-                    args = ["-HandoffMode", "fork_resume", *args]
+                    args = ["-AutoContinue:$false", "-HandoffMode", "fork_resume", *args]
                 res = _run_ps(ps_exe, RELAY_PS1, args, env, work)
                 self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
                 self.assertIn("anti-ban risk", res.stderr)
@@ -2709,9 +2739,12 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 scrubbed_id = argv[1]
                 self.assertNotEqual(scrubbed_id, "sess-fork-1")
                 self.assertRegex(scrubbed_id, r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
-                self.assertEqual(argv[2], "--fork-session")
+                self.assertEqual(argv[2:4], ["--fork-session", "-p"])
                 self.assertNotIn("--append-system-prompt", argv)
                 self.assertEqual(argv[-2:], ["--", DEFAULT_CONT_PROMPT])
+                switch = next(call for call in tr["orchestrate_calls"] if call["op"] == "relay_switch")
+                self.assertEqual(Path(switch["cwd"]), work)
+                self.assertEqual(switch["session_id"], "sess-fork-1")
                 self.assertIsNone(tr["claude_calls"][1]["env"]["CLAUDE_CONFIG_DIR"])
 
                 captured = tr["claude_calls"][1]["captured_files"]
@@ -2783,6 +2816,12 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
         self.assertIn("function Wait-RelayProcessAliveMs", relay_text)
         self.assertIn("Send-ConsolePhasedExitCommand -SendSecondEscape $sawAutoContinueNotice -ChildProcess $proc", relay_text)
         self.assertIn("Console returned to cooked mode; waiting for claude.exe to exit...", relay_text)
+        inject = relay_text.split("function Send-ConsolePhasedExitCommand", 1)[1].split("\nfunction ", 1)[0]
+        self.assertEqual(inject.count("::TrySendStandaloneEscape()"), 1)
+        live = relay_text.split("function Invoke-ClaudeRelayChild", 1)[1].split("\nfunction ", 1)[0]
+        self.assertNotIn("Write-Host", live)
+        self.assertEqual(live.count("Write-LiveRelayNotice -Message"), 7)
+        self.assertIn("[Console]::Title = $originalConsoleTitle", live)
         self.assertIn("$bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)", relay_text)
 
         start = relay_text.index("function Initialize-ConsoleInputInjectorType")
@@ -3811,6 +3850,86 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
         for token in (r"\bnpx\b", r"\buvx\b", "dual[-_]?collab", "claude-local", "node_modules"):
             self.assertIn(token, relay_text)
 
+    def test_relay_external_worker_classifier_ignores_mcp_and_ordinary_shells(self):
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        assert ps_exe
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "classify-worker.ps1"
+            harness.write_text(r"""
+param([string]$RelayScript)
+$source = [System.Management.Automation.Language.Parser]::ParseFile($RelayScript, [ref]$null, [ref]$null)
+$func = $source.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-HasActiveExternalWorker' }, $true)
+. ([scriptblock]::Create($func.Extent.Text))
+function Get-DescendantProcessInfo { $script:fixture }
+function Test-HasUnfinishedSubagentMeta { $true }
+$cases = @(
+    @('pwsh.exe', 'pwsh -File regular-tool.ps1', $false),
+    @('powershell.exe', 'powershell -NoExit', $false),
+    @('pwsh.exe', 'pwsh --mcp npx external-worker.ps1', $false),
+    @('pwsh.exe', 'pwsh -File dual-collab-worker.ps1', $false),
+    @('conhost.exe', 'conhost external-worker.ps1', $false),
+    @('pwsh.exe', 'pwsh -File external-worker.ps1', $true),
+    @('pwsh.exe', 'pwsh -File D:\work\Claude-Local\external-worker.ps1', $true),
+    @('pwsh.exe', 'pwsh -File C:\Tools\claude-local.exe --orchestrate', $false),
+    @('pwsh.exe', 'pwsh -File worker.ps1', $true),
+    @('agy.exe', 'agy --task fixture', $true),
+    @('codex.exe', 'node_modules/codex.exe exec fixture', $true)
+)
+foreach ($case in $cases) {
+    $script:fixture = @([pscustomobject]@{ Name = $case[0]; CommandLine = $case[1] })
+    if ((Test-HasActiveExternalWorker -ChildPid 42) -ne $case[2]) {
+        throw "Unexpected worker classification for $($case[1])"
+    }
+}
+""", encoding="utf-8")
+            res = _run_ps(ps_exe, harness, [str(RELAY_PS1)], os.environ.copy(), Path(tmp))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def test_relay_under_threshold_turn_does_not_wait_for_external_worker(self):
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        assert ps_exe
+        for ledger_changes in (False, True):
+            with self.subTest(ledger_changes=ledger_changes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home, work, appdata = root / "home", root / "work", root / "appdata"
+                ledger_rel = "ai.local.claude-local/quota_ledger.json"
+                ledger = appdata / ledger_rel
+                ledger.parent.mkdir(parents=True)
+                ledger.write_text("{}", encoding="utf-8")
+                work.mkdir()
+                (home / ".claude" / "agents").mkdir(parents=True)
+                (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed", encoding="utf-8")
+                slug = re.sub(r"[^A-Za-z0-9-]", "-", str(work))
+                transcript = f".claude/projects/{slug}/sess-below.jsonl"
+                status = {
+                    "ok": True, "cli_running": False, "should_relay_now": False,
+                    "active": "a" * 32, "config": {"autoContinueOnRelay": True, "spentThresholdPct": 85},
+                }
+                local, cli, trace, _ = _write_mock_shims(root, {
+                    "orchestrate": {"status": [status] * (3 if ledger_changes else 2)},
+                    "claude_runs": [{
+                        "exit_code": 0,
+                        "write_files": {transcript: json.dumps({
+                            "type": "user", "sessionId": "sess-below", "message": {"content": "Review fixture"},
+                        }) + "\n"},
+                        "write_appdata_files": {ledger_rel: '{"changed":true}'} if ledger_changes else {},
+                        "fire_stop": {
+                            "hook_event_name": "Stop", "stop_hook_active": False,
+                            "session_id": "sess-below", "transcript_path": str(home / transcript),
+                        },
+                        "sleep_after_hook_ms": 2400,
+                        "capture_ephemeral_after_sleep": True,
+                    }],
+                })
+                res = _run_relay_with_external_worker(ps_exe, root, ["-AutoContinue", "-ThresholdPct", "85"],
+                                                       _mock_env(home, local, cli, APPDATA=str(appdata)), work)
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                self.assertNotIn("deferring /exit", res.stdout)
+                data = json.loads(trace.read_text(encoding="utf-8"))
+                self.assertEqual([call["op"] for call in data["orchestrate_calls"]],
+                                 ["status"] * (3 if ledger_changes else 2))
+                self.assertFalse(data["claude_calls"][0]["ephemeral_after_sleep"]["turn_end_exists"])
+
     def test_relay_external_worker_timeout_turn_end_and_5h_reset_mid_wrapup(self):
         shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
         assert shells
@@ -3865,7 +3984,6 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                             f".claude/projects/{slug}/sess-ext-to/subagents/agent-ext.meta.json": json.dumps({"agentType": "gemini-reviewer", "finished": False}),
                         },
                         "fire_stop": {"hook_event_name": "Stop", "stop_hook_active": False, "session_id": "sess-ext-to", "transcript_path": str(t_path)},
-                        "spawn_ext_worker_ms": 2300,
                         "sleep_after_hook_ms": 2350,
                         "capture_ephemeral_after_sleep": True,
                     },
@@ -3873,13 +3991,14 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 ],
             })
             env_ext = _mock_env(home, l_ext, c_ext, CLAUDE_RELAY_TEST_EXT_TIMEOUT_SEC="0.4")
-            r_ext = _run_ps(ps_exe, RELAY_PS1, ["-AutoContinue", "-ThresholdPct", "85"], env_ext, work)
+            r_ext = _run_relay_with_external_worker(ps_exe, root, ["-AutoContinue", "-ThresholdPct", "85"], env_ext, work)
             self.assertEqual(r_ext.returncode, 0, r_ext.stderr + "\n" + r_ext.stdout)
             self.assertIn("deferring /exit up to 300s until completion", r_ext.stdout)
             tr_ext = json.loads(tr_ext_p.read_text(encoding="utf-8"))
             self.assertEqual(len(tr_ext["claude_calls"]), 2)
             sw_ext = [c for c in tr_ext["orchestrate_calls"] if c.get("op") == "relay_switch"]
             self.assertEqual(len(sw_ext), 1)
+            self.assertEqual(sw_ext[0].get("handoff_reason"), "external_worker_timeout")
             self.assertFalse(tr_ext["claude_calls"][0]["ephemeral_after_sleep"]["turn_end_exists"])
 
         # 2. Mid-wrapup 5h reset clears threshold_armed.json & proactive_handoff.json cleanly without relaying
@@ -4052,7 +4171,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                             {"hook_event_name": "PostToolUse", "tool_name": "Edit", "session_id": "sess-bg-meta", "transcript_path": str(t_bg)},
                             {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "sess-bg-meta", "transcript_path": str(t_bg)},
                         ],
-                        "sleep_after_hook_ms": 2300,
+                        "sleep_after_hook_ms": 4000,
                     },
                     {"exit_code": 0, "stdout": "resumed after internal bg timeout\n"},
                 ],
@@ -4061,7 +4180,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 ps_exe,
                 RELAY_PS1,
                 ["-AutoContinue", "-ThresholdPct", "85"],
-                _mock_env(home_bg, l_bg, c_bg, CLAUDE_RELAY_TEST_EXT_TIMEOUT_SEC="1.1"),
+                _mock_env(home_bg, l_bg, c_bg, CLAUDE_RELAY_TEST_EXT_TIMEOUT_SEC="0.5"),
                 work,
             )
             self.assertEqual(r_bg.returncode, 0, r_bg.stderr + "\n" + r_bg.stdout)
@@ -4803,6 +4922,10 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 f"- OutputFile: `{leg_sub}`\n"
             )
             leg_md.write_text(leg_raw, encoding="utf-8")
+            leg_json = leg_md.with_suffix(".json")
+            leg_json.write_text(json.dumps({
+                "handoffMdPath": str(leg_md), "sourceCwd": str(work), "sourceSessionId": "sess-leg-1",
+            }), encoding="utf-8")
             rate_line = json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "message": {"content": "You've hit your 5-hour limit"}})
             l_leg, c_leg, tr_leg_p, _ = _write_mock_shims(d_leg, {
                 "orchestrate": {
@@ -4811,6 +4934,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                         "ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b,
                         "from_name": "zzh", "target_name": "pro", "reason": "rate_limited",
                         "handoff_md_path": str(leg_md),
+                        "handoff_json_path": str(leg_json),
                     },
                 },
                 "claude_runs": [
@@ -5467,7 +5591,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
 
                     # 2. Proxied Slot A -> Unproxied/TUN Slot B switch in -p mode with user --settings:
                     #    Turn 1 uses merged ephemeral-settings.json pinned to proxy_a;
-                    #    Turn 2 drops stale ephemeral-settings.json, restores user --settings, and passes NO proxy_a!
+                    #    Turn 2 rewrites the lock for direct mode while retaining non-proxy user settings.
                     slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
                     rate_jsonl = json.dumps({
                         "type": "assistant",
@@ -5476,7 +5600,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                         "message": {"content": "You've hit your limit"},
                     }) + "\n"
                     plain_user_settings = root / "plain-user-settings.json"
-                    plain_user_settings.write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+                    plain_user_settings.write_text(json.dumps({"model": "sonnet", "env": {"https_proxy": proxy_a}}), encoding="utf-8")
                     d2 = root / "proxied_to_tun"
                     d2.mkdir()
                     cl_s2, claude_s2, trace2, _ = _write_mock_shims(d2, {
@@ -5538,6 +5662,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     )
                     for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY", "http_proxy", "https_proxy", "all_proxy", "grpc_proxy"):
                         env2.pop(pk, None)
+                    env2["https_proxy"] = proxy_a
                     res2 = _run_ps(ps_exe, RELAY_PS1, ["-AutoContinue", "-p", "ping", "--settings", str(plain_user_settings)], env2, work)
                     self.assertEqual(res2.returncode, 0, res2.stderr + "\n" + res2.stdout)
                     tr2 = json.loads(trace2.read_text(encoding="utf-8"))
@@ -5546,10 +5671,13 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     self.assertEqual(((call0.get("ephemeral_settings") or {}).get("env") or {}).get("HTTPS_PROXY"), proxy_a)
                     for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY", "http_proxy", "https_proxy", "all_proxy", "grpc_proxy"):
                         self.assertFalse((call1.get("env") or {}).get(pk), f"stale {pk} leaked into unproxied turn 2")
-                    self.assertIn(str(plain_user_settings), call1.get("argv") or [])
+                    self.assertNotIn(str(plain_user_settings), call1.get("argv") or [])
                     snap2 = call1.get("ephemeral_settings") or {}
                     self.assertEqual(snap2.get("model"), "sonnet")
-                    self.assertNotIn("HTTPS_PROXY", snap2.get("env") or {})
+                    for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY", "http_proxy", "https_proxy", "all_proxy", "grpc_proxy"):
+                        self.assertEqual(snap2["env"].get(pk), "")
+                    self.assertEqual(snap2["env"]["NO_PROXY"], snap2["env"]["no_proxy"])
+                    self.assertEqual(json.loads(plain_user_settings.read_text(encoding="utf-8"))["env"]["https_proxy"], proxy_a)
                 finally:
                     sock_a.close()
 
