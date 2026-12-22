@@ -145,7 +145,7 @@ pub(in crate::identities) struct RequestLogsQuery<'a> {
 }
 
 /// Official Anthropic API per-1M-token USD pricing aligned with `usage-model.ts` and `profile/local_usage.rs`.
-pub(super) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
+pub(in crate::identities) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
     let lower = model.to_ascii_lowercase();
     if lower.contains("haiku") {
         if lower.contains("haiku-5-5") || lower.contains("haiku-5.5") {
@@ -157,7 +157,11 @@ pub(super) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
         return (1.00, 5.00, 1.25, 0.10);
     }
     if lower.contains("opus") {
-        if lower.contains("opus-5-5") || lower.contains("opus-5.5") {
+        if lower.contains("opus-5-6")
+            || lower.contains("opus-5.6")
+            || lower.contains("opus-5-5")
+            || lower.contains("opus-5.5")
+        {
             return (4.00, 20.00, 5.00, 0.20);
         }
         if lower.contains("opus-4-5")
@@ -194,7 +198,11 @@ pub(super) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
         }
         return (10.00, 50.00, 12.50, 1.00);
     }
-    if lower.contains("sonnet-5-5") || lower.contains("sonnet-5.5") {
+    if lower.contains("sonnet-5-6")
+        || lower.contains("sonnet-5.6")
+        || lower.contains("sonnet-5-5")
+        || lower.contains("sonnet-5.5")
+    {
         return (2.00, 10.00, 2.50, 0.10);
     }
     if lower.contains("sonnet-5") {
@@ -203,7 +211,7 @@ pub(super) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
     (3.00, 15.00, 3.75, 0.30)
 }
 
-pub(super) fn speed_cost_multiplier(model: &str, speed: &str) -> f64 {
+pub(in crate::identities) fn speed_cost_multiplier(model: &str, speed: &str) -> f64 {
     let m = model.to_ascii_lowercase();
     match speed {
         "ultrafast" if m.contains("fable-5-2") || m.contains("fable-5.2") => 4.0,

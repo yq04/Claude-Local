@@ -93,8 +93,8 @@ function modelRows(value){
     const opus=scale(value,90,100),sonnet=scale(value,9,100),haiku=scale(value,1,100);
     return [
       {model:'claude-haiku-5-5',totals:haiku,efforts:[{effort:'medium',totals:haiku}]},
-      {model:'claude-sonnet-5-5',totals:sonnet,efforts:[{effort:'medium',totals:scale(sonnet,53,100)},{effort:'high',totals:scale(sonnet,45,100)},{effort:'max',totals:scale(sonnet,2,100)}]},
-      {model:'claude-opus-5-5',totals:opus,efforts:[{effort:'medium',totals:scale(opus,1,100)},{effort:'high',totals:scale(opus,10,100)},{effort:'xhigh',totals:scale(opus,22,100)},{effort:'max',totals:scale(opus,67,100)}]},
+      {model:'claude-sonnet-5-6',totals:sonnet,efforts:[{effort:'medium',totals:scale(sonnet,53,100)},{effort:'high',totals:scale(sonnet,45,100)},{effort:'max',totals:scale(sonnet,2,100)}]},
+      {model:'claude-opus-5-6',totals:opus,efforts:[{effort:'medium',totals:scale(opus,1,100)},{effort:'high',totals:scale(opus,10,100)},{effort:'xhigh',totals:scale(opus,22,100)},{effort:'max',totals:scale(opus,67,100)}]},
     ];
   }
   const names=['claude-test-model','claude-research-sonnet','claude-studio-haiku','claude-opus-4-6','claude-fable-preview','claude-sonnet-4-6','third-party-model-zeta','unknown'];
@@ -158,7 +158,7 @@ mockIPC(async (command,args)=>{
         account_email:isUnattr?null:idx%2===0?'alpha@example.invalid':'beta@example.invalid',
         account_plan:isUnattr?null:idx%2===0?'Pro':'Max',
         account_current:!isUnattr&&idx%2===0,
-        model:idx%2===0?'claude-opus-4-6-20260205':'claude-sonnet-4-6',
+        model:idx%2===0?'claude-opus-5-6':'claude-sonnet-5-6',
         effort:idx%2===0?'high':'medium',
         speed:idx%2===0?'fast':'standard',
         stop_reason:isArchived?'':idx%2===0?'tool_use':'end_turn',
@@ -199,7 +199,7 @@ mockIPC(async (command,args)=>{
       summary:{total_requests:filtered.length,total_tokens:filtered.length*2700,input_tokens:filtered.length*500,output_tokens:filtered.length*200,cache_creation_tokens:filtered.length*200,cache_read_tokens:filtered.length*1800,total_cost_usd:filtered.length*0.0543,total_cache_savings_usd:filtered.length*0.0081,avg_cost_usd:0.0543,avg_tokens:2700,timed_requests:filtered.filter(x=>x.duration_ms!=null).length,avg_duration_ms:2500,p95_duration_ms:2500,avg_tps:80.0,peak_tps:80.0,overall_cache_hit_rate:0.72},
       items:filtered.slice(start,start+pageSize),
       available_accounts:accounts.map(a=>({id:a.id,name:a.name,email:a.email,plan:'Pro',current:a.current,requests:17})),
-      available_models:['claude-opus-4-6-20260205','claude-sonnet-4-6'],
+      available_models:['claude-opus-5-6','claude-sonnet-5-6'],
       available_efforts:['high','medium'],
       has_unattributed:true,
       unattributed_count:1,

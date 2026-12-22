@@ -851,9 +851,21 @@ class LocalQuotaTests(unittest.TestCase):
         opus47_std = quota.estimate_turn_cost_usd("claude-opus-4-7", {"input_tokens": 1_000_000})
         opus47_fast = quota.estimate_turn_cost_usd("claude-opus-4-7", {"input_tokens": 1_000_000, "speed": "fast"})
         opus55_fast = quota.estimate_turn_cost_usd("claude-opus-5-5", {"input_tokens": 1_000_000, "speed": "fast"})
+        opus56_std = quota.estimate_turn_cost_usd(
+            "claude-opus-5-6",
+            {"input_tokens": 1_000_000, "output_tokens": 500_000, "cache_read_input_tokens": 10_000_000},
+        )
+        opus56_fast = quota.estimate_turn_cost_usd("claude-opus-5-6", {"input_tokens": 1_000_000, "speed": "fast"})
+        sonnet56_std = quota.estimate_turn_cost_usd(
+            "claude-sonnet-5-6",
+            {"input_tokens": 1_000_000, "output_tokens": 500_000, "cache_read_input_tokens": 10_000_000},
+        )
         self.assertAlmostEqual(opus47_std, 5.0, places=4)
         self.assertAlmostEqual(opus47_fast, 30.0, places=4)
         self.assertAlmostEqual(opus55_fast, 8.0, places=4)
+        self.assertAlmostEqual(opus56_std, 16.0, places=4)
+        self.assertAlmostEqual(opus56_fast, 8.0, places=4)
+        self.assertAlmostEqual(sonnet56_std, 8.0, places=4)
 
     def test_streaming_jsonl_skips_oversized_single_line_and_reads_valid_turns(self):
         with tempfile.TemporaryDirectory() as temp:

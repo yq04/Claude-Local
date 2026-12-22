@@ -2678,18 +2678,36 @@ fn smart_relay_config_validates_and_persists_default_cli_model_and_effort() {
     let fx = TempFixture::new("cli-model-effort");
     let cfg = SmartRelayConfig {
         enabled: true,
-        default_cli_model: "  Claude-Opus-5-5 ".into(),
+        default_cli_model: "  Claude-Opus-5-6 ".into(),
         default_cli_effort: " MAX ".into(),
         ..SmartRelayConfig::default()
     };
-    let validated = validate_config_strict(cfg).expect("opus 5.5 + max must validate");
-    assert_eq!(validated.default_cli_model, "claude-opus-5-5");
+    let validated = validate_config_strict(cfg).expect("opus 5.6 + max must validate");
+    assert_eq!(validated.default_cli_model, "claude-opus-5-6");
     assert_eq!(validated.default_cli_effort, "max");
     save_config(&fx.app_data, &validated).unwrap();
 
     let reloaded = load_config(&fx.app_data);
-    assert_eq!(reloaded.default_cli_model, "claude-opus-5-5");
+    assert_eq!(reloaded.default_cli_model, "claude-opus-5-6");
     assert_eq!(reloaded.default_cli_effort, "max");
+
+    // Legacy persisted 5.5 models seamlessly canonicalize to 5.6
+    let legacy_opus = SmartRelayConfig {
+        default_cli_model: "claude-opus-5-5".into(),
+        ..SmartRelayConfig::default()
+    };
+    assert_eq!(
+        validate_config_strict(legacy_opus).unwrap().default_cli_model,
+        "claude-opus-5-6"
+    );
+    let legacy_sonnet = SmartRelayConfig {
+        default_cli_model: "claude-sonnet-5-5".into(),
+        ..SmartRelayConfig::default()
+    };
+    assert_eq!(
+        validate_config_strict(legacy_sonnet).unwrap().default_cli_model,
+        "claude-sonnet-5-6"
+    );
 
     let bad_model = SmartRelayConfig {
         default_cli_model: "gpt-99".into(),

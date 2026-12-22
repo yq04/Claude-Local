@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Redacted native usage aggregates and the current local calendar/locale.
- * [OUTPUT]: Typed accounting/activity contract (including optional per-account models, plan tier & live slot activity), period-aware Subscription ROI calculator (computeSubscriptionRoi), four-part token composition, family-first model & thinking-depth effort sorting, official API USD cost estimation (including Mythos preview/5.2/5.1), per-session cost/depth efficiency summary, peak bucket label formatting, cache-rate/K-M-B formatting, calendar series and elapsed-period averages/peaks.
+ * [OUTPUT]: Typed accounting/activity contract (including optional per-account models, plan tier & live slot activity), period-aware Subscription ROI calculator (computeSubscriptionRoi), four-part token composition, family-first model & thinking-depth effort sorting, official API USD cost estimation (including Opus/Sonnet 5.6 & Mythos preview/5.2/5.1), per-session cost/depth efficiency summary, peak bucket label formatting, cache-rate/K-M-B formatting, calendar series and elapsed-period averages/peaks.
  * [POS]: Pure usage presentation helpers; no identity files, credentials or network access.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -188,7 +188,10 @@ export function resolveModelPricing(model?: string | null): ModelApiPricing {
     return {inputPerM: 1.00, outputPerM: 5.00, cacheWritePerM: 1.25, cacheReadPerM: 0.10};
   }
   if (lower.includes('opus')) {
-    if (lower.includes('opus-5-5') || lower.includes('opus-5.5')) {
+    if (
+      lower.includes('opus-5-6') || lower.includes('opus-5.6') ||
+      lower.includes('opus-5-5') || lower.includes('opus-5.5')
+    ) {
       return {inputPerM: 4.00, outputPerM: 20.00, cacheWritePerM: 5.00, cacheReadPerM: 0.20};
     }
     if (
@@ -220,7 +223,10 @@ export function resolveModelPricing(model?: string | null): ModelApiPricing {
     }
     return {inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50, cacheReadPerM: 1.00};
   }
-  if (lower.includes('sonnet-5-5') || lower.includes('sonnet-5.5')) {
+  if (
+    lower.includes('sonnet-5-6') || lower.includes('sonnet-5.6') ||
+    lower.includes('sonnet-5-5') || lower.includes('sonnet-5.5')
+  ) {
     return {inputPerM: 2.00, outputPerM: 10.00, cacheWritePerM: 2.50, cacheReadPerM: 0.10};
   }
   if (lower.includes('sonnet-5')) {

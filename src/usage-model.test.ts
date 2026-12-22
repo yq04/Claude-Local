@@ -109,6 +109,8 @@ test('hourly averages divide by actual elapsed interval duration for partial DST
 });
 
 test('detectModelFamily classifies Opus, Sonnet, Fable/Mythos and Haiku identifiers cleanly', () => {
+  expect(detectModelFamily('claude-opus-5-6')).toEqual({key: 'opus', label: 'Opus'});
+  expect(detectModelFamily('claude-sonnet-5-6')).toEqual({key: 'sonnet', label: 'Sonnet'});
   expect(detectModelFamily('claude-opus-4-7')).toEqual({key: 'opus', label: 'Opus'});
   expect(detectModelFamily('claude-sonnet-4-6')).toEqual({key: 'sonnet', label: 'Sonnet'});
   expect(detectModelFamily('claude-fable-preview')).toEqual({key: 'fable', label: 'Fable'});
@@ -131,12 +133,30 @@ test('composition preserves four disjoint counters and uses all tokens as its de
   expect(tokenComposition(totals).reduce((sum, part) => sum + part.tokens, 0)).toBe(100);
 });
 
-test('estimates USD API cost and prompt cache savings across Opus 5.5/4.6, Sonnet, and Haiku tiers', () => {
+test('estimates USD API cost and prompt cache savings across Opus 5.6/5.5/4.6, Sonnet 5.6/5.5, and Haiku tiers', () => {
+  expect(resolveModelPricing('claude-opus-5-6')).toEqual({
+    inputPerM: 4,
+    outputPerM: 20,
+    cacheWritePerM: 5,
+    cacheReadPerM: 0.2,
+  });
   expect(resolveModelPricing('claude-opus-5-5')).toEqual({
     inputPerM: 4,
     outputPerM: 20,
     cacheWritePerM: 5,
     cacheReadPerM: 0.2,
+  });
+  expect(resolveModelPricing('claude-sonnet-5-6')).toEqual({
+    inputPerM: 2,
+    outputPerM: 10,
+    cacheWritePerM: 2.5,
+    cacheReadPerM: 0.1,
+  });
+  expect(resolveModelPricing('claude-sonnet-5-5')).toEqual({
+    inputPerM: 2,
+    outputPerM: 10,
+    cacheWritePerM: 2.5,
+    cacheReadPerM: 0.1,
   });
   expect(resolveModelPricing('claude-opus-4-6')).toEqual({
     inputPerM: 5,
@@ -196,15 +216,15 @@ test('estimates USD API cost and prompt cache savings across Opus 5.5/4.6, Sonne
 test('sortUsageModels orders by family (fable -> opus -> sonnet -> haiku -> other) then tokens descending', () => {
   const models = [
     {model: 'claude-haiku-5-5', totals: {...emptyUsage(), total_tokens: 900_000}},
-    {model: 'claude-sonnet-5-5', totals: {...emptyUsage(), total_tokens: 50_000_000}},
-    {model: 'claude-opus-5-5', totals: {...emptyUsage(), total_tokens: 9_800_000_000}},
+    {model: 'claude-sonnet-5-6', totals: {...emptyUsage(), total_tokens: 50_000_000}},
+    {model: 'claude-opus-5-6', totals: {...emptyUsage(), total_tokens: 9_800_000_000}},
     {model: 'claude-fable-1', totals: {...emptyUsage(), total_tokens: 100_000}},
     {model: 'custom-other', totals: {...emptyUsage(), total_tokens: 99_000_000_000}},
   ];
   expect(sortUsageModels(models).map(m => m.model)).toEqual([
     'claude-fable-1',
-    'claude-opus-5-5',
-    'claude-sonnet-5-5',
+    'claude-opus-5-6',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
     'custom-other',
   ]);

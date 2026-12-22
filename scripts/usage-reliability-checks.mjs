@@ -150,7 +150,7 @@ export async function runUsageReliabilityChecks({page, output, base, errors}) {
   });
   await refresh();
   const orderedModels = await page.locator('.usage-model-row .usage-model-title strong').allInnerTexts();
-  assert.deepEqual(orderedModels, ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], 'Models must sort by family priority (fable -> opus -> sonnet -> haiku)');
+  assert.deepEqual(orderedModels, ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'], 'Models must sort by family priority (fable -> opus -> sonnet -> haiku)');
   assert.equal(await page.locator('.usage-model-row').nth(1).locator('.usage-model-efforts').isVisible(), false, 'Effort breakdown must remain hidden until hover/focus');
   await page.locator('.usage-analysis-grid').screenshot({path:join(output,'usage-3models-default-zh-light.png')});
   await page.locator('.usage-model-row').nth(0).hover();

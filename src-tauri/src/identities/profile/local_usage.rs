@@ -69,7 +69,7 @@ pub(super) fn parse_reset_value(val: &Value) -> Option<u64> {
     }
     None
 }
-fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
+pub(super) fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
     let m = model.to_ascii_lowercase();
     let in_tok = usage
         .get("input_tokens")
@@ -113,7 +113,11 @@ fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
         (0.80, 4.00, 1.00, 1.60, 0.08)
     } else if m.contains("haiku") {
         (1.00, 5.00, 1.25, 2.00, 0.10)
-    } else if m.contains("opus-5-5") || m.contains("opus-5.5") {
+    } else if m.contains("opus-5-6")
+        || m.contains("opus-5.6")
+        || m.contains("opus-5-5")
+        || m.contains("opus-5.5")
+    {
         (4.00, 20.00, 5.00, 8.00, 0.20)
     } else if m.contains("opus-4-5")
         || m.contains("opus-4-6")
@@ -128,7 +132,11 @@ fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
         (5.00, 25.00, 6.25, 10.00, 0.50)
     } else if m.contains("opus") {
         (15.00, 75.00, 18.75, 30.00, 1.50)
-    } else if m.contains("sonnet-5-5") || m.contains("sonnet-5.5") {
+    } else if m.contains("sonnet-5-6")
+        || m.contains("sonnet-5.6")
+        || m.contains("sonnet-5-5")
+        || m.contains("sonnet-5.5")
+    {
         (2.00, 10.00, 2.50, 4.00, 0.10)
     } else if m.contains("sonnet-5") {
         (2.00, 10.00, 2.50, 4.00, 0.20)

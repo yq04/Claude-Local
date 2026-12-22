@@ -92,13 +92,18 @@ describe('request-logs-model', () => {
     expect(formatPreciseUsd(2.456)).toBe('$2.46');
     expect(formatPreciseUsd(1234.5)).toBe('$1,234.50');
     expect(resolveSpeedCostMultiplier('claude-opus-4-6', 'fast')).toBe(6);
+    expect(resolveSpeedCostMultiplier('claude-opus-5-6', 'fast')).toBe(2);
     expect(resolveSpeedCostMultiplier('claude-opus-5-5', 'fast')).toBe(2);
     expect(resolveSpeedCostMultiplier('claude-fable-5-2', 'ultrafast')).toBe(4);
+    expect(resolveSpeedCostMultiplier('claude-sonnet-5-6', 'fast')).toBe(1);
     expect(resolveSpeedCostMultiplier('claude-sonnet-4-6', 'fast')).toBe(1);
     expect(resolveSpeedCostMultiplier('claude-opus-4-6', 'standard')).toBe(1);
   });
 
   test('compacts model labels and formats hashes & timestamps safely', () => {
+    expect(compactModelLabel('claude-opus-5-6')).toBe('opus-5-6');
+    expect(compactModelLabel('claude-sonnet-5-6')).toBe('sonnet-5-6');
+    expect(compactModelLabel('us.anthropic.claude-opus-5-6')).toBe('opus-5-6');
     expect(compactModelLabel('claude-opus-4-6-20260205')).toBe('opus-4-6');
     expect(compactModelLabel('claude-sonnet-4-6')).toBe('sonnet-4-6');
     expect(compactModelLabel('unknown')).toBe('unknown');

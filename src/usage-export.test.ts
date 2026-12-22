@@ -132,7 +132,7 @@ test('TSV export includes estimated_cost_usd and cache_savings_usd in summary an
       },
     ],
     daily: [],
-    models: [{model: 'claude-opus-5-5', totals}],
+    models: [{model: 'claude-opus-5-6', totals}],
     warnings: [],
   };
   const labels = {
@@ -274,7 +274,7 @@ test('formatUsageMarkdownSummary includes Avg. Session Cost when sessions are re
     unattributed: emptyUsage(),
     accounts: [],
     daily: [],
-    models: [{model: 'claude-opus-5-5', totals}],
+    models: [{model: 'claude-opus-5-6', totals}],
     warnings: [],
     activity: {sessions: 5, active_days: 3},
   };

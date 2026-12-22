@@ -224,3 +224,26 @@ fn plan_downgrade_gates_max_tier_suffix_and_clears_ultra_unlimited_5h() {
     enforce_plan_quota_limits(Some("Ultra"), &mut ultra_5h);
     assert!(ultra_5h);
 }
+
+#[test]
+fn local_usage_turn_cost_matches_opus_5_6_and_sonnet_5_6_official_rates() {
+    let usage = serde_json::json!({
+        "input_tokens": 1_000_000,
+        "output_tokens": 500_000,
+        "cache_creation_input_tokens": 1_000_000,
+        "cache_read_input_tokens": 10_000_000
+    });
+    // Opus 5.6: $4 in + $10 out ($20*0.5) + $5 cw5m + $2 cr ($0.20*10) = $21.0
+    let opus_cost = local_usage::estimate_turn_cost_usd("claude-opus-5-6", &usage);
+    assert!((opus_cost - 21.0).abs() < 1e-6);
+
+    let opus_fast = local_usage::estimate_turn_cost_usd(
+        "claude-opus-5-6",
+        &serde_json::json!({ "input_tokens": 1_000_000, "speed": "fast" }),
+    );
+    assert!((opus_fast - 8.0).abs() < 1e-6);
+
+    // Sonnet 5.6: $2 in + $5 out ($10*0.5) + $2.5 cw5m + $1 cr ($0.10*10) = $10.5
+    let sonnet_cost = local_usage::estimate_turn_cost_usd("claude-sonnet-5-6", &usage);
+    assert!((sonnet_cost - 10.5).abs() < 1e-6);
+}

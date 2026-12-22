@@ -3181,3 +3181,23 @@ fn request_logs_synthetic_error_bridge_preserves_duration_across_full_and_increm
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn request_logs_pricing_covers_opus_5_6_and_sonnet_5_6_without_5_0_overcharge() {
+    assert_eq!(
+        usage::logs::resolve_model_pricing("claude-opus-5-6"),
+        (4.00, 20.00, 5.00, 0.20)
+    );
+    assert_eq!(
+        usage::logs::resolve_model_pricing("claude-sonnet-5-6"),
+        (2.00, 10.00, 2.50, 0.10)
+    );
+    assert_eq!(
+        usage::logs::speed_cost_multiplier("claude-opus-5-6", "fast"),
+        2.0
+    );
+    assert_eq!(
+        usage::logs::speed_cost_multiplier("claude-sonnet-5-6", "fast"),
+        1.0
+    );
+}

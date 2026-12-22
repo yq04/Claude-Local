@@ -1792,7 +1792,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
             self.assertIsNotNone(ps_exe)
 
-            # Case 1: defaultCliModel="claude-opus-5-5" + defaultCliEffort="max" injected on Run 0 AND Run 1 (--resume)
+            # Case 1: defaultCliModel="claude-opus-5-6" + defaultCliEffort="max" injected on Run 0 AND Run 1 (--resume)
             local_cmd, claude_cmd, trace_file, _ = _write_mock_shims(root, {
                 "orchestrate": {
                     "status": [
@@ -1806,7 +1806,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                                 "strategy": "smart",
                                 "spentThresholdPct": 95,
                                 "autoContinueOnRelay": True,
-                                "defaultCliModel": "claude-opus-5-5",
+                                "defaultCliModel": "claude-opus-5-6",
                                 "defaultCliEffort": "max",
                             },
                         },
@@ -1820,7 +1820,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                                 "strategy": "smart",
                                 "spentThresholdPct": 95,
                                 "autoContinueOnRelay": True,
-                                "defaultCliModel": "claude-opus-5-5",
+                                "defaultCliModel": "claude-opus-5-6",
                                 "defaultCliEffort": "max",
                             },
                         },
@@ -1834,7 +1834,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                                 "strategy": "smart",
                                 "spentThresholdPct": 95,
                                 "autoContinueOnRelay": True,
-                                "defaultCliModel": "claude-opus-5-5",
+                                "defaultCliModel": "claude-opus-5-6",
                                 "defaultCliEffort": "max",
                             },
                         },
@@ -1860,14 +1860,14 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                     },
                     {
                         "exit_code": 0,
-                        "stdout": "Resumed with Opus 5.5 max\n",
+                        "stdout": "Resumed with Opus 5.6 max\n",
                     },
                 ],
             })
             env = _mock_env(home, local_cmd, claude_cmd)
             res = _run_ps(ps_exe, RELAY_PS1, ["--", "Implement solver"], env, work)
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
-            self.assertIn("Model: claude-opus-5-5 (max)", res.stdout)
+            self.assertIn("Model: claude-opus-5-6 (max)", res.stdout)
             self.assertIn("Switched Acct-A -> Acct-B", res.stdout)
 
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
@@ -1875,7 +1875,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             run0_argv = tr["claude_calls"][0]["argv"]
             dd0 = run0_argv.index("--")
             self.assertIn("--model", run0_argv[:dd0])
-            self.assertEqual(run0_argv[run0_argv.index("--model") + 1], "claude-opus-5-5")
+            self.assertEqual(run0_argv[run0_argv.index("--model") + 1], "claude-opus-5-6")
             self.assertIn("--effort", run0_argv[:dd0])
             self.assertEqual(run0_argv[run0_argv.index("--effort") + 1], "max")
             self.assertEqual(run0_argv[dd0 + 1:], ["Implement solver"])
@@ -1884,7 +1884,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             dd1 = run1_argv.index("--")
             self.assertEqual(run1_argv[:2], ["--resume", "sess-opus-max-01"])
             self.assertIn("--model", run1_argv[:dd1])
-            self.assertEqual(run1_argv[run1_argv.index("--model") + 1], "claude-opus-5-5")
+            self.assertEqual(run1_argv[run1_argv.index("--model") + 1], "claude-opus-5-6")
             self.assertIn("--effort", run1_argv[:dd1])
             self.assertEqual(run1_argv[run1_argv.index("--effort") + 1], "max")
 
@@ -1899,7 +1899,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                         "cli_running": False,
                         "should_relay_now": False,
                         "config": {
-                            "defaultCliModel": "claude-opus-5-5",
+                            "defaultCliModel": "claude-opus-5-6",
                             "defaultCliEffort": "max",
                         },
                     },

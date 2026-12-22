@@ -1025,7 +1025,7 @@ class OnlineQuotaTests(unittest.TestCase):
             self.assertEqual(online.DEFAULT_CLI_VERSION, "2.1.322")
             self.assertEqual(
                 online.WAKEUP_MODELS,
-                ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-4-6"),
+                ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-5-6"),
             )
             self.assertEqual(models_tried, list(online.WAKEUP_MODELS))
             self.assertEqual(fetch_mock.call_count, 2)
@@ -1192,7 +1192,7 @@ class OnlineQuotaTests(unittest.TestCase):
                         "kind": "weekly_scoped",
                         "utilization": 31.0,
                         "resets_at": reset_7d,
-                        "scope": {"model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"}},
+                        "scope": {"model": {"id": "claude-opus-5-6", "display_name": "Opus 5.6"}},
                     },
                     {
                         "kind": "weekly_scoped",

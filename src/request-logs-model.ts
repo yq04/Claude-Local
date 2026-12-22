@@ -175,13 +175,13 @@ export function shortHash(hash: string | null | undefined, length = 8): string {
 }
 
 /**
- * Strips the verbose `claude-` prefix and trailing 8-digit release date for dense table display.
+ * Strips the verbose `claude-` (or regional `*.anthropic.claude-`) prefix and trailing 8-digit release date for dense table display.
  */
 export function compactModelLabel(model: string): string {
   const trimmed = (model || '').trim();
   if (!trimmed || trimmed === 'unknown') return trimmed || 'unknown';
   return trimmed
-    .replace(/^claude-/i, '')
+    .replace(/^(?:[a-z]+\.)?anthropic\.claude-|^claude-/i, '')
     .replace(/-\d{8}$/, '');
 }
 

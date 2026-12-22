@@ -1426,7 +1426,10 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     }
                     let before_org_pick = obj.len();
                     obj.retain(|k, v| {
-                        if !((k.starts_with("fable") || k.starts_with("mythos"))
+                        if !((k.starts_with("fable")
+                            || k.starts_with("mythos")
+                            || k.starts_with("opus")
+                            || k.starts_with("sonnet"))
                             && k.contains("OrgPickMove"))
                         {
                             return true;
@@ -1530,7 +1533,10 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     }
                     let before_org_pick = obj.len();
                     obj.retain(|k, _| {
-                        !((k.starts_with("fable") || k.starts_with("mythos"))
+                        !((k.starts_with("fable")
+                            || k.starts_with("mythos")
+                            || k.starts_with("opus")
+                            || k.starts_with("sonnet"))
                             && k.contains("OrgPickMove"))
                     });
                     modified |= obj.len() != before_org_pick;

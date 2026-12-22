@@ -9,8 +9,8 @@ claude-quota v6: passive quota collector with the bundled Rust window-state core
 融合 GitHub 开源标杆架构 (ryoppippi/ccusage + Maciek-roboblog/Claude-Code-Usage-Monitor + sirmalloc/ccstatusline + Haleclipse/CCometixLine):
 1. 被动式 statusLine 响应头收割 (--statusline): 实时捕获 Claude Code 2.1.x 每轮 /v1/messages 响应头中的
    anthropic-ratelimit-unified-5h/7d-utilization 与 resets_at，仅读取 ~/.claude.json，将锚点写入本地版 quota_ledger.json 与 SQLite 摘要表；
-2. Claude Code 2.1.302 内核级 qHr 精确计费表: 完整对齐 opus-5-5 ($4/$20/$5/$8/$0.20)、haiku-5-5 ($0.10/$0.50)、
-   opus-4-7/4-8 ($5/$25)、sonnet-5-5 ($2/$10/$0.10) 及 US 推理倍率 (1.1x)；
+2. Claude Code 2.1.x 内核级 qHr 精确计费表: 完整对齐 opus-5-5/5-6 ($4/$20/$5/$8/$0.20)、haiku-5-5 ($0.10/$0.50)、
+   opus-4-7/4-8 ($5/$25)、sonnet-5-5/5-6 ($2/$10/$0.10) 及 US 推理倍率 (1.1x)；
 3. 跨文件全局 (message.id, requestId) 去重 + 单账号快照自适应标定 (Adaptive Window Calibration)；
 4. Python remains the sole ledger/SQLite writer and preserves its lock/atomic replacement. The packaged collector calls the sibling claude-local.exe with bounded JSON for shared Rust window merging; standalone script use without that executable reports and retains the explicit legacy_python path. Trusted elapsed server resets retain their original boundary/observation as reset_inferred, never as a new server observation. No statusLine configuration is changed.
 """
@@ -490,7 +490,7 @@ def estimate_turn_cost_usd(model: str, usage: dict) -> float:
         p_in, p_out, p_cw5, p_cw1h, p_cr = 0.80, 4.00, 1.00, 1.60, 0.08
     elif "haiku" in m:
         p_in, p_out, p_cw5, p_cw1h, p_cr = 1.00, 5.00, 1.25, 2.00, 0.10
-    elif "opus-5-5" in m or "opus-5.5" in m:
+    elif any(k in m for k in ("opus-5-6", "opus-5.6", "opus-5-5", "opus-5.5")):
         p_in, p_out, p_cw5, p_cw1h, p_cr = 4.00, 20.00, 5.00, 8.00, 0.20
     elif any(
         k in m
@@ -509,7 +509,7 @@ def estimate_turn_cost_usd(model: str, usage: dict) -> float:
         p_in, p_out, p_cw5, p_cw1h, p_cr = 5.00, 25.00, 6.25, 10.00, 0.50
     elif "opus" in m:
         p_in, p_out, p_cw5, p_cw1h, p_cr = 15.00, 75.00, 18.75, 30.00, 1.50
-    elif "sonnet-5-5" in m or "sonnet-5.5" in m:
+    elif any(k in m for k in ("sonnet-5-6", "sonnet-5.6", "sonnet-5-5", "sonnet-5.5")):
         p_in, p_out, p_cw5, p_cw1h, p_cr = 2.00, 10.00, 2.50, 4.00, 0.10
     elif "sonnet-5" in m:
         p_in, p_out, p_cw5, p_cw1h, p_cr = 2.00, 10.00, 2.50, 4.00, 0.20

@@ -46,7 +46,7 @@ MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages?beta=true"
 TRACE_ENDPOINT = "https://www.cloudflare.com/cdn-cgi/trace"
 BETA = "oauth-2025-04-20"
 WAKEUP_BETA = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14"
-WAKEUP_MODELS = ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-4-6")
+WAKEUP_MODELS = ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-5-6")
 WAKEUP_SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude."
 _WAKEUP_PROMPTS = (
     ("quota", 1),

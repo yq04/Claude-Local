@@ -1268,13 +1268,16 @@ test('noteRelayAccountRateLimited atomically updates cooldownUntilSec and sunkOr
 });
 
 test('defaultCliModel and defaultCliEffort sanitize aliases and format --model/--effort args', () => {
-  expect(RELAY_CLI_MODELS).toContain('claude-opus-5-5');
+  expect(RELAY_CLI_MODELS).toContain('claude-opus-5-6');
+  expect(RELAY_CLI_MODELS).toContain('claude-sonnet-5-6');
   expect(RELAY_CLI_EFFORTS).toContain('max');
 
-  expect(sanitizeRelayCliModel('opus')).toBe('claude-opus-5-5');
-  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-5 ')).toBe('claude-opus-5-5');
+  expect(sanitizeRelayCliModel('opus')).toBe('claude-opus-5-6');
+  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-6 ')).toBe('claude-opus-5-6');
+  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-5 ')).toBe('claude-opus-5-6');
   expect(sanitizeRelayCliModel('fable')).toBe('claude-fable-5-2');
-  expect(sanitizeRelayCliModel('sonnet')).toBe('claude-sonnet-5-5');
+  expect(sanitizeRelayCliModel('sonnet')).toBe('claude-sonnet-5-6');
+  expect(sanitizeRelayCliModel('claude-sonnet-5-5')).toBe('claude-sonnet-5-6');
   expect(sanitizeRelayCliModel('haiku')).toBe('claude-haiku-5-5');
   expect(sanitizeRelayCliModel('opusplan')).toBe('opusplan');
   expect(sanitizeRelayCliModel('unknown-model')).toBe('');
@@ -1287,9 +1290,9 @@ test('defaultCliModel and defaultCliEffort sanitize aliases and format --model/-
     default_cli_model: 'opus',
     default_cli_effort: 'max',
   });
-  expect(cfg.defaultCliModel).toBe('claude-opus-5-5');
+  expect(cfg.defaultCliModel).toBe('claude-opus-5-6');
   expect(cfg.defaultCliEffort).toBe('max');
-  expect(formatRelayCliModelEffortArgs(cfg)).toEqual(['--model', 'claude-opus-5-5', '--effort', 'max']);
+  expect(formatRelayCliModelEffortArgs(cfg)).toEqual(['--model', 'claude-opus-5-6', '--effort', 'max']);
   expect(formatRelayCliModelEffortArgs(defaultSmartRelayConfig)).toEqual([]);
 });
 
@@ -1359,13 +1362,16 @@ test('syncNativeSmartRelayConfigIfLive discards stale in-flight native reads whe
 });
 
 test('defaultCliModel and defaultCliEffort sanitize aliases and format --model/--effort args', () => {
-  expect(RELAY_CLI_MODELS).toContain('claude-opus-5-5');
+  expect(RELAY_CLI_MODELS).toContain('claude-opus-5-6');
+  expect(RELAY_CLI_MODELS).toContain('claude-sonnet-5-6');
   expect(RELAY_CLI_EFFORTS).toContain('max');
 
-  expect(sanitizeRelayCliModel('opus')).toBe('claude-opus-5-5');
-  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-5 ')).toBe('claude-opus-5-5');
+  expect(sanitizeRelayCliModel('opus')).toBe('claude-opus-5-6');
+  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-6 ')).toBe('claude-opus-5-6');
+  expect(sanitizeRelayCliModel('  CLAUDE-OPUS-5-5 ')).toBe('claude-opus-5-6');
   expect(sanitizeRelayCliModel('fable')).toBe('claude-fable-5-2');
-  expect(sanitizeRelayCliModel('sonnet')).toBe('claude-sonnet-5-5');
+  expect(sanitizeRelayCliModel('sonnet')).toBe('claude-sonnet-5-6');
+  expect(sanitizeRelayCliModel('claude-sonnet-5-5')).toBe('claude-sonnet-5-6');
   expect(sanitizeRelayCliModel('haiku')).toBe('claude-haiku-5-5');
   expect(sanitizeRelayCliModel('opusplan')).toBe('opusplan');
   expect(sanitizeRelayCliModel('unknown-model')).toBe('');
@@ -1378,9 +1384,9 @@ test('defaultCliModel and defaultCliEffort sanitize aliases and format --model/-
     default_cli_model: 'opus',
     default_cli_effort: 'max',
   });
-  expect(cfg.defaultCliModel).toBe('claude-opus-5-5');
+  expect(cfg.defaultCliModel).toBe('claude-opus-5-6');
   expect(cfg.defaultCliEffort).toBe('max');
-  expect(formatRelayCliModelEffortArgs(cfg)).toEqual(['--model', 'claude-opus-5-5', '--effort', 'max']);
+  expect(formatRelayCliModelEffortArgs(cfg)).toEqual(['--model', 'claude-opus-5-6', '--effort', 'max']);
   expect(formatRelayCliModelEffortArgs(defaultSmartRelayConfig)).toEqual([]);
 });
 

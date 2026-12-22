@@ -16,9 +16,9 @@ export const RELAY_MAX_SAME_EXIT_CONCURRENCIES = [1, 2, 3, 4, 5] as const;
 export type RelayMaxSameExitConcurrency = (typeof RELAY_MAX_SAME_EXIT_CONCURRENCIES)[number];
 export const RELAY_CLI_MODELS = [
   '',
-  'claude-opus-5-5',
+  'claude-opus-5-6',
   'claude-fable-5-2',
-  'claude-sonnet-5-5',
+  'claude-sonnet-5-6',
   'claude-haiku-5-5',
   'opusplan',
 ] as const;
@@ -590,14 +590,28 @@ export function sanitizeRelayCliModel(raw: unknown): RelayCliModel {
     case 'opus':
     case 'opus[1m]':
     case 'best':
-      return 'claude-opus-5-5';
+    case 'claude-opus-5-5':
+    case 'opus-5-5':
+    case 'opus-5.5':
+    case 'opus-5-6':
+    case 'opus-5.6':
+      return 'claude-opus-5-6';
     case 'fable':
     case 'fable[1m]':
+    case 'fable-5-2':
+    case 'fable-5.2':
       return 'claude-fable-5-2';
     case 'sonnet':
     case 'sonnet[1m]':
-      return 'claude-sonnet-5-5';
+    case 'claude-sonnet-5-5':
+    case 'sonnet-5-5':
+    case 'sonnet-5.5':
+    case 'sonnet-5-6':
+    case 'sonnet-5.6':
+      return 'claude-sonnet-5-6';
     case 'haiku':
+    case 'haiku-5-5':
+    case 'haiku-5.5':
       return 'claude-haiku-5-5';
     default:
       return '';
@@ -626,12 +640,12 @@ export function formatRelayCliModelEffortArgs(
 
 export function relayCliModelDisplayLabel(model: RelayCliModel, followLabel: string): string {
   switch (model) {
-    case 'claude-opus-5-5':
-      return 'Opus 5.5';
+    case 'claude-opus-5-6':
+      return 'Opus 5.6';
     case 'claude-fable-5-2':
       return 'Fable 5.2';
-    case 'claude-sonnet-5-5':
-      return 'Sonnet 5.5';
+    case 'claude-sonnet-5-6':
+      return 'Sonnet 5.6';
     case 'claude-haiku-5-5':
       return 'Haiku 5.5';
     case 'opusplan':

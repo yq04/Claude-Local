@@ -53,8 +53,10 @@ pub(super) const VALID_RETURN_THRESHOLDS: &[u8] = &[80, 85, 90];
 pub(super) const VALID_RELAY_HANDOFF_MODES: &[&str] = &["clean_handoff", "fork_resume"];
 pub(super) const VALID_DEFAULT_CLI_MODELS: &[&str] = &[
     "",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-fable-5-2",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
     "opus",
@@ -67,6 +69,15 @@ pub(super) const VALID_DEFAULT_CLI_MODELS: &[&str] = &[
     "sonnet[1m]",
     "fable[1m]",
 ];
+
+pub(super) fn canonicalize_default_cli_model(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "claude-opus-5-5" => "claude-opus-5-6".to_string(),
+        "claude-sonnet-5-5" => "claude-sonnet-5-6".to_string(),
+        _ => trimmed,
+    }
+}
 pub(super) const VALID_DEFAULT_CLI_EFFORTS: &[&str] = &[
     "",
     "low",
@@ -451,7 +462,7 @@ pub(crate) fn validate_config_strict(mut cfg: SmartRelayConfig) -> Result<SmartR
     if !VALID_RELAY_HANDOFF_MODES.contains(&cfg.relay_handoff_mode.as_str()) {
         return Err("relay.error.invalidRequest".into());
     }
-    cfg.default_cli_model = cfg.default_cli_model.trim().to_ascii_lowercase();
+    cfg.default_cli_model = canonicalize_default_cli_model(&cfg.default_cli_model);
     if !VALID_DEFAULT_CLI_MODELS.contains(&cfg.default_cli_model.as_str()) {
         return Err("relay.error.invalidCliModel".into());
     }
@@ -524,7 +535,7 @@ fn normalize_config_lenient(mut cfg: SmartRelayConfig) -> SmartRelayConfig {
     if !VALID_RELAY_HANDOFF_MODES.contains(&cfg.relay_handoff_mode.as_str()) {
         cfg.relay_handoff_mode = default_relay_handoff_mode();
     }
-    cfg.default_cli_model = cfg.default_cli_model.trim().to_ascii_lowercase();
+    cfg.default_cli_model = canonicalize_default_cli_model(&cfg.default_cli_model);
     if !VALID_DEFAULT_CLI_MODELS.contains(&cfg.default_cli_model.as_str()) {
         cfg.default_cli_model.clear();
     }
