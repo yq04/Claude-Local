@@ -1,5 +1,5 @@
 ﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and workspace/session-scoped claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, live transcript 429/auto-wait polling (ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, parent-first source selection for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, adaptive bounded FileStream-seek JSONL tail reading + mtime/length-cached live transcript 429/auto-wait polling (eliminating Get-Content -Tail O(N^2) freezes on multi-MB oversized-line transcripts, ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), Claude Code 2.1.354 PowerShell AST sidecar exclusion, quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, deduplicated subagent classification & verified-native-handoff fast path for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -459,7 +459,6 @@ function Assert-LocalProxyReachable {
     }
     $waitMs = if ($hostName -in @('127.0.0.1', 'localhost', '::1')) { 220 } else { 300 }
 
-    $lastErr = $null
     for ($try = 0; $try -le 2; $try++) {
         $tcp = New-Object System.Net.Sockets.TcpClient
         try {
@@ -470,7 +469,6 @@ function Assert-LocalProxyReachable {
             $tcp.EndConnect($iar)
             return
         } catch {
-            $lastErr = $_
             if ($try -lt 2) {
                 Start-Sleep -Milliseconds 200
             }
@@ -897,31 +895,63 @@ function Read-JsonlTailLines {
         [int64]$StartOffset = 0,
         [int]$MaxTail = 120
     )
-    if ($StartOffset -le 0) {
-        return @(Get-Content -LiteralPath $JsonlPath -Tail $MaxTail -Encoding UTF8 -ErrorAction SilentlyContinue)
-    }
-    $fs = New-Object System.IO.FileStream($JsonlPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    if (-not $JsonlPath -or ($MaxTail -le 0)) { return @() }
+    $fs = $null
     try {
-        if ($fs.Length -le $StartOffset) {
+        $fs = New-Object System.IO.FileStream($JsonlPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $fileLen = [int64]$fs.Length
+        $effectiveFloor = if ($StartOffset -gt 0) { [int64]$StartOffset } else { [int64]0 }
+        if ($fileLen -le $effectiveFloor) {
             return @()
         }
-        [void]$fs.Seek($StartOffset, [System.IO.SeekOrigin]::Begin)
-        $sr = New-Object System.IO.StreamReader($fs, (New-Object System.Text.UTF8Encoding($false)), $true)
-        try {
-            $queue = New-Object 'System.Collections.Generic.Queue[string]'
-            while (-not $sr.EndOfStream) {
-                $ln = $sr.ReadLine()
-                $queue.Enqueue($ln)
-                if ($queue.Count -gt $MaxTail) {
-                    [void]$queue.Dequeue()
-                }
+        $availBytes = $fileLen - $effectiveFloor
+        $windowBytes = [int64][Math]::Max(524288, ($MaxTail * 4096))
+        $maxWindowBytes = [int64]4194304
+        $minCompleteLines = [Math]::Min($MaxTail, 8)
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        while ($true) {
+            $take = [int][Math]::Min($windowBytes, $availBytes)
+            $seekStart = $fileLen - [int64]$take
+            [void]$fs.Seek($seekStart, [System.IO.SeekOrigin]::Begin)
+            $buf = New-Object byte[] $take
+            $got = 0
+            while ($got -lt $take) {
+                $n = $fs.Read($buf, $got, ($take - $got))
+                if ($n -le 0) { break }
+                $got += $n
             }
-            return $queue.ToArray()
-        } finally {
-            $sr.Dispose()
+            $text = $utf8.GetString($buf, 0, $got)
+            if (($seekStart -eq 0) -and $text.Length -gt 0 -and ([int][char]$text[0] -eq 0xFEFF)) {
+                $text = $text.Substring(1)
+            }
+            $parts = $text -split "`n"
+            $endIdx = $parts.Length - 1
+            if (($endIdx -ge 0) -and ($parts[$endIdx].TrimEnd("`r").Length -eq 0)) {
+                $endIdx--
+            }
+            $firstIdx = if ($seekStart -gt $effectiveFloor) { 1 } else { 0 }
+            $completeCount = if ($endIdx -ge $firstIdx) { ($endIdx - $firstIdx + 1) } else { 0 }
+            if (($seekStart -gt $effectiveFloor) -and ($completeCount -lt $minCompleteLines) -and ($windowBytes -lt $maxWindowBytes) -and ($windowBytes -lt $availBytes)) {
+                $windowBytes = [Math]::Min($maxWindowBytes, ($windowBytes * 2))
+                continue
+            }
+            if (($completeCount -eq 0) -and ($endIdx -ge 0)) {
+                # Single >4MiB trailing line with no internal newline: preserve tail slice for partial-JSON marker guards.
+                $fallbackLine = ([string]$parts[$endIdx]).TrimEnd("`r")
+                if ($fallbackLine) { return [string[]]@($fallbackLine) }
+                return @()
+            }
+            $takeStart = [Math]::Max($firstIdx, ($endIdx - $MaxTail + 1))
+            $out = New-Object System.Collections.Generic.List[string]
+            for ($idx = $takeStart; $idx -le $endIdx; $idx++) {
+                [void]$out.Add(([string]$parts[$idx]).TrimEnd("`r"))
+            }
+            return [string[]]$out.ToArray()
         }
+    } catch {
+        return @()
     } finally {
-        $fs.Dispose()
+        if ($null -ne $fs) { $fs.Dispose() }
     }
 }
 
@@ -994,13 +1024,34 @@ function Test-SingleJsonlRateLimited {
     param(
         [string]$JsonlPath,
         [int64]$StartOffset = 0,
-        [datetime]$RunStartUtc = [DateTime]::MinValue
+        [datetime]$RunStartUtc = [DateTime]::MinValue,
+        [hashtable]$ScanCache = $null
     )
     if (-not $JsonlPath -or -not (Test-Path -LiteralPath $JsonlPath -PathType Leaf)) {
         return $false
     }
+    $cacheStamp = ''
+    if ($null -ne $ScanCache) {
+        try {
+            $fi = Get-Item -LiteralPath $JsonlPath -Force -ErrorAction Stop
+            $cacheStamp = ('{0}:{1}:{2}' -f $fi.Length, $fi.LastWriteTimeUtc.Ticks, $StartOffset)
+            if ($ScanCache.ContainsKey($JsonlPath)) {
+                $cachedEntry = $ScanCache[$JsonlPath]
+                if ($null -ne $cachedEntry -and $cachedEntry.Stamp -eq $cacheStamp) {
+                    return [bool]$cachedEntry.RateLimited
+                }
+            }
+        } catch {
+            $cacheStamp = ''
+        }
+    }
     $lines = @(Read-JsonlTailLines -JsonlPath $JsonlPath -StartOffset $StartOffset -MaxTail 120)
-    if ($lines.Count -eq 0) { return $false }
+    if ($lines.Count -eq 0) {
+        if ($null -ne $ScanCache -and $cacheStamp) {
+            $ScanCache[$JsonlPath] = @{ Stamp = $cacheStamp; RateLimited = $false }
+        }
+        return $false
+    }
 
     $cutoff = if ($RunStartUtc -gt [DateTime]::MinValue) { $RunStartUtc.AddSeconds(-5) } else { [DateTime]::MinValue }
     $sawRateLimit = $false
@@ -1046,6 +1097,9 @@ function Test-SingleJsonlRateLimited {
             $sawRateLimit = $true
         }
     }
+    if ($null -ne $ScanCache -and $cacheStamp) {
+        $ScanCache[$JsonlPath] = @{ Stamp = $cacheStamp; RateLimited = [bool]$sawRateLimit }
+    }
     return $sawRateLimit
 }
 
@@ -1054,9 +1108,10 @@ function Test-TranscriptRateLimited {
         [string]$JsonlPath,
         [int64]$StartOffset = 0,
         [datetime]$RunStartUtc = [DateTime]::MinValue,
-        [hashtable]$PreRunOffsets = @{}
+        [hashtable]$PreRunOffsets = @{},
+        [hashtable]$ScanCache = $null
     )
-    if (Test-SingleJsonlRateLimited -JsonlPath $JsonlPath -StartOffset $StartOffset -RunStartUtc $RunStartUtc) {
+    if (Test-SingleJsonlRateLimited -JsonlPath $JsonlPath -StartOffset $StartOffset -RunStartUtc $RunStartUtc -ScanCache $ScanCache) {
         return $true
     }
     if (-not $JsonlPath) { return $false }
@@ -1071,7 +1126,7 @@ function Test-TranscriptRateLimited {
             Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and $_.LastWriteTimeUtc -ge $cutoff })
         foreach ($sf in $subFiles) {
             $subOffset = if ($PreRunOffsets -and $PreRunOffsets.ContainsKey($sf.FullName)) { [int64]$PreRunOffsets[$sf.FullName] } else { [int64]0 }
-            if (Test-SingleJsonlRateLimited -JsonlPath $sf.FullName -StartOffset $subOffset -RunStartUtc $RunStartUtc) {
+            if (Test-SingleJsonlRateLimited -JsonlPath $sf.FullName -StartOffset $subOffset -RunStartUtc $RunStartUtc -ScanCache $ScanCache) {
                 return $true
             }
         }
@@ -2642,20 +2697,6 @@ public static bool TrySendEnter() {
     return WriteRecordsToConIn(enterRecs);
 }
 
-public static bool TrySendClearAndSlashExit() {
-    if (!TrySendClearDraft()) return false;
-    System.Threading.Thread.Sleep(60);
-    if (!TrySendSlashExitLiteral()) return false;
-    System.Threading.Thread.Sleep(150);
-    return TrySendEnter();
-}
-
-public static bool TrySendExitLine() {
-    if (!TrySendStandaloneEscape()) return false;
-    System.Threading.Thread.Sleep(150);
-    return TrySendClearAndSlashExit();
-}
-
 public static bool TrySendBackgroundChoiceKey() {
     // Select option "2. Move to background and exit" in Claude Code's /exit interstitial modal.
     // Never send Escape here: Escape cancels the modal into "Stay".
@@ -2844,7 +2885,7 @@ function Test-HasActiveExternalWorker {
         if ($pName -match '^(?i)(agy|codex)(\.exe)?$') {
             return $true
         }
-        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules)') { continue }
+        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules|-EncodedCommand\s+[A-Za-z0-9+/=]*(?:AGEAcgBzAGUAUwBjAHIAaQBwAHQAPQ|cABhAHIAcwBlAFMAYwByAGkAcAB0AD0|AHAAYQByAHMAZQBTAGMAcgBpAHAAdAA9))') { continue }
         if ($pName -match '^(?i)(pwsh|powershell)(\.exe)?$') {
             if ($pCmd -match '(?i)(claude-relay\.ps1|claude-subagent\.ps1)') { continue }
             if ($pCmd -match '(?i)(?:^|[\s"''\\/])(?:agy|codex|gemini|gpt|argon|carbon|hydrogen)(?:\.exe|[-_][A-Za-z0-9_-]+\.(?:ps1|py|mjs|js))?(?=$|[\s"''])' -or
@@ -2875,7 +2916,7 @@ function Test-HasLiveChildShellOrWork {
         $pName = [string]$p.Name
         $pCmd = [string]$p.CommandLine
         if ($pName -match '^(?i)(conhost|OpenConsole|werfault)(\.exe)?$') { continue }
-        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules)') { continue }
+        if ($pCmd -match '(?i)(sentinel_hook\.|claude_quota\.py|mock_driver\.py|mcp[-_]?server|--mcp|\bnpx\b|\buvx\b|dual[-_]?collab|claude-local(?:\.exe|\.cmd)?\b(?:\s+--orchestrate|\s+--status|\s+--quota|\s+--relay)|node_modules|-EncodedCommand\s+[A-Za-z0-9+/=]*(?:AGEAcgBzAGUAUwBjAHIAaQBwAHQAPQ|cABhAHIAcwBlAFMAYwByAGkAcAB0AD0|AHAAYQByAHMAZQBTAGMAcgBpAHAAdAA9))') { continue }
         if ($pName -match '^(?i)(agy|codex|pwsh|powershell|bash|sh|cmd)(\.exe)?$') {
             return $true
         }
@@ -3117,6 +3158,8 @@ function Get-InterruptedSubagentsSummary {
             }
         }
 
+        $candidatesByStem = @{}
+        $orderedStems = New-Object System.Collections.Generic.List[string]
         foreach ($sid in $sessionIds) {
             foreach ($d in $candidateDirs) {
                 $subDir = Join-Path (Join-Path $d.FullName $sid) 'subagents'
@@ -3124,64 +3167,82 @@ function Get-InterruptedSubagentsSummary {
                 $subDirItem = Get-Item -LiteralPath $subDir -Force -ErrorAction SilentlyContinue
                 if ($null -eq $subDirItem -or (($subDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { continue }
 
-                $metaMap = @{}
-                $jsonlMap = @{}
                 foreach ($mf in @(Get-ChildItem -LiteralPath $subDir -Filter '*.meta.json' -File -ErrorAction SilentlyContinue)) {
                     if (($mf.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     $stem = $mf.Name.Substring(0, $mf.Name.Length - '.meta.json'.Length)
-                    $metaMap[$stem] = $mf
+                    $key = $stem.ToLowerInvariant()
+                    if (-not $candidatesByStem.ContainsKey($key)) {
+                        $candidatesByStem[$key] = @{ Stem = $stem; Meta = $mf; Jsonl = $null }
+                        [void]$orderedStems.Add($key)
+                    } else {
+                        $curMeta = $candidatesByStem[$key].Meta
+                        if ($null -eq $curMeta -or $mf.LastWriteTimeUtc -gt $curMeta.LastWriteTimeUtc) {
+                            $candidatesByStem[$key].Meta = $mf
+                        }
+                    }
                 }
                 foreach ($jf in @(Get-ChildItem -LiteralPath $subDir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
                     if (($jf.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     $stem = [IO.Path]::GetFileNameWithoutExtension($jf.Name)
-                    $jsonlMap[$stem] = $jf
-                }
-                $allStems = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-                foreach ($k in $metaMap.Keys) { [void]$allStems.Add([string]$k) }
-                foreach ($k in $jsonlMap.Keys) { [void]$allStems.Add([string]$k) }
-                foreach ($stem in @($allStems | Sort-Object)) {
-                    $mf = if ($metaMap.ContainsKey($stem)) { $metaMap[$stem] } else { $null }
-                    $jf = if ($jsonlMap.ContainsKey($stem)) { $jsonlMap[$stem] } else { $null }
-                    $finished = $false
-                    $agentType = 'subagent'
-                    $agentId = if ($stem -like 'agent-*') { $stem.Substring(6) } else { $stem }
-                    if ($null -ne $mf) {
-                        try {
-                            $mObj = (Get-Content -LiteralPath $mf.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
-                            $finProp = Get-SafeProp $mObj @('finished') $null
-                            if ($null -ne $finProp) { $finished = [bool]$finProp }
-                            $at = ([string](Get-SafeProp $mObj @('agentType', 'agent_type', 'subagent_type') '')).Trim()
-                            if ($at) { $agentType = $at }
-                            $aid = ([string](Get-SafeProp $mObj @('agentId', 'agent_id', 'id') '')).Trim()
-                            if ($aid) { $agentId = $aid }
-                        } catch {}
-                    }
-                    $metaRecent = ($null -ne $mf -and $mf.LastWriteTimeUtc -ge $cutoff)
-                    $jsonlRecent = ($null -ne $jf -and $jf.LastWriteTimeUtc -ge $cutoff)
-                    if ((-not $metaRecent) -and (-not $jsonlRecent) -and $finished) {
-                        continue
-                    }
-                    $jPath = if ($null -ne $jf) { $jf.FullName } else { '' }
-                    $bucket = Classify-SubagentTranscript -JsonlPath $jPath -RunStartUtc $RunStartUtc
-                    if ($finished -and $bucket -eq 'interrupted') {
-                        continue
-                    }
-                    if ($seenIds.Add($agentId)) {
-                        $safeType = [regex]::Replace($agentType, '[^\w\-\.:]', '')
-                        $safeType = [regex]::Replace($safeType, '(?i)\bpro-pool-worker\b', 'local-task-worker')
-                        if (-not $safeType) { $safeType = 'subagent' }
-                        $safeId = [regex]::Replace($agentId, '[^\w\-]', '')
-                        if (-not $safeId) { $safeId = 'unknown' }
-                        $safePath = if ($jPath) { $jPath -replace '\\', '/' } else { '(no transcript)' }
-                        [void]$items.Add(@{
-                            Bucket         = $bucket
-                            AgentId        = $safeId
-                            AgentType      = $safeType
-                            TranscriptPath = $safePath
-                        })
+                    $key = $stem.ToLowerInvariant()
+                    if (-not $candidatesByStem.ContainsKey($key)) {
+                        $candidatesByStem[$key] = @{ Stem = $stem; Meta = $null; Jsonl = $jf }
+                        [void]$orderedStems.Add($key)
+                    } else {
+                        $curJsonl = $candidatesByStem[$key].Jsonl
+                        if ($null -eq $curJsonl -or $jf.LastWriteTimeUtc -gt $curJsonl.LastWriteTimeUtc) {
+                            $candidatesByStem[$key].Jsonl = $jf
+                        }
                     }
                 }
+                break
             }
+        }
+
+        foreach ($stemKey in @($orderedStems | Sort-Object)) {
+            $pair = $candidatesByStem[$stemKey]
+            $stem = [string]$pair.Stem
+            $mf = $pair.Meta
+            $jf = $pair.Jsonl
+            $finished = $false
+            $agentType = 'subagent'
+            $agentId = if ($stem -like 'agent-*') { $stem.Substring(6) } else { $stem }
+            if ($null -ne $mf) {
+                try {
+                    $mObj = (Get-Content -LiteralPath $mf.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
+                    $finProp = Get-SafeProp $mObj @('finished') $null
+                    if ($null -ne $finProp) { $finished = [bool]$finProp }
+                    $at = ([string](Get-SafeProp $mObj @('agentType', 'agent_type', 'subagent_type') '')).Trim()
+                    if ($at) { $agentType = $at }
+                    $aid = ([string](Get-SafeProp $mObj @('agentId', 'agent_id', 'id') '')).Trim()
+                    if ($aid) { $agentId = $aid }
+                } catch {}
+            }
+            $safeId = [regex]::Replace($agentId, '[^\w\-]', '')
+            if (-not $safeId) { $safeId = 'unknown' }
+            if (-not $seenIds.Add($safeId)) {
+                continue
+            }
+            $metaRecent = ($null -ne $mf -and $mf.LastWriteTimeUtc -ge $cutoff)
+            $jsonlRecent = ($null -ne $jf -and $jf.LastWriteTimeUtc -ge $cutoff)
+            if ((-not $metaRecent) -and (-not $jsonlRecent) -and $finished) {
+                continue
+            }
+            $jPath = if ($null -ne $jf) { $jf.FullName } else { '' }
+            $bucket = Classify-SubagentTranscript -JsonlPath $jPath -RunStartUtc $RunStartUtc
+            if ($finished -and $bucket -eq 'interrupted') {
+                continue
+            }
+            $safeType = [regex]::Replace($agentType, '[^\w\-\.:]', '')
+            $safeType = [regex]::Replace($safeType, '(?i)\bpro-pool-worker\b', 'local-task-worker')
+            if (-not $safeType) { $safeType = 'subagent' }
+            $safePath = if ($jPath) { $jPath -replace '\\', '/' } else { '(no transcript)' }
+            [void]$items.Add(@{
+                Bucket         = $bucket
+                AgentId        = $safeId
+                AgentType      = $safeType
+                TranscriptPath = $safePath
+            })
         }
     }
 
@@ -3349,10 +3410,19 @@ function Remove-HandoffSensitiveText {
     param([string]$Text, [string[]]$Literals = @(), [int]$MaxLen = 0)
     if ($null -eq $Text) { return '' }
     $t = [string]$Text
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    if ($MaxLen -gt 0 -and $t.Length -gt ($MaxLen + 4096)) {
+        $t = $t.Substring(0, ($MaxLen + 4096))
+    }
+    if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+        $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    }
+    if ($t.IndexOf('cli-slots', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    }
+    if ($t.IndexOf('.claude', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    }
     $t = Remove-RelayAndChineseSwitchMarkers -Text $t
     $t = Remove-HandoffAliasLiterals -Text $t -Literals $Literals
     $t = [regex]::Replace($t, '(?i)\bsk-ant-[A-Za-z0-9_\-]+', '[token]')
@@ -3379,26 +3449,38 @@ function Read-HandoffTextWindow {
     try {
         $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $len = [int64]$fs.Length
-        $take = [int][Math]::Min([int64]$MaxBytes, $len)
-        $start = if ($Head) { [int64]0 } else { [int64]($len - $take) }
-        [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
-        $buf = New-Object byte[] $take
-        $got = 0
-        while ($got -lt $take) {
-            $n = $fs.Read($buf, $got, ($take - $got))
-            if ($n -le 0) { break }
-            $got += $n
+        if ($len -le 0) { return [string[]]@() }
+        $windowBytes = [int64][Math]::Max(4096, $MaxBytes)
+        $maxExpandedBytes = if ($Head) { $windowBytes } else { [int64][Math]::Max($windowBytes, 4194304) }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        while ($true) {
+            $take = [int][Math]::Min($windowBytes, $len)
+            $start = if ($Head) { [int64]0 } else { [int64]($len - [int64]$take) }
+            [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+            $buf = New-Object byte[] $take
+            $got = 0
+            while ($got -lt $take) {
+                $n = $fs.Read($buf, $got, ($take - $got))
+                if ($n -le 0) { break }
+                $got += $n
+            }
+            $text = $utf8.GetString($buf, 0, $got)
+            if (($start -eq 0) -and $text.Length -gt 0 -and ([int][char]$text[0] -eq 0xFEFF)) {
+                $text = $text.Substring(1)
+            }
+            $parts = $text -split "`n"
+            $lines = New-Object System.Collections.Generic.List[string]
+            for ($i = 0; $i -lt $parts.Length; $i++) {
+                if ((-not $Head) -and ($start -gt 0) -and ($i -eq 0)) { continue }
+                if ($Head -and ($len -gt $take) -and ($i -eq ($parts.Length - 1))) { continue }
+                $ln = ([string]$parts[$i]).TrimEnd("`r")
+                if ($ln.Trim()) { [void]$lines.Add($ln) }
+            }
+            if ($Head -or ($start -le 0) -or ($lines.Count -ge 8) -or ($windowBytes -ge $maxExpandedBytes)) {
+                return [string[]]$lines.ToArray()
+            }
+            $windowBytes = [Math]::Min($maxExpandedBytes, $windowBytes * 2)
         }
-        $text = (New-Object System.Text.UTF8Encoding($false)).GetString($buf, 0, $got)
-        $parts = $text -split "`n"
-        $lines = New-Object System.Collections.Generic.List[string]
-        for ($i = 0; $i -lt $parts.Length; $i++) {
-            if ((-not $Head) -and ($start -gt 0) -and ($i -eq 0)) { continue }
-            if ($Head -and ($len -gt $take) -and ($i -eq ($parts.Length - 1))) { continue }
-            $ln = ([string]$parts[$i]).TrimEnd("`r")
-            if ($ln.Trim()) { [void]$lines.Add($ln) }
-        }
-        return [string[]]$lines.ToArray()
     } catch {
         return [string[]]@()
     } finally {
@@ -3597,10 +3679,16 @@ function Format-NeutralCheckpointMarkdown {
     if ($null -eq $RawText) { return '' }
     $t = ([string]$RawText) -replace "`r`n", "`n"
     $t = [regex]::Replace($t, '(?im)^- RateLimited:\s*`?true`?\s*\n?', '')
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]subagent-outputs[\\/](sub-\d+\.md)', 'subagent-outputs/$1')
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    if ($t.IndexOf('subagent-outputs', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]subagent-outputs[\\/](sub-\d+\.md)', 'subagent-outputs/$1')
+    }
+    if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+        $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    }
+    if ($t.IndexOf('cli-slots', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    }
     $t = [regex]::Replace($t, '(?i)^#\s*Account Switch Handoff Checkpoint\b', '# Local Workspace Checkpoint', [System.Text.RegularExpressions.RegexOptions]::Multiline)
     $t = [regex]::Replace($t, '(?i)^##\s*Anti-Ban Rules\b', '## Continuation Guidelines', [System.Text.RegularExpressions.RegexOptions]::Multiline)
     $t = [regex]::Replace($t, '(?i)\bpre-switch subagent or foreign account session\b', 'earlier session or prior task ID')
@@ -3656,15 +3744,12 @@ function Publish-NeutralCheckpointBundle {
     }
 }
 
-function Resolve-RelayHandoffFiles {
+function Resolve-VerifiedNativeRelayHandoff {
     param(
         $SwitchResp,
-        [string]$AppDataDir,
         [string]$JsonlPath = '',
         [string]$ExpectedSessionId = '',
-        [string]$WorkingDir = '',
-        [object[]]$SubagentItems = @(),
-        [string[]]$Literals = @()
+        [string]$WorkingDir = ''
     )
     $native = ([string](Get-SafeProp $SwitchResp @('handoff_md_path', 'handoffMdPath') '')).Trim()
     $nativeJson = ([string](Get-SafeProp $SwitchResp @('handoff_json_path', 'handoffJsonPath') '')).Trim()
@@ -3689,6 +3774,109 @@ function Resolve-RelayHandoffFiles {
                 }
             }
         } catch {}
+    }
+    return $null
+}
+
+function Get-SessionSubagentIdLiterals {
+    param(
+        [string]$ClaudeDir,
+        [string]$WorkingDir,
+        [string]$SessionId,
+        [string]$ContinuedSessionId = ''
+    )
+    $ids = New-Object System.Collections.Generic.List[string]
+    if (-not $ClaudeDir) { return [string[]]@() }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $sessionIds = New-Object System.Collections.Generic.List[string]
+    foreach ($s in @($SessionId, $ContinuedSessionId)) {
+        if ($s -and $s.Trim() -and ($sessionIds -notcontains $s.Trim())) {
+            [void]$sessionIds.Add($s.Trim())
+        }
+    }
+    if ($sessionIds.Count -eq 0) { return [string[]]@() }
+    $projRoot = Join-Path $ClaudeDir 'projects'
+    if (Test-Path -LiteralPath $projRoot -PathType Container) {
+        $slug = ConvertTo-ProjectSlug $WorkingDir
+        $candidateDirs = @()
+        if ($slug) {
+            $sd = Join-Path $projRoot $slug
+            if (Test-Path -LiteralPath $sd -PathType Container) { $candidateDirs += Get-Item -LiteralPath $sd }
+        }
+        foreach ($d in @(Get-ChildItem -LiteralPath $projRoot -Directory -ErrorAction SilentlyContinue)) {
+            if (-not ($candidateDirs | Where-Object { $_.FullName -ieq $d.FullName })) { $candidateDirs += $d }
+        }
+        foreach ($sid in $sessionIds) {
+            foreach ($d in $candidateDirs) {
+                $subDir = Join-Path (Join-Path $d.FullName $sid) 'subagents'
+                if (-not (Test-Path -LiteralPath $subDir -PathType Container)) { continue }
+                $subDirItem = Get-Item -LiteralPath $subDir -Force -ErrorAction SilentlyContinue
+                if ($null -eq $subDirItem -or (($subDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { continue }
+                foreach ($f in @(Get-ChildItem -LiteralPath $subDir -File -ErrorAction SilentlyContinue)) {
+                    if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    $nm = $f.Name
+                    $stem = ''
+                    if ($nm.EndsWith('.meta.json', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $stem = $nm.Substring(0, $nm.Length - '.meta.json'.Length)
+                        if ($f.Length -le 65536) {
+                            try {
+                                $mObj = (Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
+                                $mAid = [regex]::Replace(([string](Get-SafeProp $mObj @('agentId', 'agent_id', 'id') '')).Trim(), '[^\w\-]', '')
+                                if ($mAid -and $seen.Add($mAid)) { [void]$ids.Add($mAid) }
+                            } catch {}
+                        }
+                    } elseif ($nm.EndsWith('.jsonl', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $stem = $nm.Substring(0, $nm.Length - '.jsonl'.Length)
+                    }
+                    if (-not $stem) { continue }
+                    $aid = if ($stem -like 'agent-*') { $stem.Substring(6) } else { $stem }
+                    $safeId = [regex]::Replace($aid, '[^\w\-]', '')
+                    if ($safeId -and $seen.Add($safeId)) { [void]$ids.Add($safeId) }
+                }
+                break
+            }
+        }
+    }
+    $jobsDir = Join-Path $ClaudeDir 'jobs'
+    if (Test-Path -LiteralPath $jobsDir -PathType Container) {
+        foreach ($jd in @(Get-ChildItem -LiteralPath $jobsDir -Directory -ErrorAction SilentlyContinue)) {
+            if (($jd.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $adoptPath = Join-Path $jd.FullName 'adopt.json'
+            if (-not (Test-Path -LiteralPath $adoptPath -PathType Leaf)) { continue }
+            try {
+                $aItem = Get-Item -LiteralPath $adoptPath -Force -ErrorAction Stop
+                if ((($aItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ($aItem.Length -gt 524288)) { continue }
+                $aObj = (Get-Content -LiteralPath $adoptPath -Raw -Encoding UTF8) | ConvertFrom-Json
+                $agentsArr = Get-SafeProp $aObj @('agents') $null
+                if ($null -ne $agentsArr) {
+                    foreach ($ag in @($agentsArr)) {
+                        $agId = [regex]::Replace(([string](Get-SafeProp $ag @('agentId', 'agent_id', 'id') '')).Trim(), '[^\w\-]', '')
+                        if ($agId -and $seen.Add($agId)) { [void]$ids.Add($agId) }
+                    }
+                }
+            } catch {}
+        }
+    }
+    return [string[]]$ids.ToArray()
+}
+
+function Resolve-RelayHandoffFiles {
+    param(
+        $SwitchResp,
+        [string]$AppDataDir,
+        [string]$JsonlPath = '',
+        [string]$ExpectedSessionId = '',
+        [string]$WorkingDir = '',
+        [object[]]$SubagentItems = @(),
+        [string[]]$Literals = @()
+    )
+    $verifiedNative = Resolve-VerifiedNativeRelayHandoff `
+        -SwitchResp $SwitchResp `
+        -JsonlPath $JsonlPath `
+        -ExpectedSessionId $ExpectedSessionId `
+        -WorkingDir $WorkingDir
+    if ($null -ne $verifiedNative) {
+        return $verifiedNative
     }
     try {
         $snapshotDir = Join-Path $relayTempDir ('handoff-' + [guid]::NewGuid().ToString('N'))
@@ -3771,10 +3959,16 @@ function Remove-ForkVisibleSensitiveText {
         $kept = @(($t -split "`n") | Where-Object { $_ -notmatch '[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+' })
         $t = ($kept -join "`n")
     }
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+        $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    }
+    if ($t.IndexOf('cli-slots', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    }
+    if ($t.IndexOf('.claude', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    }
     $t = Remove-RelayAndChineseSwitchMarkers -Text $t
     $t = Remove-HandoffAliasLiterals -Text $t -Literals $Aliases
     $t = [regex]::Replace($t, '(?i)[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+', '[email]')
@@ -4063,6 +4257,7 @@ function Invoke-ClaudeRelayChild {
         $timedOutLogged = $false
         $lastTimeoutPollUtc = [DateTime]::MinValue
         $tickCount = 0
+        $liveRateScanCache = @{}
         $retryDelaysMs = @(2500, 3500, 4500, 5500, 6500, 8000)
         $workDir = (Get-Location).Path
 
@@ -4092,7 +4287,7 @@ function Invoke-ClaudeRelayChild {
                     } else {
                         [int64]0
                     }
-                    if (Test-TranscriptRateLimited -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc -PreRunOffsets $PreRunOffsets) {
+                    if (Test-TranscriptRateLimited -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc -PreRunOffsets $PreRunOffsets -ScanCache $liveRateScanCache) {
                         $liveDetectedRateLimit = $true
                         if (Test-TranscriptAutoContinueNotice -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc) {
                             $sawAutoContinueNotice = $true
@@ -5302,14 +5497,26 @@ try {
                 -ParentSessionId $parentSessionId `
                 -ParentJsonlPath $parentJsonlPath `
                 -ContinuedSessionId $continuedSessionId
-            $subItemsRaw = Get-InterruptedSubagentsSummary `
-                -ClaudeDir $claudeDir `
-                -WorkingDir (Get-Location).Path `
-                -SessionId $parentSessionId `
-                -ContinuedSessionId $continuedSessionId `
-                -RunStartUtc $runStartUtc `
-                -AsItems
-            $subItems = @(@($subItemsRaw) | Where-Object { $_ -is [hashtable] })
+            $verifiedNativePre = if ($effHandoffMode -ne 'fork_resume') {
+                Resolve-VerifiedNativeRelayHandoff `
+                    -SwitchResp $switchResp `
+                    -JsonlPath $crossSrcJsonl `
+                    -ExpectedSessionId $discoveredSessionId `
+                    -WorkingDir (Get-Location).Path
+            } else {
+                $null
+            }
+            $subItems = @()
+            if ($null -eq $verifiedNativePre) {
+                $subItemsRaw = Get-InterruptedSubagentsSummary `
+                    -ClaudeDir $claudeDir `
+                    -WorkingDir (Get-Location).Path `
+                    -SessionId $parentSessionId `
+                    -ContinuedSessionId $continuedSessionId `
+                    -RunStartUtc $runStartUtc `
+                    -AsItems
+                $subItems = @(@($subItemsRaw) | Where-Object { $_ -is [hashtable] })
+            }
             $handoffLiteralsList = New-Object System.Collections.Generic.List[string]
             foreach ($lit in @($parentSessionId, $continuedSessionId, $knownSessionId, $postActiveId, $switchedTargetId, $switchFromId)) {
                 if ($lit) { [void]$handoffLiteralsList.Add([string]$lit) }
@@ -5335,9 +5542,15 @@ try {
                     }
                 }
             }
-            foreach ($si in $subItems) {
-                $siId = [string](Get-SafeProp $si @('AgentId') '')
-                if ($siId) { [void]$handoffLiteralsList.Add($siId) }
+            if ($null -ne $verifiedNativePre) {
+                foreach ($fastAid in @(Get-SessionSubagentIdLiterals -ClaudeDir $claudeDir -WorkingDir (Get-Location).Path -SessionId $parentSessionId -ContinuedSessionId $continuedSessionId)) {
+                    if ($fastAid) { [void]$handoffLiteralsList.Add([string]$fastAid) }
+                }
+            } else {
+                foreach ($si in $subItems) {
+                    $siId = [string](Get-SafeProp $si @('AgentId') '')
+                    if ($siId) { [void]$handoffLiteralsList.Add($siId) }
+                }
             }
             $handoffLiteralsArr = [string[]]$handoffLiteralsList.ToArray()
             $handoffAliasesArr = [string[]]$handoffAliasesList.ToArray()

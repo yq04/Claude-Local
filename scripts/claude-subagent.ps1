@@ -1,5 +1,5 @@
 ﻿# [INPUT]: Prompt, PromptFile, or piped stdin; optional AccountId/SessionTag/Resume/Model/Effort/OutputFile/MaxWaitSeconds/MaxFailovers/ReadOnly/Status; and claude-local.exe --orchestrate.
-# [OUTPUT]: Direct/TUN-safe case-variant proxy locks and no automatic replay after a potentially mutating turn, Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a neutral [Workspace Checkpoint] distilled scrubbed prompt + auto-memory write guard + 64-hex/ai.local.claude-local/alias redaction: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), read-only tool aware mutating guard, neutral -Status capacity summary, and neutral [task-trace] session=<uuid> footer (zero account/slot/failover leakage into tool output).
+# [OUTPUT]: Direct/TUN-safe case-variant proxy locks and no automatic replay after a potentially mutating turn, Slot-isolated headless claude.exe execution with expanded credential/telemetry/proxy env scrubbing, fail-closed HTTP proxy preflight, 20s cross-process jitter support, humanized 429/auth failover breather, 429/auth cooldown reporting on slot_release, single same-slot jittered retry without cooldown for -ReadOnly transient mid-response stream drops, -Resume owning-slot discovery, anti-ban cross-slot failover (fresh session on the new slot with a neutral [Workspace Checkpoint] distilled scrubbed prompt + adaptive bounded tail window + auto-memory write guard + 64-hex/ai.local.claude-local/alias redaction: no transcript copy, no session id reuse, no --resume on a non-owning slot; --resume strictly on the owning slot), streaming O(1)-memory read-only tool & conversation guards (gated strictly on early failover candidates), neutral -Status capacity summary, and neutral [task-trace] session=<uuid> footer (zero account/slot/failover leakage into tool output).
 # [POS]: Independent multi-account subagent runner installed to ~/.local/bin/claude-subagent.ps1; never touches ~/.claude or stops running claude.exe.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing subagent parameters or orchestrator schema.
 param(
@@ -75,10 +75,16 @@ function Remove-RunnerPathLeaks {
     param([string]$Text)
     if ($null -eq $Text) { return '' }
     $t = [string]$Text
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]Programs[\\/]Claude-Local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+        $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    }
+    if ($t.IndexOf('Claude-Local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]Programs[\\/]Claude-Local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+    }
+    if ($t.IndexOf('cli-slots', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    }
     $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[task-runner]')
     $t = [regex]::Replace($t, '(?i)\[CL-SLOT-TRACE\][^\r\n]*', '[task-trace]')
     $t = [regex]::Replace($t, '(?i)\bpro-pool-worker\b', 'local-task-worker')
@@ -703,10 +709,14 @@ function Test-SlotSessionHasMutatingToolUse {
         }
         foreach ($f in $files) {
             if ($null -eq $f) { continue }
+            $fs = $null
+            $sr = $null
             try {
-                $lines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8 -ErrorAction SilentlyContinue)
-                foreach ($ln in $lines) {
-                    if (-not $ln -or -not $ln.Trim()) { continue }
+                $fs = New-Object System.IO.FileStream($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs, (New-Object System.Text.UTF8Encoding($false)), $true)
+                while (-not $sr.EndOfStream) {
+                    $ln = $sr.ReadLine()
+                    if (-not $ln -or ($ln.IndexOf('tool_use', [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) { continue }
                     try {
                         $entry = $ln | ConvertFrom-Json
                         $msg = Get-SafeProp $entry @('message') $entry
@@ -731,123 +741,65 @@ function Test-SlotSessionHasMutatingToolUse {
                         }
                     }
                 }
-            } catch {}
+            } catch {
+            } finally {
+                if ($null -ne $sr) { $sr.Dispose() }
+                if ($null -ne $fs) { $fs.Dispose() }
+            }
         }
     } catch {}
     return $false
 }
 
-function Sanitize-TranscriptLines {
-    param([string[]]$RawLines)
-    $filtered = New-Object System.Collections.ArrayList
-    foreach ($ln in $RawLines) {
-        if ($null -eq $ln -or -not $ln.Trim()) { continue }
-        $parsed = $null
-        try { $parsed = $ln | ConvertFrom-Json } catch { $parsed = $null }
-        if ($null -ne $parsed) {
-            $recType = [string](Get-SafeProp $parsed @('type') '')
-            if ($recType -eq 'session-owner' -or $recType -eq 'bridge-session' -or $recType -like 'api-request*') {
-                continue
-            }
+function Test-SlotTranscriptHasConversation {
+    param([string]$JsonlPath)
+    if (-not $JsonlPath -or (-not (Test-Path -LiteralPath $JsonlPath -PathType Leaf)) -or (-not (Test-NotReparsePoint $JsonlPath))) {
+        return $false
+    }
+    $fs = $null
+    $sr = $null
+    try {
+        $fs = New-Object System.IO.FileStream($JsonlPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $sr = New-Object System.IO.StreamReader($fs, (New-Object System.Text.UTF8Encoding($false)), $true)
+        while (-not $sr.EndOfStream) {
+            $ln = $sr.ReadLine()
+            if (-not $ln -or -not $ln.Trim()) { continue }
+            $parsed = $null
+            try { $parsed = $ln | ConvertFrom-Json } catch { $parsed = $null }
+            if ($null -eq $parsed) { continue }
+            $rt = [string](Get-SafeProp $parsed @('type') '')
+            if ($rt -ne 'user' -and $rt -ne 'assistant') { continue }
+            if ([bool](Get-SafeProp $parsed @('isApiErrorMessage', 'is_api_error_message') $false)) { continue }
+            $rMsg = Get-SafeProp $parsed @('message') $parsed
+            $rModel = ([string](Get-SafeProp $rMsg @('model') (Get-SafeProp $parsed @('model') ''))).Trim()
+            if ($rModel -eq '<synthetic>') { continue }
+            return $true
         }
-        [void]$filtered.Add(@{ Raw = $ln; Obj = $parsed })
+    } catch {
+    } finally {
+        if ($null -ne $sr) { $sr.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
     }
-
-    # Drop trailing synthetic/isApiErrorMessage == true entries (rate_limit / auth / stream-drop errors)
-    while ($filtered.Count -gt 0) {
-        $last = $filtered[$filtered.Count - 1]
-        if ($null -ne $last.Obj) {
-            $lastMsg = Get-SafeProp $last.Obj @('message') $last.Obj
-            $lastModel = ([string](Get-SafeProp $lastMsg @('model') (Get-SafeProp $last.Obj @('model') ''))).Trim()
-            if ([bool](Get-SafeProp $last.Obj @('isApiErrorMessage', 'is_api_error_message') $false) -or ($lastModel -eq '<synthetic>')) {
-                $filtered.RemoveAt($filtered.Count - 1)
-                continue
-            }
-        }
-        break
-    }
-
-    # Collect completed tool_result IDs across all remaining records
-    $completedToolIds = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($rec in $filtered) {
-        if ($null -eq $rec.Obj) { continue }
-        $msg = Get-SafeProp $rec.Obj @('message') $rec.Obj
-        $content = Get-SafeProp $msg @('content') $null
-        if ($null -ne $content -and ($content -isnot [string])) {
-            foreach ($blk in @($content)) {
-                $bType = [string](Get-SafeProp $blk @('type') '')
-                if ($bType -eq 'tool_result') {
-                    $tuid = [string](Get-SafeProp $blk @('tool_use_id', 'toolUseId') '')
-                    if ($tuid) { [void]$completedToolIds.Add($tuid) }
-                }
-            }
-        }
-    }
-
-    # Drop trailing unpaired tool_use blocks lacking a tool_result
-    for ($idx = $filtered.Count - 1; $idx -ge 0; $idx--) {
-        $rec = $filtered[$idx]
-        if ($null -eq $rec.Obj) { continue }
-        $recType = [string](Get-SafeProp $rec.Obj @('type') '')
-        if ($recType -eq 'user') { break }
-        if ($recType -ne 'assistant') { continue }
-
-        $msg = Get-SafeProp $rec.Obj @('message') $null
-        $hasMsgWrapper = ($null -ne $msg)
-        $targetObj = if ($hasMsgWrapper) { $msg } else { $rec.Obj }
-        $content = Get-SafeProp $targetObj @('content') $null
-        if ($null -ne $content -and ($content -isnot [string])) {
-            $keptBlocks = New-Object System.Collections.ArrayList
-            $removedAny = $false
-            foreach ($blk in @($content)) {
-                $bType = [string](Get-SafeProp $blk @('type') '')
-                if ($bType -eq 'tool_use') {
-                    $tid = [string](Get-SafeProp $blk @('id') '')
-                    if ((-not $tid) -or (-not $completedToolIds.Contains($tid))) {
-                        $removedAny = $true
-                        continue
-                    }
-                }
-                [void]$keptBlocks.Add($blk)
-            }
-            if ($removedAny) {
-                if ($keptBlocks.Count -eq 0) {
-                    $filtered.RemoveAt($idx)
-                } else {
-                    $targetObj.content = @($keptBlocks.ToArray())
-                    $rec.Raw = ($rec.Obj | ConvertTo-Json -Depth 20 -Compress)
-                }
-            }
-        }
-    }
-
-    $hasConversation = $false
-    $outLines = New-Object System.Collections.Generic.List[string]
-    foreach ($rec in $filtered) {
-        [void]$outLines.Add([string]$rec.Raw)
-        if ($null -ne $rec.Obj) {
-            $rt = [string](Get-SafeProp $rec.Obj @('type') '')
-            $rMsg = Get-SafeProp $rec.Obj @('message') $rec.Obj
-            $rModel = ([string](Get-SafeProp $rMsg @('model') (Get-SafeProp $rec.Obj @('model') ''))).Trim()
-            if (($rt -eq 'user' -or $rt -eq 'assistant') -and (-not [bool](Get-SafeProp $rec.Obj @('isApiErrorMessage', 'is_api_error_message') $false)) -and ($rModel -ne '<synthetic>')) {
-                $hasConversation = $true
-            }
-        }
-    }
-    return @{
-        Lines           = [string[]]$outLines.ToArray()
-        HasConversation = $hasConversation
-    }
+    return $false
 }
 
 function Remove-HandoffSensitiveText {
     param([string]$Text, [string[]]$Literals = @(), [int]$MaxLen = 0)
     if ($null -eq $Text) { return '' }
     $t = [string]$Text
-    $t = [regex]::Replace($t, '(?i)[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
-    $t = [regex]::Replace($t, '(?i)[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    if ($MaxLen -gt 0 -and $t.Length -gt ($MaxLen + 4096)) {
+        $t = $t.Substring(0, ($MaxLen + 4096))
+    }
+    if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
+        $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
+    }
+    if ($t.IndexOf('cli-slots', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]cli-slots[\\/][^\s"'']*', '[local-path]')
+    }
+    if ($t.IndexOf('.claude', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)(?<=^|[\s"''])[^\s"'']*[\\/]\.claude[\\/]projects[\\/][^\s"'']*', '[transcript]')
+    }
     $t = [regex]::Replace($t, '(?i)\[Claude-Local[^\]]{0,120}\]', '[Checkpoint]')
     $t = [regex]::Replace($t, '(?i)\bClaude-Local\s+Relay\s*:', '[Checkpoint]')
     $t = [regex]::Replace($t, '(?i)\[RELAY-(?:HANDOFF|SUBAGENT-RECOVERY)\]', '[Checkpoint]')
@@ -906,26 +858,38 @@ function Read-HandoffTextWindow {
     try {
         $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $len = [int64]$fs.Length
-        $take = [int][Math]::Min([int64]$MaxBytes, $len)
-        $start = if ($Head) { [int64]0 } else { [int64]($len - $take) }
-        [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
-        $buf = New-Object byte[] $take
-        $got = 0
-        while ($got -lt $take) {
-            $n = $fs.Read($buf, $got, ($take - $got))
-            if ($n -le 0) { break }
-            $got += $n
+        if ($len -le 0) { return [string[]]@() }
+        $windowBytes = [int64][Math]::Max(4096, $MaxBytes)
+        $maxExpandedBytes = if ($Head) { $windowBytes } else { [int64][Math]::Max($windowBytes, 4194304) }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        while ($true) {
+            $take = [int][Math]::Min($windowBytes, $len)
+            $start = if ($Head) { [int64]0 } else { [int64]($len - [int64]$take) }
+            [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+            $buf = New-Object byte[] $take
+            $got = 0
+            while ($got -lt $take) {
+                $n = $fs.Read($buf, $got, ($take - $got))
+                if ($n -le 0) { break }
+                $got += $n
+            }
+            $text = $utf8.GetString($buf, 0, $got)
+            if (($start -eq 0) -and $text.Length -gt 0 -and ([int][char]$text[0] -eq 0xFEFF)) {
+                $text = $text.Substring(1)
+            }
+            $parts = $text -split "`n"
+            $lines = New-Object System.Collections.Generic.List[string]
+            for ($i = 0; $i -lt $parts.Length; $i++) {
+                if ((-not $Head) -and ($start -gt 0) -and ($i -eq 0)) { continue }
+                if ($Head -and ($len -gt $take) -and ($i -eq ($parts.Length - 1))) { continue }
+                $ln = ([string]$parts[$i]).TrimEnd("`r")
+                if ($ln.Trim()) { [void]$lines.Add($ln) }
+            }
+            if ($Head -or ($start -le 0) -or ($lines.Count -ge 8) -or ($windowBytes -ge $maxExpandedBytes)) {
+                return [string[]]$lines.ToArray()
+            }
+            $windowBytes = [Math]::Min($maxExpandedBytes, $windowBytes * 2)
         }
-        $text = (New-Object System.Text.UTF8Encoding($false)).GetString($buf, 0, $got)
-        $parts = $text -split "`n"
-        $lines = New-Object System.Collections.Generic.List[string]
-        for ($i = 0; $i -lt $parts.Length; $i++) {
-            if ((-not $Head) -and ($start -gt 0) -and ($i -eq 0)) { continue }
-            if ($Head -and ($len -gt $take) -and ($i -eq ($parts.Length - 1))) { continue }
-            $ln = ([string]$parts[$i]).TrimEnd("`r")
-            if ($ln.Trim()) { [void]$lines.Add($ln) }
-        }
-        return [string[]]$lines.ToArray()
     } catch {
         return [string[]]@()
     } finally {
@@ -1052,7 +1016,6 @@ $claudeExe = Resolve-ClaudeExe
 $canAutoFailover = (-not $AccountId) -and ($MaxFailovers -gt 0)
 $effectiveMaxFailovers = if ($canAutoFailover) { $MaxFailovers } else { 0 }
 $triedIds = New-Object System.Collections.Generic.List[string]
-$failoverCount = 0
 $effectiveResume = $Resume
 $effectivePromptText = $promptText
 
@@ -1462,24 +1425,19 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         }
 
         $turnsInt = [int]$parsedOut.NumTurns
-        $hasMutating = Test-SlotSessionHasMutatingToolUse -SlotDir $slotDir -SessionId $parsedOut.SessionId -AttemptStartUtc $attemptStartUtc
-        $noMutatingTurn = (-not $hasMutating) -and ($turnsInt -in @(0, 1))
-        $transcriptInfo = if ($parsedOut.SessionId) { Find-SlotSessionTranscriptFile -SlotDir $slotDir -SessionId $parsedOut.SessionId } else { $null }
-        $canMigrateTranscript = $false
-        $safeToFailover = $ReadOnly.IsPresent -or $noMutatingTurn
-        if ($safeToFailover -and ($attemptRateLimited -or $attemptAuthError) -and $null -ne $transcriptInfo) {
-            try {
-                $candLines = @(Get-Content -LiteralPath $transcriptInfo.JsonlPath -Encoding UTF8 -ErrorAction SilentlyContinue)
-                $candSan = Sanitize-TranscriptLines -RawLines $candLines
-                $canMigrateTranscript = [bool]($candSan.HasConversation -and $candSan.Lines.Count -gt 0)
-            } catch {
-                $canMigrateTranscript = $false
-            }
+        $isFailoverTrigger = ($attemptRateLimited -or $attemptAuthError)
+        $safeToFailover = if ($ReadOnly.IsPresent) {
+            $true
+        } elseif ($isFailoverTrigger -and ($turnsInt -in @(0, 1))) {
+            (-not (Test-SlotSessionHasMutatingToolUse -SlotDir $slotDir -SessionId $parsedOut.SessionId -AttemptStartUtc $attemptStartUtc))
+        } else {
+            $false
         }
-        if ($canAutoFailover -and ($attemptRateLimited -or $attemptAuthError) -and $safeToFailover -and ($failoverIdx -lt $effectiveMaxFailovers)) {
+        if ($canAutoFailover -and $isFailoverTrigger -and $safeToFailover -and ($failoverIdx -lt $effectiveMaxFailovers)) {
             $shouldFailoverNext = $true
             [void]$triedIds.Add($acquiredId)
-            if ($canMigrateTranscript) {
+            $transcriptInfo = if ($parsedOut.SessionId) { Find-SlotSessionTranscriptFile -SlotDir $slotDir -SessionId $parsedOut.SessionId } else { $null }
+            if ($null -ne $transcriptInfo -and (Test-SlotTranscriptHasConversation -JsonlPath $transcriptInfo.JsonlPath)) {
                 $nextMigFromSlotDir = $slotDir
                 $nextMigSessionId = $parsedOut.SessionId
                 $nextMigAccountName = $acquiredName
@@ -1526,7 +1484,6 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             $pendingMigrationSessionId = $nextMigSessionId
             $pendingMigrationAccountName = $nextMigAccountName
         }
-        $failoverCount++
         $failoverSleepMs = if ($env:CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT -eq '1') { 50 } else { Get-Random -Minimum 2500 -Maximum 4801 }
         Start-Sleep -Milliseconds $failoverSleepMs
         continue

@@ -1,5 +1,5 @@
 // [INPUT]: Optional relay workspace/session scope; 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
-// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft 与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
+// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft、自适应 256KiB->4MiB 尾部有界窗口防超长单行截断与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
 // [POS]: 身份切换后的跨账号断点续接与防封隔离防火墙；绝不写入 ~/.claude/settings.json 或 ~/.claude/projects/*.jsonl。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{codec, private, profile};
@@ -24,6 +24,8 @@ const MAX_JSONL_SESSIONS: usize = 3;
 const MAX_ITEMS: usize = 12;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_TAIL_BYTES: usize = 256 * 1024;
+const MAX_TAIL_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+const MIN_TAIL_COMPLETE_LINES: usize = 8;
 const MAX_AUX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_JSON_READ_BYTES: u64 = 256 * 1024;
 const MAX_OUTPUT_CHARS: usize = 2048;
@@ -1019,48 +1021,60 @@ fn read_bounded_head_tail(path: &Path) -> Option<Vec<String>> {
         return Some(Vec::new());
     }
     let mut file = fs::File::open(path).ok()?;
-    let mut lines = Vec::new();
-    if len <= MAX_HEAD_BYTES + MAX_TAIL_BYTES {
-        let mut buf = Vec::with_capacity(len);
-        file.take((MAX_HEAD_BYTES + MAX_TAIL_BYTES) as u64)
-            .read_to_end(&mut buf)
-            .ok()?;
-        let text = String::from_utf8_lossy(&buf);
-        for line in text.lines() {
-            if !line.trim().is_empty() {
-                lines.push(line.to_string());
+    let mut tail_window = MAX_TAIL_BYTES;
+    loop {
+        if len <= MAX_HEAD_BYTES + tail_window {
+            file.seek(SeekFrom::Start(0)).ok()?;
+            let mut buf = Vec::with_capacity(len);
+            (&mut file).take(len as u64).read_to_end(&mut buf).ok()?;
+            let text = String::from_utf8_lossy(&buf);
+            return Some(
+                text.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+        let tail_start = (len - tail_window) as u64;
+        let mut tail_lines = Vec::new();
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail = Vec::with_capacity(tail_window);
+            if (&mut file)
+                .take(tail_window as u64)
+                .read_to_end(&mut tail)
+                .is_ok()
+            {
+                let tail_text = String::from_utf8_lossy(&tail);
+                let mut iter = tail_text.lines();
+                let _ = iter.next(); // drop partial first line from mid-seek
+                for line in iter {
+                    if !line.trim().is_empty() {
+                        tail_lines.push(line.to_string());
+                    }
+                }
             }
         }
-        return Some(lines);
-    }
-    let mut head = vec![0u8; MAX_HEAD_BYTES];
-    let n_head = file.read(&mut head).ok()?;
-    head.truncate(n_head);
-    let head_text = String::from_utf8_lossy(&head);
-    let mut head_lines: Vec<&str> = head_text.lines().collect();
-    if !head_text.ends_with('\n') && head_lines.len() > 1 {
-        head_lines.pop();
-    }
-    for line in head_lines {
-        if !line.trim().is_empty() {
-            lines.push(line.to_string());
-        }
-    }
-    let tail_start = (len - MAX_TAIL_BYTES) as u64;
-    if file.seek(SeekFrom::Start(tail_start)).is_ok() {
-        let mut tail = Vec::with_capacity(MAX_TAIL_BYTES);
-        if file.take(MAX_TAIL_BYTES as u64).read_to_end(&mut tail).is_ok() {
-            let tail_text = String::from_utf8_lossy(&tail);
-            let mut iter = tail_text.lines();
-            let _ = iter.next(); // drop partial first line from mid-seek
-            for line in iter {
+        if tail_lines.len() >= MIN_TAIL_COMPLETE_LINES || tail_window >= MAX_TAIL_EXPANDED_BYTES {
+            file.seek(SeekFrom::Start(0)).ok()?;
+            let mut head = vec![0u8; MAX_HEAD_BYTES];
+            let n_head = file.read(&mut head).ok()?;
+            head.truncate(n_head);
+            let head_text = String::from_utf8_lossy(&head);
+            let mut head_lines: Vec<&str> = head_text.lines().collect();
+            if !head_text.ends_with('\n') && head_lines.len() > 1 {
+                head_lines.pop();
+            }
+            let mut lines = Vec::with_capacity(head_lines.len() + tail_lines.len());
+            for line in head_lines {
                 if !line.trim().is_empty() {
                     lines.push(line.to_string());
                 }
             }
+            lines.extend(tail_lines);
+            return Some(lines);
         }
+        tail_window = (tail_window * 2).min(MAX_TAIL_EXPANDED_BYTES);
     }
-    Some(lines)
 }
 
 fn collect_relative_path_candidate(raw: &str, home: &Path, out: &mut Vec<String>) {
@@ -2745,6 +2759,57 @@ mod tests {
         let inspected = inspect_jsonl_lines(&lines, &fx.home, &mut ctx.clone());
         assert_eq!(inspected.first_user, "HEAD_GOAL_MARKER");
         assert_eq!(inspected.last_progress, "TAIL_PROGRESS_MARKER");
+    }
+
+    #[test]
+    fn bounded_head_tail_expands_for_oversized_trailing_jsonl_lines() {
+        let fx = TempHandoffFixture::new("bounded-oversized");
+        let p = fx.home.join(".claude/projects/demo/sess-oversized-line.jsonl");
+        private::directory(p.parent().unwrap()).unwrap();
+        let mut content = String::new();
+        content.push_str(&format!(
+            "{}\n",
+            json!({ "type": "user", "message": { "role": "user", "content": "OVERSIZED_HEAD_GOAL" } })
+        ));
+        for idx in 0..800 {
+            content.push_str(&format!(
+                "{{\"type\":\"progress\",\"idx\":{idx},\"pad\":\"{}\"}}\n",
+                "p".repeat(1024)
+            ));
+        }
+        content.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "PROGRESS_BEFORE_GIANT_BLOB" },
+                        { "type": "tool_use", "id": "tu_1", "name": "Edit", "input": { "file_path": "src/solver.rs" } }
+                    ]
+                }
+            })
+        ));
+        // Single ~900 KiB tool_result line (> 256 KiB MAX_TAIL_BYTES) right near the tail
+        content.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "content": "R".repeat(920_000) }]
+                }
+            })
+        ));
+        assert!(content.len() > 1_500_000);
+        private::write(&p, content.as_bytes()).unwrap();
+
+        let lines = read_bounded_head_tail(&p).unwrap();
+        let mut ctx = ScrubContext::default();
+        let inspected = inspect_jsonl_lines(&lines, &fx.home, &mut ctx);
+        assert_eq!(inspected.first_user, "OVERSIZED_HEAD_GOAL");
+        assert_eq!(inspected.last_progress, "PROGRESS_BEFORE_GIANT_BLOB");
+        assert!(inspected.touched_files.iter().any(|f| f == "src/solver.rs"));
     }
 
     #[test]

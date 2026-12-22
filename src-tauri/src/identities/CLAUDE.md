@@ -59,3 +59,4 @@ online.rs metadata_entry: 可选 `manual_resets_grant_ends_at`（网页同步时
 2.38 养号单槽位已确认出口 IP 纯净度联动：`warming.rs` 新增 `apply_probe_outcome_with_exit_and_ack`，当槽位 `config.acknowledged_purity_ip` 或已锁定 `exit_baseline.ip` 与当前非受限区出口 IP 精确一致且国家/时区/ASN/城市无漂移时返回 `matched` 避免重复阻断弹窗，用户点击 `lockCurrent=true` 时同步落盘/清空槽位 `acknowledged_purity_ip`，而陌生脏 IP、受限区与跨国/ASN/城市漂移仍严格阻断。
 
 Track A 交接隔离：Store 切换事务接受可选交接范围。handoff.rs 优先按会话 ID 精确选择，再按记录中的 cwd 选择最近会话。定向交接限定相关子代理和作业，返回独立检查点目录。桌面通过同一个最新摘要索引查看检查点，手动切换沿用既有未定向格式。
+2.39（v0.4.14 交接超长尾行自适应有界扩容）：`handoff.rs` 新增 `MAX_TAIL_EXPANDED_BYTES = 4 MiB` 与 `MIN_COMPLETE_TAIL_LINES = 8`，`read_bounded_head_tail` 在 `256 KiB` 默认尾部窗口内完整行不足 `8` 行时按 `2x` 自适应扩容至上限 `4 MiB`，确保末尾紧跟数百 KB 单行工具结果的会话仍能完整提取前序助手进度与 `touched_files`，新增 `bounded_head_tail_expands_for_oversized_trailing_jsonl_lines` 单元回归。

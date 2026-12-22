@@ -1,5 +1,5 @@
 # [INPUT]: scripts/claude-relay.ps1, scripts/claude-subagent.ps1, and temporary mock claude/claude-local shims.
-# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up & forced_stop via quota_ledger.json watcher), continued-in background session resume, 1200-char progress digest, proxy preflight, worker gating, scoped handoff validation, TUN proxy clearing, and subagent 429 replay guards.
+# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up & forced_stop via quota_ledger.json watcher), continued-in background session resume, adaptive bounded FileStream-seek oversized-line JSONL tail reading, O(N) PS 5.1/7 anchored redaction, deduplicated subagent classification, verified-native-handoff fast path, Claude Code 2.1.354 3-phase Base64 AST sidecar exclusion, 1200-char progress digest, proxy preflight, worker gating, scoped handoff validation, TUN proxy clearing, and streaming O(1)-memory subagent 429 replay guards.
 # [POS]: Offline orchestrator script tests; never runs real claude.exe, modifies %APPDATA%, or stops live processes.
 # [PROTOCOL]: Update scripts/CLAUDE.md when adding or altering orchestrator wrapper flags or protocol fields.
 """Synthetic end-to-end tests for claude-relay.ps1 and claude-subagent.ps1."""
@@ -5680,6 +5680,226 @@ foreach ($case in $cases) {
                     self.assertEqual(json.loads(plain_user_settings.read_text(encoding="utf-8"))["env"]["https_proxy"], proxy_a)
                 finally:
                     sock_a.close()
+
+    def test_oversized_multiline_jsonl_tail_seek_subagent_dedup_native_fastpath_and_ast_sidecar(self):
+        relay_text = RELAY_PS1.read_text(encoding="utf-8-sig")
+        relay_code = "\n".join(ln for ln in relay_text.splitlines() if not ln.lstrip().startswith("#"))
+        subagent_text = SUBAGENT_PS1.read_text(encoding="utf-8-sig")
+        self.assertNotIn("-Tail ", relay_code)
+        self.assertNotIn("TrySendClearAndSlashExit", relay_text)
+        self.assertNotIn("TrySendExitLine", relay_text)
+        self.assertNotIn("Sanitize-TranscriptLines", subagent_text)
+        self.assertNotIn("$failoverCount", subagent_text)
+
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        self.assertGreaterEqual(len(shells), 1)
+
+        with tempfile.TemporaryDirectory(prefix="cl-oversized-tail-") as tmp:
+            root = Path(tmp)
+            claude_dir = root / ".claude"
+            work_dir = root / "work"
+            work_dir.mkdir(parents=True)
+            slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work_dir))
+            proj_dir = claude_dir / "projects" / slug
+            parent_sid = "11111111-2222-3333-4444-555555555555"
+            cont_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            parent_sub_dir = proj_dir / parent_sid / "subagents"
+            cont_sub_dir = proj_dir / cont_sid / "subagents"
+            parent_sub_dir.mkdir(parents=True)
+            cont_sub_dir.mkdir(parents=True)
+
+            giant_blob = "X" * 900_000
+            finished_clean_lines = [
+                json.dumps({"type": "user", "message": {"role": "user", "content": "subtask A"}}),
+                *(json.dumps({"type": "progress", "pad": "P" * 4096, "i": i}) for i in range(320)),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "SUB_A_DONE_BEFORE_BLOB"}]}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": giant_blob}]}}),
+            ]
+            finished_clean_payload = "\n".join(finished_clean_lines) + "\n"
+            for d in (parent_sub_dir, cont_sub_dir):
+                (d / "agent-a11111111111.jsonl").write_text(finished_clean_payload, encoding="utf-8")
+                (d / "agent-a11111111111.meta.json").write_text(
+                    json.dumps({"agentType": "general-purpose", "finished": True}),
+                    encoding="utf-8",
+                )
+
+            unfinished_lines = [
+                json.dumps({"type": "user", "message": {"role": "user", "content": "subtask B"}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": giant_blob}]}}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "still working"}]}}),
+            ]
+            unfinished_payload = "\n".join(unfinished_lines) + "\n"
+            for d in (parent_sub_dir, cont_sub_dir):
+                (d / "agent-b22222222222.jsonl").write_text(unfinished_payload, encoding="utf-8")
+                (d / "agent-b22222222222.meta.json").write_text(
+                    json.dumps({"agentType": "pro-pool-worker", "finished": False}),
+                    encoding="utf-8",
+                )
+
+            jobs_dir = claude_dir / "jobs" / "job1"
+            jobs_dir.mkdir(parents=True)
+            (jobs_dir / "adopt.json").write_text(
+                json.dumps({
+                    "sessionId": parent_sid,
+                    "agents": [
+                        {"agentId": "a11111111111", "agentType": "general-purpose", "finished": False, "transcriptPath": str(parent_sub_dir / "agent-a11111111111.jsonl")},
+                        {"agentId": "c33333333333", "agentType": "general-purpose", "finished": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            native_dir = root / "native_handoff"
+            native_dir.mkdir()
+            native_md = native_dir / "latest-handoff.md"
+            native_json = native_dir / "latest-handoff.json"
+            native_md.write_text("# Local Workspace Checkpoint\n", encoding="utf-8")
+            native_json.write_text(
+                json.dumps({
+                    "sourceCwd": str(work_dir),
+                    "sourceSessionId": parent_sid,
+                    "handoffMdPath": str(native_md),
+                }),
+                encoding="utf-8",
+            )
+
+            slot_dir = root / "slot"
+            slot_proj = slot_dir / "projects" / slug
+            slot_proj.mkdir(parents=True)
+            ro_sess = slot_proj / "ro-sess.jsonl"
+            ro_sess.write_text(
+                "\n".join([
+                    json.dumps({"type": "session-owner", "owner": "x"}),
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "check"}}),
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "u1", "name": "Read", "input": {"file_path": "a"}}]}}),
+                    json.dumps({"type": "assistant", "isApiErrorMessage": True, "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "429"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            mut_sess = slot_proj / "mut-sess.jsonl"
+            mut_sess.write_text(
+                "\n".join([
+                    json.dumps({"type": "assistant", "isApiErrorMessage": True, "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "429"}]}}),
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "u2", "name": "Bash", "input": {"command": "echo 1"}}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            err_only_sess = slot_proj / "err-only.jsonl"
+            err_only_sess.write_text(
+                json.dumps({"type": "assistant", "isApiErrorMessage": True, "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "429"}]}}) + "\n",
+                encoding="utf-8",
+            )
+
+            harness = root / "verify-perf-and-dedup.ps1"
+            harness.write_text(r"""
+param([string]$RelayScript, [string]$SubagentScript, [string]$ClaudeDir, [string]$WorkDir, [string]$ParentSid, [string]$ContSid, [string]$NativeMd, [string]$NativeJson, [string]$SlotDir)
+$ErrorActionPreference = 'Stop'
+$rAst = [System.Management.Automation.Language.Parser]::ParseFile($RelayScript, [ref]$null, [ref]$null)
+foreach ($va in $rAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -like '$script:Relay*' }, $true)) {
+    . ([scriptblock]::Create($va.Extent.Text))
+}
+$needRelayFns = @(
+    'Get-SafeProp', 'ConvertTo-ProjectSlug', 'Get-EntryText', 'Test-EntryHasMeaningfulContent',
+    'Read-JsonlTailLines', 'Get-JsonlEntryErrorState', 'Test-PartialJsonLineHasRateLimit',
+    'Test-SingleJsonlRateLimited', 'Test-TranscriptRateLimited', 'Classify-SubagentTranscript',
+    'Get-InterruptedSubagentsSummary', 'Read-HandoffTextWindow', 'Remove-RelayAndChineseSwitchMarkers',
+    'Remove-HandoffAliasLiterals', 'Remove-HandoffSensitiveText', 'Get-HandoffTranscriptDigest',
+    'Resolve-VerifiedNativeRelayHandoff', 'Get-SessionSubagentIdLiterals',
+    'Test-HasActiveExternalWorker', 'Test-HasLiveChildShellOrWork'
+)
+foreach ($fnName in $needRelayFns) {
+    $fnAst = $rAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
+    if (-not $fnAst) { throw "Missing relay function: $fnName" }
+    . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+
+$sAst = [System.Management.Automation.Language.Parser]::ParseFile($SubagentScript, [ref]$null, [ref]$null)
+foreach ($fnName in @('Test-NotReparsePoint', 'Find-SlotSessionTranscriptFile', 'Test-SlotSessionHasMutatingToolUse', 'Test-SlotTranscriptHasConversation')) {
+    $fnAst = $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
+    if (-not $fnAst) { throw "Missing subagent function: $fnName" }
+    . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$slug = ConvertTo-ProjectSlug $WorkDir
+$subA = Join-Path (Join-Path (Join-Path (Join-Path $ClaudeDir 'projects') $slug) $ParentSid) 'subagents\agent-a11111111111.jsonl'
+
+$tail = @(Read-JsonlTailLines -JsonlPath $subA -StartOffset 0 -MaxTail 10)
+if ($tail.Count -lt 3) { throw "Adaptive tail failed to expand past 900KB line: count=$($tail.Count)" }
+$digest = Get-HandoffTranscriptDigest -JsonlPath $subA -WorkingDir $WorkDir
+if ($digest.Progress -notcontains 'SUB_A_DONE_BEFORE_BLOB') { throw "Handoff digest lost assistant progress before 900KB line" }
+
+$items = @(Get-InterruptedSubagentsSummary -ClaudeDir $ClaudeDir -WorkingDir $WorkDir -SessionId $ParentSid -ContinuedSessionId $ContSid -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-10)) -AsItems)
+$ids = @($items | ForEach-Object { $_.AgentId })
+if ($ids -contains 'a11111111111') { throw "Finished clean subagent a11111111111 should not appear in interrupted items (even if stale adopt.json lists it)" }
+if (($ids | Where-Object { $_ -eq 'b22222222222' }).Count -ne 1) { throw "Mirrored continued-in subagent b22222222222 was not deduplicated: $($ids -join ',')" }
+if ($ids -notcontains 'c33333333333') { throw "Live adopt.json subagent c33333333333 missing" }
+
+$cache = @{}
+$rl1 = Test-TranscriptRateLimited -JsonlPath $subA -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-10)) -ScanCache $cache
+if ($rl1) { throw "Expected false before 429 append" }
+if (-not $cache.ContainsKey($subA)) { throw "ScanCache did not record stamp" }
+$rlCached = Test-TranscriptRateLimited -JsonlPath $subA -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-10)) -ScanCache $cache
+if ($rlCached) { throw "Expected cached false" }
+Add-Content -LiteralPath $subA -Value '{"type":"error","error":"rate_limit_error","apiErrorStatus":429}' -Encoding UTF8
+$rl2 = Test-TranscriptRateLimited -JsonlPath $subA -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-10)) -ScanCache $cache
+if (-not $rl2) { throw "ScanCache did not invalidate after file growth" }
+
+$vNative = Resolve-VerifiedNativeRelayHandoff -SwitchResp @{ handoff_md_path = $NativeMd; handoff_json_path = $NativeJson } -ExpectedSessionId $ParentSid -WorkingDir $WorkDir
+if ($null -eq $vNative -or $vNative.MdPath -ne $NativeMd) { throw "Verified native handoff fast-path failed" }
+$fastIds = @(Get-SessionSubagentIdLiterals -ClaudeDir $ClaudeDir -WorkingDir $WorkDir -SessionId $ParentSid -ContinuedSessionId $ContSid)
+foreach ($expectId in @('a11111111111', 'b22222222222', 'c33333333333')) {
+    if ($fastIds -notcontains $expectId) { throw "Missing fast subagent ID literal: $expectId" }
+}
+
+$elapsedMs = $sw.ElapsedMilliseconds
+if ($elapsedMs -gt 3500) { throw "Oversized JSONL operations took too long: ${elapsedMs}ms" }
+
+# Verify Claude Code 2.1.354 PowerShell AST security parser sidecar is ignored across all 3 UTF-16LE Base64 alignments while real background shells are detected
+function Test-HasUnfinishedSubagentMeta { $false }
+foreach ($prefix in @('', 'a', 'ab')) {
+    $b64Marker = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($prefix + 'trap{exit 1};$parseScript={ParseInput}'))
+    $astSidecarCmd = '"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -NoLogo -EncodedCommand ' + $b64Marker
+    $script:sidecarFixture = @([pscustomobject]@{ Name = 'pwsh.exe'; CommandLine = $astSidecarCmd })
+    function Get-DescendantProcessInfo { $script:sidecarFixture }
+    if (Test-HasLiveChildShellOrWork -ChildPid 99 -JsonlPath '') { throw "Claude Code 2.1.354 AST parser sidecar falsely flagged as background work (prefix='$prefix')" }
+    if (Test-HasActiveExternalWorker -ChildPid 99 -JsonlPath '') { throw "Claude Code 2.1.354 AST parser sidecar falsely flagged as external worker (prefix='$prefix')" }
+}
+function Get-DescendantProcessInfo { @([pscustomobject]@{ Name = 'bash.exe'; CommandLine = 'bash -c "python train.py"' }) }
+if (-not (Test-HasLiveChildShellOrWork -ChildPid 99 -JsonlPath '')) { throw "Genuine child bash shell was not detected" }
+
+# Verify streaming subagent guards
+if (Test-SlotSessionHasMutatingToolUse -SlotDir $SlotDir -SessionId 'ro-sess') { throw "Read-only session falsely flagged as mutating" }
+if (-not (Test-SlotSessionHasMutatingToolUse -SlotDir $SlotDir -SessionId 'mut-sess')) { throw "Mutating Bash session was not flagged" }
+if (-not (Test-SlotTranscriptHasConversation -JsonlPath (Join-Path (Join-Path (Join-Path $SlotDir 'projects') $slug) 'ro-sess.jsonl'))) { throw "ro-sess should have conversation" }
+if (Test-SlotTranscriptHasConversation -JsonlPath (Join-Path (Join-Path (Join-Path $SlotDir 'projects') $slug) 'err-only.jsonl')) { throw "err-only synthetic 429 should not count as conversation" }
+
+Write-Output ("PERF_OK_MS=" + $elapsedMs)
+""", encoding="utf-8")
+
+            for sh in shells:
+                with self.subTest(shell=Path(sh).name):
+                    # Reset subA back to non-429 payload before each shell subtest
+                    (parent_sub_dir / "agent-a11111111111.jsonl").write_text(finished_clean_payload, encoding="utf-8")
+                    res = _run_ps(
+                        sh,
+                        harness,
+                        [
+                            str(RELAY_PS1),
+                            str(SUBAGENT_PS1),
+                            str(claude_dir),
+                            str(work_dir),
+                            parent_sid,
+                            cont_sid,
+                            str(native_md),
+                            str(native_json),
+                            str(slot_dir),
+                        ],
+                        os.environ.copy(),
+                        root,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+                    self.assertIn("PERF_OK_MS=", res.stdout)
 
 
 if __name__ == "__main__":
