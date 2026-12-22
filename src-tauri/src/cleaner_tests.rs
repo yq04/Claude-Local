@@ -397,6 +397,41 @@ fn account_cleanup_removes_v2_1_322_org_picker_and_subscription_keys() {
     }
 }
 #[test]
+fn account_cleanup_removes_v2_1_354_privacy_passes_and_window_keys() {
+    let before = serde_json::json!({
+        "userID": "device-user",
+        "cachedExperimentData": {"keep": true},
+        "passesLastSeenByOrg": {"org-foreign": {"limit": 3, "remaining": 2}},
+        "privacyCheckupCache": {"acct-foreign": {"orgUuid": "org-foreign", "savedAt": 1}},
+        "privacyCheckupShown": {"acct-foreign": {"eventId": "evt-1"}},
+        "autoCompactOffer": {"acct-foreign": true},
+        "lowerAutoWindowAskedOf": ["acct-foreign", "org-foreign"],
+        "groveChoiceSeenAt": {"acct-foreign": 1700000000000u64},
+        "autoDefaultNoticeOnAccount": true,
+        "savedModelSuccessorShown": true,
+        "apiCreditLinkStatusCache": {"org-foreign": {"linked": false}}
+    });
+    let (after, removed) =
+        config::transform(&before.to_string(), config::EditKind::Account).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(after["userID"], "device-user");
+    assert_eq!(after["cachedExperimentData"], serde_json::json!({"keep": true}));
+    for key in [
+        "passesLastSeenByOrg",
+        "privacyCheckupCache",
+        "privacyCheckupShown",
+        "autoCompactOffer",
+        "lowerAutoWindowAskedOf",
+        "groveChoiceSeenAt",
+        "autoDefaultNoticeOnAccount",
+        "savedModelSuccessorShown",
+        "apiCreditLinkStatusCache",
+    ] {
+        assert!(after.get(key).is_none(), "expected {key} removed");
+        assert!(removed.iter().any(|k| k == key));
+    }
+}
+#[test]
 fn shell_and_git_cleanups_do_not_remove_unrelated_commands() {
     let shell = "# HTTPS_PROXY=comment\nexport HTTPS_PROXY='test-only'\nexport ANTHROPIC_API_KEY='test-only'\nexport HTTPS_PROXY=foo; echo keep\nexport KEEP=1\necho proxy\n";
     let (updated, keys) = config::transform(shell, config::EditKind::Shell).unwrap();

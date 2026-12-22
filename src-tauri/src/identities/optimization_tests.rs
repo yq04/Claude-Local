@@ -1876,6 +1876,7 @@ fn desktop_config_teams_growthbook_and_switch_handoff_isolation() {
     let mut cfg_a: serde_json::Value =
         serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
     cfg_a["cachedGrowthBookFeatures"] = serde_json::json!({"flag_a": true});
+    cfg_a["cachedGrowthBookFeaturesAt"] = serde_json::json!(1700000000123u64);
     cfg_a["cachedGrowthBookFeaturesTimestamp"] = serde_json::json!(1700000000000u64);
     cfg_a["cachedStatsigGates"] = serde_json::json!({"gate_a": true});
     cfg_a["cachedDynamicConfigs"] = serde_json::json!({"cfg_a": 1});
@@ -1929,6 +1930,7 @@ fn desktop_config_teams_growthbook_and_switch_handoff_isolation() {
         serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
     for removed in [
         "cachedGrowthBookFeatures",
+        "cachedGrowthBookFeaturesAt",
         "cachedGrowthBookFeaturesTimestamp",
         "cachedStatsigGates",
         "cachedDynamicConfigs",
@@ -2664,5 +2666,123 @@ fn p0_2_sync_active_settings_proxy_enforces_fast_path_no_settings_policy_and_str
         super::resolve_active_cli_http_proxy_in(&f.vault, &f.home).as_deref(),
         Some("http://127.0.0.1:7902")
     );
+}
+
+#[test]
+fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots() {
+    let f = Fixture::new();
+    let active_acct = "acct-active-354";
+    let active_org = "org-active-354";
+    let foreign_acct = "acct-foreign-354";
+    let foreign_org = "org-foreign-354";
+
+    f.write(
+        ".claude.json",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "oauthAccount": {
+                "accountUuid": active_acct,
+                "organizationUuid": active_org,
+                "emailAddress": "active@example.invalid"
+            },
+            "cachedGrowthBookFeatures": {"flag": true},
+            "cachedGrowthBookFeaturesAt": 1797824525660u64,
+            "cachedExperimentData": {"tengu_demo": {"value": true}},
+            "passesLastSeenByOrg": {
+                active_org: {"limit": 3, "remaining": 2},
+                foreign_org: {"limit": 3, "remaining": 0}
+            },
+            "privacyCheckupCache": {
+                active_acct: {"orgUuid": active_org, "savedAt": 100},
+                foreign_acct: {"orgUuid": foreign_org, "savedAt": 99}
+            },
+            "privacyCheckupShown": {
+                active_acct: {"eventId": "evt-active"},
+                foreign_acct: {"eventId": "evt-foreign"}
+            },
+            "autoCompactOffer": {
+                active_acct: true,
+                foreign_acct: true
+            },
+            "lowerAutoWindowAskedOf": [
+                foreign_acct,
+                active_acct,
+                foreign_org,
+                active_org,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ],
+            "groveChoiceSeenAt": {
+                active_acct: 1797824525660u64,
+                foreign_acct: 1797824500000u64
+            },
+            "clientDataCacheSlots": {
+                "bi1-active01": {"at": 1, "data": {}, "entrypoint": "cli", "model": "claude-opus-5-6", "org": active_org},
+                "bi1-foreign1": {"at": 2, "data": {}, "entrypoint": "cli", "model": "claude-opus-5-5", "org": foreign_org}
+            },
+            "apiCreditLinkStatusCache": {
+                active_org: {"linked": true},
+                foreign_org: {"linked": false}
+            },
+            "modelAccessCache": [
+                {"model": "claude-opus-5-6", "org": active_org},
+                {"model": "claude-opus-5-5", "org": foreign_org}
+            ]
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+
+    crate::cleaner::identity::maintain_account_caches_report(&f.home).unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+
+    assert!(cfg.get("cachedGrowthBookFeatures").is_none());
+    assert!(cfg.get("cachedGrowthBookFeaturesAt").is_none());
+    // s13 invariant: client-level cachedExperimentData stays preserved
+    assert_eq!(cfg["cachedExperimentData"]["tengu_demo"]["value"], true);
+
+    assert!(cfg["passesLastSeenByOrg"].get(active_org).is_some());
+    assert!(cfg["passesLastSeenByOrg"].get(foreign_org).is_none());
+    assert!(cfg["privacyCheckupCache"].get(active_acct).is_some());
+    assert!(cfg["privacyCheckupCache"].get(foreign_acct).is_none());
+    assert!(cfg["privacyCheckupShown"].get(active_acct).is_some());
+    assert!(cfg["privacyCheckupShown"].get(foreign_acct).is_none());
+    assert!(cfg["autoCompactOffer"].get(active_acct).is_some());
+    assert!(cfg["autoCompactOffer"].get(foreign_acct).is_none());
+    assert!(cfg["groveChoiceSeenAt"].get(active_acct).is_some());
+    assert!(cfg["groveChoiceSeenAt"].get(foreign_acct).is_none());
+    assert_eq!(
+        cfg["lowerAutoWindowAskedOf"],
+        serde_json::json!([active_acct, active_org])
+    );
+    assert!(cfg["clientDataCacheSlots"].get("bi1-active01").is_some());
+    assert!(cfg["clientDataCacheSlots"].get("bi1-foreign1").is_none());
+    assert!(cfg["apiCreditLinkStatusCache"].get(active_org).is_some());
+    assert!(cfg["apiCreditLinkStatusCache"].get(foreign_org).is_none());
+    assert_eq!(cfg["modelAccessCache"].as_array().unwrap().len(), 1);
+    assert_eq!(cfg["modelAccessCache"][0]["org"], active_org);
+
+    // Signed-out / empty cleanup removes all 9 new keys completely
+    let mut signed_out = cfg.as_object().unwrap().clone();
+    signed_out.remove("oauthAccount");
+    signed_out.insert("autoDefaultNoticeOnAccount".into(), serde_json::json!(true));
+    signed_out.insert("savedModelSuccessorShown".into(), serde_json::json!(true));
+    f.write(".claude.json", &serde_json::to_vec(&signed_out).unwrap());
+    crate::cleaner::identity::maintain_account_caches_report(&f.home).unwrap();
+    let empty_cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+    for key in [
+        "passesLastSeenByOrg",
+        "privacyCheckupCache",
+        "privacyCheckupShown",
+        "autoCompactOffer",
+        "lowerAutoWindowAskedOf",
+        "groveChoiceSeenAt",
+        "autoDefaultNoticeOnAccount",
+        "savedModelSuccessorShown",
+        "apiCreditLinkStatusCache",
+        "clientDataCacheSlots",
+    ] {
+        assert!(empty_cfg.get(key).is_none(), "signed-out cleanup must remove {key}");
+    }
 }
 

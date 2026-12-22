@@ -2691,23 +2691,31 @@ fn smart_relay_config_validates_and_persists_default_cli_model_and_effort() {
     assert_eq!(reloaded.default_cli_model, "claude-opus-5-6");
     assert_eq!(reloaded.default_cli_effort, "max");
 
-    // Legacy persisted 5.5 models seamlessly canonicalize to 5.6
-    let legacy_opus = SmartRelayConfig {
-        default_cli_model: "claude-opus-5-5".into(),
-        ..SmartRelayConfig::default()
-    };
-    assert_eq!(
-        validate_config_strict(legacy_opus).unwrap().default_cli_model,
-        "claude-opus-5-6"
-    );
-    let legacy_sonnet = SmartRelayConfig {
-        default_cli_model: "claude-sonnet-5-5".into(),
-        ..SmartRelayConfig::default()
-    };
-    assert_eq!(
-        validate_config_strict(legacy_sonnet).unwrap().default_cli_model,
-        "claude-sonnet-5-6"
-    );
+    // Legacy persisted 5.5 models and short aliases seamlessly canonicalize 1:1 with frontend
+    for (input, expected) in [
+        ("claude-opus-5-5", "claude-opus-5-6"),
+        ("opus", "claude-opus-5-6"),
+        ("opus[1m]", "claude-opus-5-6"),
+        ("best", "claude-opus-5-6"),
+        ("opus-5.6", "claude-opus-5-6"),
+        ("claude-sonnet-5-5", "claude-sonnet-5-6"),
+        ("sonnet", "claude-sonnet-5-6"),
+        ("sonnet[1m]", "claude-sonnet-5-6"),
+        ("fable", "claude-fable-5-2"),
+        ("fable[1m]", "claude-fable-5-2"),
+        ("haiku", "claude-haiku-5-5"),
+        ("opusplan", "opusplan"),
+    ] {
+        let alias_cfg = SmartRelayConfig {
+            default_cli_model: input.into(),
+            ..SmartRelayConfig::default()
+        };
+        assert_eq!(
+            validate_config_strict(alias_cfg).unwrap().default_cli_model,
+            expected,
+            "strict canonicalization mismatch for {input}"
+        );
+    }
 
     let bad_model = SmartRelayConfig {
         default_cli_model: "gpt-99".into(),

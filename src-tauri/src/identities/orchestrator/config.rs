@@ -73,8 +73,12 @@ pub(super) const VALID_DEFAULT_CLI_MODELS: &[&str] = &[
 pub(super) fn canonicalize_default_cli_model(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "claude-opus-5-5" => "claude-opus-5-6".to_string(),
-        "claude-sonnet-5-5" => "claude-sonnet-5-6".to_string(),
+        "opus" | "opus[1m]" | "best" | "claude-opus-5-5" | "opus-5-5" | "opus-5.5"
+        | "opus-5-6" | "opus-5.6" => "claude-opus-5-6".to_string(),
+        "fable" | "fable[1m]" | "fable-5-2" | "fable-5.2" => "claude-fable-5-2".to_string(),
+        "sonnet" | "sonnet[1m]" | "claude-sonnet-5-5" | "sonnet-5-5" | "sonnet-5.5"
+        | "sonnet-5-6" | "sonnet-5.6" => "claude-sonnet-5-6".to_string(),
+        "haiku" | "haiku-5-5" | "haiku-5.5" => "claude-haiku-5-5".to_string(),
         _ => trimmed,
     }
 }

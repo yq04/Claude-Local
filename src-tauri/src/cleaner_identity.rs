@@ -1360,6 +1360,7 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
             if let Some(obj) = value.as_object_mut() {
                 for stale_key in [
                     "cachedGrowthBookFeatures",
+                    "cachedGrowthBookFeaturesAt",
                     "cachedGrowthBookFeaturesTimestamp",
                     "cachedStatsigGates",
                     "cachedDynamicConfigs",
@@ -1371,6 +1372,21 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                 }
                 if let Some(ref active_acct) = acct {
                     let active_org = org.as_deref();
+                    let entry_has_foreign_owner = |v: &serde_json::Value| -> bool {
+                        let foreign_acct = v
+                            .get("accountUuid")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|u| !u.is_empty() && u != active_acct);
+                        let foreign_org = ["organizationUuid", "orgUuid", "org"].iter().any(
+                            |field| {
+                                v.get(*field).and_then(|x| x.as_str()).is_some_and(|u| {
+                                    !u.is_empty()
+                                        && active_org.is_none_or(|org_id| u != org_id)
+                                })
+                            },
+                        );
+                        foreign_acct || foreign_org
+                    };
                     if let Some(oauth_obj) =
                         obj.get_mut("oauthAccount").and_then(|v| v.as_object_mut())
                     {
@@ -1390,6 +1406,9 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     for key in [
                         "s1mAccessCache",
                         "passesEligibilityCache",
+                        "passesLastSeenByOrg",
+                        "privacyCheckupCache",
+                        "privacyCheckupShown",
                         "additionalModelOptionsCache",
                         "additionalModelOptionsAnsweredAt",
                         "additionalModelCostsCache",
@@ -1398,20 +1417,84 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "orgModelDefaultCache",
                         "lastSeenOrgDefaultUpdatedAt",
                         "autoCompactWindowsCache",
+                        "autoCompactOffer",
                         "metricsStatusCache",
                         "metricsStatusCacheByPrincipal",
                         "unusedLimitResetStatusCache",
                         "groveConfigCache",
+                        "groveChoiceSeenAt",
                     ] {
-                        if let Some(entries) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+                        if let Some(val) = obj.get_mut(key) {
+                            if let Some(entries) = val.as_object_mut() {
+                                let before = entries.len();
+                                entries.retain(|k, v| {
+                                    let key_matches = k == active_acct
+                                        || k.strip_prefix("acct:") == Some(active_acct.as_str())
+                                        || k.strip_prefix(&format!("acct:{active_acct}/")).is_some()
+                                        || active_org.is_some_and(|org_id| {
+                                            k == org_id || k.ends_with(&format!("/{org_id}"))
+                                        });
+                                    key_matches && !entry_has_foreign_owner(v)
+                                });
+                                modified |= entries.len() != before;
+                            } else if let Some(items) = val.as_array_mut() {
+                                let before = items.len();
+                                items.retain(|item| !entry_has_foreign_owner(item));
+                                modified |= items.len() != before;
+                            }
+                        }
+                    }
+                    if let Some(items) = obj
+                        .get_mut("lowerAutoWindowAskedOf")
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        let before = items.len();
+                        items.retain(|item| {
+                            item.as_str().is_some_and(|s| {
+                                s == active_acct
+                                    || s.strip_prefix("acct:") == Some(active_acct.as_str())
+                                    || active_org.is_some_and(|org_id| s == org_id)
+                            })
+                        });
+                        modified |= items.len() != before;
+                    }
+                    let drop_client_data_slots = obj
+                        .get("clientDataCacheSlots")
+                        .is_some_and(&entry_has_foreign_owner);
+                    if drop_client_data_slots {
+                        obj.remove("clientDataCacheSlots");
+                        modified = true;
+                    } else if let Some(slots) = obj
+                        .get_mut("clientDataCacheSlots")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        let before = slots.len();
+                        slots.retain(|_, v| !entry_has_foreign_owner(v));
+                        modified |= slots.len() != before;
+                    }
+                    let drop_credit_link_cache = obj
+                        .get("apiCreditLinkStatusCache")
+                        .is_some_and(&entry_has_foreign_owner);
+                    if drop_credit_link_cache {
+                        obj.remove("apiCreditLinkStatusCache");
+                        modified = true;
+                    } else if let Some(entries) = obj
+                        .get_mut("apiCreditLinkStatusCache")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        let has_top_owner = ["accountUuid", "organizationUuid", "orgUuid", "org"]
+                            .iter()
+                            .any(|f| entries.contains_key(*f));
+                        if !has_top_owner {
                             let before = entries.len();
-                            entries.retain(|k, _| {
-                                k == active_acct
+                            entries.retain(|k, v| {
+                                let key_matches = k == active_acct
                                     || k.strip_prefix("acct:") == Some(active_acct.as_str())
                                     || k.strip_prefix(&format!("acct:{active_acct}/")).is_some()
                                     || active_org.is_some_and(|org_id| {
                                         k == org_id || k.ends_with(&format!("/{org_id}"))
-                                    })
+                                    });
+                                key_matches && !entry_has_foreign_owner(v)
                             });
                             modified |= entries.len() != before;
                         }
@@ -1471,21 +1554,9 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "cachedArtifactRoster",
                         "githubWebConnectionStatusCache",
                         "clientDataCache",
-                        "clientDataCacheSlots",
                         "connectorOAuthCache",
                     ] {
-                        let foreign_acct = obj
-                            .get(key)
-                            .and_then(|v| v.get("accountUuid"))
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|u| !u.is_empty() && u != active_acct);
-                        let foreign_org = active_org.is_some_and(|org_id| {
-                            obj.get(key)
-                                .and_then(|v| v.get("organizationUuid"))
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|u| !u.is_empty() && u != org_id)
-                        });
-                        if foreign_acct || foreign_org {
+                        if obj.get(key).is_some_and(&entry_has_foreign_owner) {
                             obj.remove(key);
                             modified = true;
                         }
@@ -1494,6 +1565,9 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     for key in [
                         "s1mAccessCache",
                         "passesEligibilityCache",
+                        "passesLastSeenByOrg",
+                        "privacyCheckupCache",
+                        "privacyCheckupShown",
                         "additionalModelOptionsCache",
                         "additionalModelOptionsAnsweredAt",
                         "additionalModelCostsCache",
@@ -1502,10 +1576,16 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "orgModelDefaultCache",
                         "lastSeenOrgDefaultUpdatedAt",
                         "autoCompactWindowsCache",
+                        "autoCompactOffer",
+                        "lowerAutoWindowAskedOf",
                         "metricsStatusCache",
                         "metricsStatusCacheByPrincipal",
                         "unusedLimitResetStatusCache",
                         "groveConfigCache",
+                        "groveChoiceSeenAt",
+                        "autoDefaultNoticeOnAccount",
+                        "savedModelSuccessorShown",
+                        "apiCreditLinkStatusCache",
                         "managedSettingsNoticeSeenOrg",
                         "claudeCodeFirstTokenDate",
                         "fable51OrgPickMoveDone",
