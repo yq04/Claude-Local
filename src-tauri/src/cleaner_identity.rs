@@ -1362,6 +1362,8 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     "cachedGrowthBookFeatures",
                     "cachedGrowthBookFeaturesAt",
                     "cachedGrowthBookFeaturesTimestamp",
+                    "cachedFeatureFlags",
+                    "cachedFeatureFlagsAt",
                     "cachedStatsigGates",
                     "cachedDynamicConfigs",
                     "summonSidKey",
@@ -1418,6 +1420,7 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "lastSeenOrgDefaultUpdatedAt",
                         "autoCompactWindowsCache",
                         "autoCompactOffer",
+                        "stopHoldSecondsByAccount",
                         "metricsStatusCache",
                         "metricsStatusCacheByPrincipal",
                         "unusedLimitResetStatusCache",
@@ -1444,19 +1447,25 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                             }
                         }
                     }
-                    if let Some(items) = obj
-                        .get_mut("lowerAutoWindowAskedOf")
-                        .and_then(|v| v.as_array_mut())
-                    {
-                        let before = items.len();
-                        items.retain(|item| {
-                            item.as_str().is_some_and(|s| {
-                                s == active_acct
-                                    || s.strip_prefix("acct:") == Some(active_acct.as_str())
-                                    || active_org.is_some_and(|org_id| s == org_id)
-                            })
-                        });
-                        modified |= items.len() != before;
+                    for window_key in [
+                        "lowerAutoWindowAskedOf",
+                        "lowerAutoWindowAnsweredBy",
+                        "lowerAutoWindowTriedOn",
+                    ] {
+                        if let Some(items) = obj
+                            .get_mut(window_key)
+                            .and_then(|v| v.as_array_mut())
+                        {
+                            let before = items.len();
+                            items.retain(|item| {
+                                item.as_str().is_some_and(|s| {
+                                    s == active_acct
+                                        || s.strip_prefix("acct:") == Some(active_acct.as_str())
+                                        || active_org.is_some_and(|org_id| s == org_id)
+                                })
+                            });
+                            modified |= items.len() != before;
+                        }
                     }
                     let drop_client_data_slots = obj
                         .get("clientDataCacheSlots")
@@ -1566,6 +1575,7 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "s1mAccessCache",
                         "passesEligibilityCache",
                         "passesLastSeenByOrg",
+                        "passesLastSeenRemaining",
                         "privacyCheckupCache",
                         "privacyCheckupShown",
                         "additionalModelOptionsCache",
@@ -1578,6 +1588,9 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "autoCompactWindowsCache",
                         "autoCompactOffer",
                         "lowerAutoWindowAskedOf",
+                        "lowerAutoWindowAnsweredBy",
+                        "lowerAutoWindowTriedOn",
+                        "stopHoldSecondsByAccount",
                         "metricsStatusCache",
                         "metricsStatusCacheByPrincipal",
                         "unusedLimitResetStatusCache",

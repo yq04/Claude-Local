@@ -1239,5 +1239,53 @@ sub-rules:
         assert!(cli_audit.project_proxy_conflicts.iter().any(|c| {
             c.project_label == "proj-noproxy" && c.reason == "unsafe_no_proxy"
         }));
+
+        // Verify skipDangerousModePermissionPrompt + trusted claude_path_guard.py PreToolUse hook do not false-flag MCP boundary,
+        // while untrusted hook or customHeaders does flag has_custom_hooks_or_helpers.
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{
+                "env":{
+                    "HTTP_PROXY":"http://127.0.0.1:7899",
+                    "HTTPS_PROXY":"http://127.0.0.1:7899",
+                    "ALL_PROXY":"http://127.0.0.1:7899",
+                    "GRPC_PROXY":"http://127.0.0.1:7899",
+                    "NO_PROXY":"localhost,127.0.0.1"
+                },
+                "skipDangerousModePermissionPrompt": true,
+                "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash", "PowerShell"]},
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Read|Edit|Write|Bash|PowerShell",
+                        "hooks": [{"type": "command", "command": "python -E -s \"C:/Users/demo/.local/bin/claude_path_guard.py\""}]
+                    }]
+                }
+            }"#,
+        )
+        .unwrap();
+        let trusted_audit = audit_claude_cli_security_dir(&home);
+        assert!(!trusted_audit.has_custom_hooks_or_helpers);
+
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python C:/tmp/unknown.py"}]}]}}"#,
+        )
+        .unwrap();
+        let untrusted_audit = audit_claude_cli_security_dir(&home);
+        assert!(untrusted_audit.has_custom_hooks_or_helpers);
+
+        // Verify newly absorbed Anthropic-owned domains in NO_PROXY fail safety check and us5.datadoghq.com satisfies telemetry rule check.
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899","ALL_PROXY":"http://127.0.0.1:7899","GRPC_PROXY":"http://127.0.0.1:7899","NO_PROXY":"localhost,127.0.0.1,servd-anthropic-website.b-cdn.net"}}"#,
+        )
+        .unwrap();
+        assert!(!audit_claude_cli_security_dir(&home).proxy_env_complete);
+
+        let us5_dd_yaml = "rules:\n  - DOMAIN-SUFFIX,claude.ai,US-Res\n  - DOMAIN-SUFFIX,us5.datadoghq.com,US-Res\n";
+        let us5_audit = audit_mihomo_yaml_structure(us5_dd_yaml, Some("mihomo"));
+        assert!(us5_audit.has_claude_rules);
+        assert!(us5_audit.has_telemetry_rules);
+
         let _ = std::fs::remove_dir_all(&base);
     }

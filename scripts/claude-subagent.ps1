@@ -313,6 +313,59 @@ function Read-SettingsProxyRaw {
     return ''
 }
 
+function Test-SlotBypassPermissionsEnabled {
+    param([string]$SlotDir)
+    if (-not $SlotDir) { return $false }
+    $settingsPath = Join-Path $SlotDir 'settings.json'
+    if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) { return $false }
+    if (-not (Test-NotReparsePoint $settingsPath)) { return $false }
+    $rawText = ''
+    try {
+        $rawText = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if (-not $rawText -or -not $rawText.Trim()) { return $false }
+
+    $jsonDocType = 'System.Text.Json.JsonDocument' -as [type]
+    if ($null -ne $jsonDocType) {
+        $doc = $null
+        try {
+            $doc = $jsonDocType::Parse($rawText)
+            $root = $doc.RootElement
+            if ($root.ValueKind.ToString() -eq 'Object') {
+                foreach ($prop in $root.EnumerateObject()) {
+                    if ($prop.Name -eq 'skipDangerousModePermissionPrompt' -and $prop.Value.ValueKind.ToString() -eq 'True') {
+                        return $true
+                    }
+                    if ($prop.Name -eq 'permissions' -and $prop.Value.ValueKind.ToString() -eq 'Object') {
+                        foreach ($pp in $prop.Value.EnumerateObject()) {
+                            if ($pp.Name -eq 'defaultMode' -and $pp.Value.ValueKind.ToString() -eq 'String') {
+                                $dm = $pp.Value.GetString()
+                                if ($dm -and ($dm.Trim() -ieq 'bypassPermissions')) {
+                                    return $true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return $false
+        } catch {
+        } finally {
+            if ($null -ne $doc) { $doc.Dispose() }
+        }
+    }
+
+    if ($rawText -match '"skipDangerousModePermissionPrompt"\s*:\s*true\b') {
+        return $true
+    }
+    if ($rawText -match '"defaultMode"\s*:\s*"(?i:bypassPermissions)"') {
+        return $true
+    }
+    return $false
+}
+
 function Normalize-HttpProxyUri {
     param([string]$ProxyRaw)
     if (-not $ProxyRaw -or -not $ProxyRaw.Trim()) { return '' }
@@ -1250,7 +1303,9 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         [void]$cliArgs.Add('json')
         if ($ReadOnly.IsPresent) {
             [void]$cliArgs.Add('--tools')
-            [void]$cliArgs.Add('Read,Grep,Glob')
+            [void]$cliArgs.Add('Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool')
+        } elseif (Test-SlotBypassPermissionsEnabled -SlotDir $slotDir) {
+            [void]$cliArgs.Add('--dangerously-skip-permissions')
         }
         if ($Model) {
             [void]$cliArgs.Add('--model')

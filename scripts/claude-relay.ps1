@@ -2472,7 +2472,9 @@ if ($effectiveEvent -eq 'Stop') {
             $agentsObj = @{
                 'local-task-worker' = @{
                     description = 'Run scoped independent subtasks via the local ~/.local/bin/claude-subagent.ps1 task runner.'
-                    tools       = @('Bash', 'Read', 'Grep', 'Glob')
+                    model       = 'claude-haiku-5-5'
+                    effort      = 'low'
+                    tools       = @('PowerShell', 'Bash', 'Read', 'Grep', 'Glob')
                     prompt      = 'Run scoped subtasks via $HOME/.local/bin/claude-subagent.ps1. Before fanning out 3 or more parallel subtasks, run $HOME/.local/bin/claude-subagent.ps1 -Status once to inspect available capacity and concurrency limit (default 1). Pass -ReadOnly unless the worker owns disjoint file edits, and pass -Resume with the session UUID from the runner trace footer for follow-up turns.'
                 }
             }
@@ -4954,6 +4956,10 @@ function Build-CleanHandoffArgs {
     $withNote = Add-AppendSystemPromptNote -ArgList $list.ToArray() -Note (Build-RelayHandoffNote -MdPath $handoffMdForNote)
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($wnArg in @($withNote)) { [void]$out.Add([string]$wnArg) }
+    if ($stagedDir) {
+        [void]$out.Add('--add-dir')
+        [void]$out.Add($stagedDir)
+    }
     if ($WantPrompt) {
         $contText = if ($CustomContinuationPrompt) { $CustomContinuationPrompt } else { $script:CleanContinuationPrompt }
         if ('--' -notin $out) { [void]$out.Add('--') }

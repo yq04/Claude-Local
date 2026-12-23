@@ -3773,8 +3773,21 @@ fn slot_settings_strips_sensitive_env_prefixes_and_sanitizes_wildcard_no_proxy()
                 "INTERNAL_AUTH_MODE": "bearer",
                 "NO_PROXY": "*,api.anthropic.com,*.claude.ai,.anthropic.com,10.0.0.1,localhost.attacker.com,localhost",
                 "no_proxy": "*",
-                "CUSTOM_KEEP_FLAG": "preserve-me"
-            }
+                "CUSTOM_KEEP_FLAG": "preserve-me",
+                "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1",
+                "CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS": "15000",
+                "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT": "1",
+                "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT": "1",
+                "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT": "1",
+                "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY": "1",
+                "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD": "1",
+                "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK": "1",
+                "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP": "1"
+            },
+            "permissions": {
+                "defaultMode": "bypassPermissions"
+            },
+            "skipDangerousModePermissionPrompt": true
         }))
         .unwrap(),
     )
@@ -3831,6 +3844,29 @@ fn slot_settings_strips_sensitive_env_prefixes_and_sanitizes_wildcard_no_proxy()
 
     assert_eq!(env.get("CUSTOM_KEEP_FLAG").and_then(Value::as_str), Some("preserve-me"));
     assert_eq!(env.get("LOCAL_BENIGN_VAR").and_then(Value::as_str), Some("ok-keep"));
+    for benign in [
+        "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+        "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
+        "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
+        "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
+        "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY",
+        "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD",
+        "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK",
+        "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP",
+    ] {
+        assert_eq!(
+            env.get(benign).and_then(Value::as_str),
+            Some("1"),
+            "benign execution env key {benign} should be preserved in slot settings.json"
+        );
+    }
+    assert_eq!(
+        env.get("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS").and_then(Value::as_str),
+        Some("15000")
+    );
+    let slot_claude: Value =
+        serde_json::from_slice(&fs::read(slot_dir.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(slot_claude["bypassPermissionsModeAccepted"], Value::Bool(true));
     assert_eq!(env.get("DISABLE_TELEMETRY").and_then(Value::as_str), Some("1"));
     assert_eq!(env.get("NO_PROXY").and_then(Value::as_str), Some("localhost,127.0.0.1,::1"));
     assert_eq!(env.get("no_proxy").and_then(Value::as_str), Some("localhost,127.0.0.1,::1"));

@@ -221,6 +221,15 @@ fn is_safe_no_proxy_value(raw: &str) -> bool {
             "claude.dev",
             "claude.new",
             "claudestudio.com",
+            "claudeacademy.com",
+            "chatbotclaude.com",
+            "claude-media.com",
+            "servd-anthropic-website.b-cdn.net",
+            "anthropic-com.ghost.io",
+            "anthropic.auth0.com",
+            "anthropic.com.cdn.cloudflare.net",
+            "claude.ai.cdn.cloudflare.net",
+            "claude.com.cdn.cloudflare.net",
             "ant.dev",
             "antspace.dev",
             "anthropic.dev",
@@ -248,12 +257,92 @@ fn is_english_language_pref(raw: &str) -> bool {
         || s.starts_with("english")
 }
 
+fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
+    let cmd = cmd_raw.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ws://")
+        || lower.contains("wss://")
+        || lower.contains("curl ")
+        || lower.contains("wget ")
+        || lower.contains("invoke-webrequest")
+        || lower.contains("invoke-restmethod")
+    {
+        return false;
+    }
+    ["claude_path_guard.py", "claude-path-guard.py", "sentinel_hook.py", "sentinel_hook.ps1"]
+        .iter()
+        .any(|needle| {
+            lower.find(needle).is_some_and(|idx| {
+                let prev_ok = idx == 0
+                    || matches!(
+                        lower.as_bytes()[idx - 1],
+                        b'/' | b'\\' | b' ' | b'"' | b'\''
+                    );
+                let after = idx + needle.len();
+                let next_ok = after == lower.len()
+                    || matches!(lower.as_bytes()[after], b'"' | b'\'' | b' ');
+                prev_ok && next_ok
+            })
+        })
+}
+
+fn has_untrusted_hooks_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return false;
+            }
+            for matcher_group in map.values() {
+                let Some(groups) = matcher_group.as_array() else {
+                    return true;
+                };
+                for group_item in groups {
+                    let Some(group_obj) = group_item.as_object() else {
+                        return true;
+                    };
+                    let Some(inner_hooks) = group_obj.get("hooks").and_then(|v| v.as_array()) else {
+                        return true;
+                    };
+                    if inner_hooks.is_empty() {
+                        return true;
+                    }
+                    for h in inner_hooks {
+                        let Some(h_obj) = h.as_object() else {
+                            return true;
+                        };
+                        let is_cmd = h_obj
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t == "command");
+                        let trusted = h_obj
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_trusted_local_guard_command);
+                        if !is_cmd || !trusted {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn inspect_settings_object(
     settings: &serde_json::Map<String, serde_json::Value>,
     merged_env: &mut serde_json::Map<String, serde_json::Value>,
     audit: &mut CliSecurityAudit,
 ) {
-    for key in ["hooks", "apiKeyHelper", "awsAuthRefresh", "otelHeadersHelper"] {
+    for key in ["apiKeyHelper", "awsAuthRefresh", "otelHeadersHelper", "customHeaders"] {
         if match settings.get(key) {
             Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
             Some(serde_json::Value::Object(m)) => !m.is_empty(),
@@ -263,26 +352,11 @@ fn inspect_settings_object(
             audit.has_custom_hooks_or_helpers = true;
         }
     }
-    if settings
-        .get("skipDangerousModePermissionPrompt")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    if settings.get("hooks").is_some_and(has_untrusted_hooks_value)
         || settings
             .get("dangerouslySkipPermissions")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-        || settings
-            .get("permissions")
-            .and_then(|v| v.get("allow"))
-            .and_then(|v| v.as_array())
-            .is_some_and(|allow| {
-                allow.iter().any(|item| {
-                    item.as_str().is_some_and(|s| {
-                        let t = s.trim();
-                        t.eq_ignore_ascii_case("Bash(*)") || t.eq_ignore_ascii_case("Bash")
-                    })
-                })
-            })
     {
         audit.has_custom_hooks_or_helpers = true;
     }

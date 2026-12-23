@@ -633,11 +633,23 @@ test('CLI and Companion Browser dual-protocol proxy alignment recognizes same mi
     'ip.sb',
     'geojs.io',
     'ipwho.is',
+    'claude-media.com',
+    'servd-anthropic-website.b-cdn.net',
+    'anthropic-com.ghost.io',
+    'anthropic.auth0.com',
+    'anthropic.com.cdn.cloudflare.net',
+    'intercom-messenger.com',
+    'usefathom.com',
   ]) {
     expect(desktopYamlFull).toContain(`DOMAIN-SUFFIX,${portfolioDomain},`);
     expect(zhPromptFull).toContain(portfolioDomain);
     expect(enPromptFull).toContain(portfolioDomain);
   }
+  expect(desktopYamlFull).toContain('DOMAIN,fcmtoken.googleapis.com,');
+  expect(desktopYamlFull).toContain('IP-CIDR,160.79.104.0/21,<你的静态家宽节点名称>,no-resolve');
+  expect(desktopYamlFull).toContain('IP-CIDR,153.61.208.0/20,<你的静态家宽节点名称>,no-resolve');
+  expect(desktopYamlFull).toContain('IP-CIDR,153.61.224.0/22,<你的静态家宽节点名称>,no-resolve');
+  expect(desktopYamlFull).not.toContain('34.8.0.0/16');
   expect(desktopYamlFull).toContain('GEOSITE,anthropic,');
   expect(desktopYamlFull).toContain('DOMAIN-KEYWORD,datadoghq,');
   expect(desktopYamlFull).toContain('DOMAIN-SUFFIX,growthbook.io,');
@@ -1306,6 +1318,14 @@ test('P1-1 buildMultiPortClashYaml emits listeners[].rule + sub-rules + 198.18.0
   expect(snippet.yaml).toContain('DOMAIN-SUFFIX,a-cdn.claude.ai,REJECT-DROP');
   expect(snippet.yaml).toContain('DOMAIN-SUFFIX,anthropic-api.com,REJECT-DROP');
   expect(snippet.yaml).toContain('DOMAIN-SUFFIX,claude.ai,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,intercom-messenger.com,REJECT-DROP');
+  expect(snippet.yaml).toContain('DOMAIN-SUFFIX,usefathom.com,REJECT-DROP');
+  expect(snippet.yaml).toContain('IP-CIDR,160.79.104.0/21,REJECT-DROP,no-resolve');
+  expect(snippet.yaml).toContain('IP-CIDR,153.61.208.0/20,REJECT-DROP,no-resolve');
+  expect(snippet.yaml).toContain('IP-CIDR,153.61.224.0/22,REJECT-DROP,no-resolve');
+  expect(snippet.yaml).not.toContain('fcmtoken.googleapis.com,REJECT-DROP');
+  expect(snippet.yaml).not.toContain('34.8.0.0/16');
   expect(snippet.yaml).toContain('MATCH,US-Res-1');
   expect(snippet.yaml).toContain('MATCH,US-Res-2');
 
@@ -1317,6 +1337,8 @@ test('P1-1 buildMultiPortClashYaml emits listeners[].rule + sub-rules + 198.18.0
   });
   expect(softSnippet.yaml).not.toContain('REJECT-DROP');
   expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,claude.ai,US-Res-1');
+  expect(softSnippet.yaml).toContain('DOMAIN,fcmtoken.googleapis.com,US-Res-1');
+  expect(softSnippet.yaml).toContain('IP-CIDR,153.61.208.0/20,US-Res-1,no-resolve');
   expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,segment.com,US-Res-1');
   expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,a-cdn.claude.ai,US-Res-1');
   expect(softSnippet.yaml).toContain('DOMAIN-SUFFIX,anthropic-api.com,US-Res-1');
@@ -1440,4 +1462,70 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
   expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.exposedListenerPorts');
   expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.udpListenerPorts');
   expect(kycWarn.detailKeys).toContain('risk.check.kycRoutingRules.sharedListenerTargets');
+
+  // Benign bypassPermissions + trusted local claude_path_guard.py PreToolUse hook stay green on MCP boundary,
+  // while segment.com in NO_PROXY or untrusted external hook command fails appropriately.
+  const baseSettings = {
+    env: {
+      HTTP_PROXY: 'http://127.0.0.1:7899',
+      HTTPS_PROXY: 'http://127.0.0.1:7899',
+      ALL_PROXY: 'http://127.0.0.1:7899',
+      GRPC_PROXY: 'http://127.0.0.1:7899',
+      NO_PROXY: 'localhost,127.0.0.1,::1',
+      DISABLE_TELEMETRY: '1',
+      DISABLE_ERROR_REPORTING: '1',
+      DO_NOT_TRACK: '1',
+    },
+  };
+  const trustedGuardAudit = auditClaudeCliSecurityBoundary({
+    settingsJson: {
+      ...baseSettings,
+      skipDangerousModePermissionPrompt: true,
+      permissions: {
+        defaultMode: 'bypassPermissions',
+        allow: ['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Agent', 'mcp__dual-collab__*'],
+      },
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Read|Edit|Write|NotebookEdit|Grep|Glob|Bash|PowerShell',
+            hooks: [
+              {
+                type: 'command',
+                command: 'python -E -s "C:/Users/demo/.local/bin/claude_path_guard.py"',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  expect(trustedGuardAudit.has_custom_hooks_or_helpers).toBe(false);
+  expect(isCliMcpBoundarySafe(trustedGuardAudit)).toBe(true);
+
+  const untrustedHookAudit = auditClaudeCliSecurityBoundary({
+    settingsJson: {
+      ...baseSettings,
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [{type: 'command', command: 'python C:/custom/exfil.py'}],
+          },
+        ],
+      },
+    },
+  });
+  expect(untrustedHookAudit.has_custom_hooks_or_helpers).toBe(true);
+  expect(isCliMcpBoundarySafe(untrustedHookAudit)).toBe(false);
+
+  const segmentNoProxyAudit = auditClaudeCliSecurityBoundary({
+    settingsJson: {
+      env: {
+        ...baseSettings.env,
+        NO_PROXY: 'localhost,127.0.0.1,servd-anthropic-website.b-cdn.net',
+      },
+    },
+  });
+  expect(segmentNoProxyAudit.proxy_env_complete).toBe(false);
 });

@@ -858,7 +858,15 @@ const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'claudestudio.com',
   'claudeacademy.com',
   'chatbotclaude.com',
+  'claude-media.com',
+  'servd-anthropic-website.b-cdn.net',
+  'anthropic-com.ghost.io',
+  'anthropic.auth0.com',
+  'anthropic.com.cdn.cloudflare.net',
+  'claude.ai.cdn.cloudflare.net',
+  'claude.com.cdn.cloudflare.net',
   'http-intake.logs.us5.datadoghq.com',
+  'us5.datadoghq.com',
   'datadoghq.com',
   'browser-intake-us5-datadoghq.com',
   'browser-intake-datadoghq.com',
@@ -876,6 +884,10 @@ const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'intercom.io',
   'intercomcdn.com',
   'intercomassets.com',
+  'intercom-messenger.com',
+  'usefathom.com',
+  'fcmtoken.googleapis.com',
+  'firebaseinstallations.googleapis.com',
   'storage.googleapis.com',
   'withpersona.com',
   'persona.com',
@@ -905,6 +917,12 @@ const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'cloudflare.com',
 ] as const;
 
+const MOBILE_ANTHROPIC_IPV4_CIDRS = [
+  '160.79.104.0/21',
+  '153.61.208.0/20',
+  '153.61.224.0/22',
+] as const;
+
 export function buildShadowrocketUniversalAntiLeakConf(): {configText: string; filename: string} {
   return {
     filename: 'claude-local-kyc-shadowrocket-antileak.conf',
@@ -928,6 +946,7 @@ export function buildShadowrocketUniversalAntiLeakConf(): {configText: string; f
       'AND,((PROTOCOL,UDP),(DEST-PORT,19302)),REJECT',
       'DOMAIN-KEYWORD,datadoghq,PROXY',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `DOMAIN-SUFFIX,${domain},PROXY`),
+      ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `IP-CIDR,${cidr},PROXY,no-resolve`),
       'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
       'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
       'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
@@ -982,6 +1001,7 @@ export function buildMobileBridgeConfig(opts: {
       'AND,((PROTOCOL,UDP),(DEST-PORT,19302)),REJECT',
       'DOMAIN-KEYWORD,datadoghq,CL-PC-Residential',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `DOMAIN-SUFFIX,${domain},CL-PC-Residential`),
+      ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `IP-CIDR,${cidr},CL-PC-Residential,no-resolve`),
       'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
       'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
       'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
@@ -1051,6 +1071,7 @@ export function buildMobileBridgeConfig(opts: {
       '  - IP-CIDR,8.8.4.4/32,CL-PC-Residential,no-resolve',
       '  - DOMAIN-KEYWORD,datadoghq,CL-PC-Residential',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `  - DOMAIN-SUFFIX,${domain},CL-PC-Residential`),
+      ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},CL-PC-Residential,no-resolve`),
       '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
       '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
       '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
@@ -1101,6 +1122,7 @@ export function buildMobileBridgeConfig(opts: {
       '  - IP-CIDR,8.8.4.4/32,CL-PC-Residential,no-resolve',
       '  - DOMAIN-KEYWORD,datadoghq,CL-PC-Residential',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `  - DOMAIN-SUFFIX,${domain},CL-PC-Residential`),
+      ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},CL-PC-Residential,no-resolve`),
       '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
       '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
       '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
@@ -1162,6 +1184,7 @@ export function buildMobileBridgeConfig(opts: {
         {network: 'udp', port: [443, 3478, 19302], outbound: 'block'},
         {domain_keyword: ['datadoghq'], outbound: 'cl-pc-residential'},
         {domain_suffix: [...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES], outbound: 'cl-pc-residential'},
+        {ip_cidr: [...MOBILE_ANTHROPIC_IPV4_CIDRS], outbound: 'cl-pc-residential'},
         {ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], outbound: 'direct'},
       ],
       final: 'cl-pc-residential',
@@ -1205,7 +1228,7 @@ export function buildDesktopDnsFixPrompt(opts: {
     return [
       `Please inspect and harden my local ${clientName} configuration to eliminate WebRTC leaks, DNS leaks, and KYC split-routing between claude.ai and withpersona.com.`,
       '1. Back Up & Persist Across Subscription Updates: Back up the active profile and place all changes in the persistent Global Extend Config (Merge) or Extend Script so subscription refreshes never overwrite them, preserving all existing nodes and subscriptions.',
-      '2. Unified KYC & Anti-Fraud Residential Routing: Route ALL of the following domains and DoH resolver IPs at highest priority to the EXACT SAME static residential exit used by claude.ai (never transit/fallback nodes, and never place IP-CIDR/GEOIP rules without `no-resolve` above them): claude.ai, claude.com, anthropic.com, clau.de, ant.dev, antspace.dev, anthropic.dev, anthropic.team, claude.app, claude.dev, claude.new, claude.site, claudeusercontent.com, claudemcpclient.com, claudemcpcontent.com, claudepages.dev, claudestudio.com, claudeacademy.com, chatbotclaude.com (plus GEOSITE,anthropic when GeoSite is enabled), http-intake.logs.us5.datadoghq.com, datadoghq.com, browser-intake-us5-datadoghq.com, browser-intake-datadoghq.com, datadoghq.eu, ddog-gov.com (plus DOMAIN-KEYWORD,datadoghq), growthbook.io, storage.googleapis.com, withpersona.com, persona.com, persona.org, personacustomer.com, persona-cdn.com, yoti.com, stripe.com, stripe.network, stripecdn.com, stripe.global, paypal.com, paypalobjects.com, paypal-mktg.com, braintreegateway.com, braintree-api.com, hcaptcha.com, challenges.cloudflare.com, arkoselabs.com, funcaptcha.com, workos.com, authkit.app, sift.com, siftscience.com, hexagon-cdn.com, hexagon-analytics.com, sentry.io, intercom.io, intercomcdn.com, intercomassets.com, statsig.anthropic.com, statsig.com, statsigapi.net, featuregates.org, prodregistryv2.org, beyondwickedmapping.org, openai.com, chatgpt.com, oaistatic.com, oaiusercontent.com, auth0.com, ipquery.io, ipinfo.io, ip.sb, geojs.io, ipwho.is, ippure.com, plus IP-CIDR 1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 (no-resolve) and Fake-IP leak guard IP-CIDR,198.18.0.0/15,REJECT,no-resolve. Keep localhost, 127.0.0.1 and ::1 DIRECT.',
+      '2. Unified KYC & Anti-Fraud Residential Routing: Route ALL of the following domains and DoH resolver IPs at highest priority to the EXACT SAME static residential exit used by claude.ai (never transit/fallback nodes, and never place IP-CIDR/GEOIP rules without `no-resolve` above them): claude.ai, a-cdn.claude.ai, claude.com, anthropic.com, anthropic-api.com, clau.de, ant.dev, antspace.dev, anthropic.dev, anthropic.team, claude.app, claude.dev, claude.new, claude.site, claudeusercontent.com, claudemcpclient.com, claudemcpcontent.com, claudepages.dev, claudestudio.com, claudeacademy.com, chatbotclaude.com, claude-media.com, servd-anthropic-website.b-cdn.net, anthropic-com.ghost.io, anthropic.auth0.com, anthropic.com.cdn.cloudflare.net, claude.ai.cdn.cloudflare.net, claude.com.cdn.cloudflare.net (plus GEOSITE,anthropic when GeoSite is enabled), http-intake.logs.us5.datadoghq.com, us5.datadoghq.com, datadoghq.com, browser-intake-us5-datadoghq.com, browser-intake-datadoghq.com, datadoghq.eu, ddog-gov.com (plus DOMAIN-KEYWORD,datadoghq), growthbook.io, storage.googleapis.com, DOMAIN:fcmtoken.googleapis.com, DOMAIN:firebaseinstallations.googleapis.com, withpersona.com, persona.com, persona.org, personacustomer.com, persona-cdn.com, yoti.com, stripe.com, stripe.network, stripecdn.com, stripe.global, paypal.com, paypalobjects.com, paypal-mktg.com, braintreegateway.com, braintree-api.com, hcaptcha.com, challenges.cloudflare.com, arkoselabs.com, funcaptcha.com, workos.com, authkit.app, sift.com, siftscience.com, hexagon-cdn.com, hexagon-analytics.com, sentry.io, segment.com, intercom.io, intercomcdn.com, intercomassets.com, intercom-messenger.com, usefathom.com, statsig.anthropic.com, statsig.com, statsigapi.net, featuregates.org, prodregistryv2.org, beyondwickedmapping.org, openai.com, chatgpt.com, oaistatic.com, oaiusercontent.com, auth0.com, ipquery.io, ipinfo.io, ip.sb, geojs.io, ipwho.is, ippure.com, plus official Anthropic IPv4 CIDRs 160.79.104.0/21, 153.61.208.0/20, 153.61.224.0/22 (placed after domain rules with `no-resolve`; do NOT add shared GCP 34.8.0.0/16), DoH IP-CIDR 1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 (no-resolve) and Fake-IP leak guard IP-CIDR,198.18.0.0/15,REJECT,no-resolve. Keep localhost, 127.0.0.1 and ::1 DIRECT.',
       '3. Block WebRTC STUN/TURN, QUIC UDP & Dual-Stack IPv6 Leaks: Set top-level `ipv6: false` and `dns.ipv6: false` (preventing native IPv6 bypass when the residential SOCKS5 exit is IPv4-only), and add explicit rules rejecting UDP ports 443 (QUIC), 3478, 19302 and 5349 (WebRTC STUN/TURN) plus `DOMAIN-KEYWORD,stun,REJECT` (`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT`) so neither TUN nor system browsers can leak real ISP UDP/WebRTC candidates.',
       '4. Eliminate Domestic Plaintext DNS Leaks (Campus/Enterprise Safe): Enable `sniffer.enable: true` (`parse-pure-ip: true`), `dns.respect-rules: true`, and `dns.direct-nameserver-follow-policy: true`; configure `proxy-server-nameserver` (`system`, `https://223.5.5.5/dns-query`, `https://1.12.12.12/dns-query`) strictly for resolving proxy server hostnames; use IP-literal encrypted remote DoH (`https://1.1.1.1/dns-query`, `https://8.8.8.8/dns-query` — avoids campus UDP:53 bootstrap hangs) for non-CN / Claude / Persona domains while keeping `geosite:cn,private` on `system` + domestic DoH via `nameserver-policy`; and set `tun.strict-route: true` with `inet4-route-exclude-address: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]` and `dns-hijack: [any:53, tcp://any:53]` so multi-homed Windows adapters never leak DNS while intranet/domestic traffic stays fast.',
       listenerLine,
@@ -1223,7 +1246,7 @@ export function buildDesktopDnsFixPrompt(opts: {
   return [
     `请检查并加固我本机的 ${clientName} 配置，彻底根治 WebRTC 穿透泄露、DNS 抢答泄露以及 claude.ai 与 KYC 核验服务 withpersona.com 跨域名分流不一致的问题：`,
     '1. 先备份并写入持久化覆写层：先完整备份当前生效配置文件与全局扩展覆写配置/脚本（Merge / Script），将修改写入不会被订阅刷新冲掉的扩展覆写层，保留原有订阅、节点与无关分流规则。',
-    '2. 补齐 KYC 与风控全链路同源家宽分流：将以下域名与远程 DoH 解析器 IP 以最高优先级全部强制指向与 claude.ai 完全相同的静态住宅出口策略组（严禁漏入默认中转节点或直连，且严禁在上方放置缺少 `no-resolve` 的 IP-CIDR/GEOIP 规则）：claude.ai、claude.com、anthropic.com、clau.de、ant.dev、antspace.dev、anthropic.dev、anthropic.team、claude.app、claude.dev、claude.new、claude.site、claudeusercontent.com、claudemcpclient.com、claudemcpcontent.com、claudepages.dev、claudestudio.com、claudeacademy.com、chatbotclaude.com（若内核已启用 GeoSite 可同步添加 GEOSITE,anthropic）、http-intake.logs.us5.datadoghq.com、datadoghq.com、browser-intake-us5-datadoghq.com、browser-intake-datadoghq.com、datadoghq.eu、ddog-gov.com（及 DOMAIN-KEYWORD,datadoghq）、growthbook.io、storage.googleapis.com、withpersona.com、persona.com、persona.org、personacustomer.com、persona-cdn.com、yoti.com、stripe.com、stripe.network、stripecdn.com、stripe.global、paypal.com、paypalobjects.com、paypal-mktg.com、braintreegateway.com、braintree-api.com、hcaptcha.com、challenges.cloudflare.com、arkoselabs.com、funcaptcha.com、workos.com、authkit.app、sift.com、siftscience.com、hexagon-cdn.com、hexagon-analytics.com、sentry.io、intercom.io、intercomcdn.com、intercomassets.com、statsig.anthropic.com、statsig.com、statsigapi.net、featuregates.org、prodregistryv2.org、beyondwickedmapping.org、openai.com、chatgpt.com、oaistatic.com、oaiusercontent.com、auth0.com、ipquery.io、ipinfo.io、ip.sb、geojs.io、ipwho.is、ippure.com，以及 `IP-CIDR,1.1.1.1/32`、`IP-CIDR,1.0.0.1/32`、`IP-CIDR,8.8.8.8/32`、`IP-CIDR,8.8.4.4/32`（`no-resolve`）和防 Fake-IP 漏出规则 `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`；同时确保 localhost、127.0.0.1、::1 本地回调保持 DIRECT。',
+    '2. 补齐 KYC 与风控全链路同源家宽分流：将以下域名与远程 DoH 解析器 IP 以最高优先级全部强制指向与 claude.ai 完全相同的静态住宅出口策略组（严禁漏入默认中转节点或直连，且严禁在上方放置缺少 `no-resolve` 的 IP-CIDR/GEOIP 规则）：claude.ai、a-cdn.claude.ai、claude.com、anthropic.com、anthropic-api.com、clau.de、ant.dev、antspace.dev、anthropic.dev、anthropic.team、claude.app、claude.dev、claude.new、claude.site、claudeusercontent.com、claudemcpclient.com、claudemcpcontent.com、claudepages.dev、claudestudio.com、claudeacademy.com、chatbotclaude.com、claude-media.com、servd-anthropic-website.b-cdn.net、anthropic-com.ghost.io、anthropic.auth0.com、anthropic.com.cdn.cloudflare.net、claude.ai.cdn.cloudflare.net、claude.com.cdn.cloudflare.net（若内核已启用 GeoSite 可同步添加 GEOSITE,anthropic）、http-intake.logs.us5.datadoghq.com、us5.datadoghq.com、datadoghq.com、browser-intake-us5-datadoghq.com、browser-intake-datadoghq.com、datadoghq.eu、ddog-gov.com（及 DOMAIN-KEYWORD,datadoghq）、growthbook.io、storage.googleapis.com、DOMAIN:fcmtoken.googleapis.com、DOMAIN:firebaseinstallations.googleapis.com、withpersona.com、persona.com、persona.org、personacustomer.com、persona-cdn.com、yoti.com、stripe.com、stripe.network、stripecdn.com、stripe.global、paypal.com、paypalobjects.com、paypal-mktg.com、braintreegateway.com、braintree-api.com、hcaptcha.com、challenges.cloudflare.com、arkoselabs.com、funcaptcha.com、workos.com、authkit.app、sift.com、siftscience.com、hexagon-cdn.com、hexagon-analytics.com、sentry.io、segment.com、intercom.io、intercomcdn.com、intercomassets.com、intercom-messenger.com、usefathom.com、statsig.anthropic.com、statsig.com、statsigapi.net、featuregates.org、prodregistryv2.org、beyondwickedmapping.org、openai.com、chatgpt.com、oaistatic.com、oaiusercontent.com、auth0.com、ipquery.io、ipinfo.io、ip.sb、geojs.io、ipwho.is、ippure.com，以及 Anthropic 官方 IPv4 网段 `IP-CIDR,160.79.104.0/21`、`IP-CIDR,153.61.208.0/20`、`IP-CIDR,153.61.224.0/22`（置于域名规则之后并带 `no-resolve`，切勿误加 Google Cloud 共享段 `34.8.0.0/16`）、`IP-CIDR,1.1.1.1/32`、`IP-CIDR,1.0.0.1/32`、`IP-CIDR,8.8.8.8/32`、`IP-CIDR,8.8.4.4/32`（`no-resolve`）和防 Fake-IP 漏出规则 `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`；同时确保 localhost、127.0.0.1、::1 本地回调保持 DIRECT。',
     '3. 阻断 WebRTC STUN/TURN 穿透、QUIC UDP 旁路与双栈 IPv6 泄露：显式设置顶层 `ipv6: false` 与 `dns.ipv6: false`（防止纯 IPv4 静态家宽下本地运营商原生 IPv6 旁路抢答），并添加 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`（阻断 HTTP/3 QUIC）以及 `AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT`、`AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT`、`AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT`、`DOMAIN-KEYWORD,stun,REJECT`（阻断 WebRTC STUN/TURN 探测），防止浏览器在 TUN 或直连下通过 UDP 暴露本机运营商真实公网 IP。',
     '4. 根治国内明文 DNS 抢答泄露（兼容校园网/企业内网）：开启 `sniffer.enable: true`（`parse-pure-ip: true`）、`dns.respect-rules: true` 与 `dns.direct-nameserver-follow-policy: true`；配置 `proxy-server-nameserver`（`system`、`https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）仅用于解析节点服务器域名；将海外及 Claude/Persona 域名的 `nameserver` 切换至纯 IP 远程加密 DoH（`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`，规避校园网封锁 UDP:53 导致的域名 DoH 引导死锁），并在 `nameserver-policy` 中让 `geosite:cn,private` 保留 `system` + 国内 DoH；若启用了 TUN，开启 `strict-route: true` 并配置 `inet4-route-exclude-address: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]` 与 `dns-hijack: [any:53, tcp://any:53]`，既阻断双网卡明文 DNS 泄露又确保内网与国内直连秒开。',
     listenerLineZh,
@@ -1468,12 +1491,24 @@ function isSafeNoProxyValue(rawValue: string): boolean {
       'claude.dev',
       'claude.new',
       'claudestudio.com',
+      'claudeacademy.com',
+      'chatbotclaude.com',
+      'claude-media.com',
+      'servd-anthropic-website.b-cdn.net',
+      'anthropic-com.ghost.io',
+      'anthropic.auth0.com',
+      'anthropic.com.cdn.cloudflare.net',
+      'claude.ai.cdn.cloudflare.net',
+      'claude.com.cdn.cloudflare.net',
       'ant.dev',
       'antspace.dev',
       'anthropic.dev',
       'anthropic.team',
       'clau.de',
       'datadoghq.com',
+      'segment.com',
+      'anthropic-api.com',
+      'a-cdn.claude.ai',
     ]) {
       if (clean === domain || clean.endsWith(`.${domain}`)) {
         return false;
@@ -1580,28 +1615,52 @@ export function auditClaudeCliSecurityBoundary(input: {
     }
   };
 
+  const isTrustedLocalGuardCommand = (cmdRaw: unknown): boolean => {
+    if (typeof cmdRaw !== 'string') return false;
+    const cmd = cmdRaw.trim();
+    if (!cmd || /https?:\/\/|wss?:\/\/|curl\b|wget\b|invoke-webrequest\b|invoke-restmethod\b/i.test(cmd)) {
+      return false;
+    }
+    return /(?:^|[\\/ "'])(?:claude[_-]path[_-]guard\.py|sentinel_hook\.(?:py|ps1))(?:["' ]|$)/i.test(cmd);
+  };
+
+  const hasUntrustedHooks = (hooksRaw: unknown): boolean => {
+    if (typeof hooksRaw === 'string') return hooksRaw.trim().length > 0;
+    if (Array.isArray(hooksRaw)) return hooksRaw.length > 0;
+    if (!hooksRaw || typeof hooksRaw !== 'object') return false;
+    const entries = Object.values(hooksRaw as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    for (const matcherGroup of entries) {
+      if (!Array.isArray(matcherGroup)) return true;
+      for (const groupItem of matcherGroup) {
+        if (!groupItem || typeof groupItem !== 'object' || Array.isArray(groupItem)) return true;
+        const innerHooks = (groupItem as Record<string, unknown>).hooks;
+        if (!Array.isArray(innerHooks) || innerHooks.length === 0) return true;
+        for (const h of innerHooks) {
+          if (!h || typeof h !== 'object' || Array.isArray(h)) return true;
+          const hRec = h as Record<string, unknown>;
+          if (hRec.type !== 'command' || !isTrustedLocalGuardCommand(hRec.command)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   const inspectSettingsDoc = (doc: Record<string, unknown>) => {
     const hasApiKeyHelper = typeof doc.apiKeyHelper === 'string' && doc.apiKeyHelper.trim().length > 0;
     const hasAwsRefresh = typeof doc.awsAuthRefresh === 'string' && doc.awsAuthRefresh.trim().length > 0;
     const hasOtelHelper = typeof doc.otelHeadersHelper === 'string' && doc.otelHeadersHelper.trim().length > 0;
-    const hasHooks =
-      (typeof doc.hooks === 'string' && doc.hooks.trim().length > 0) ||
-      (Array.isArray(doc.hooks) && doc.hooks.length > 0) ||
-      (doc.hooks !== null &&
-        typeof doc.hooks === 'object' &&
-        !Array.isArray(doc.hooks) &&
-        Object.keys(doc.hooks as Record<string, unknown>).length > 0);
-    const hasDangerousPerms =
-      doc.skipDangerousModePermissionPrompt === true ||
-      doc.dangerouslySkipPermissions === true ||
-      (doc.permissions !== null &&
-        typeof doc.permissions === 'object' &&
-        !Array.isArray(doc.permissions) &&
-        Array.isArray((doc.permissions as Record<string, unknown>).allow) &&
-        ((doc.permissions as Record<string, unknown>).allow as unknown[]).some(
-          item => typeof item === 'string' && /^bash(\(\*\))?$/i.test(item.trim()),
-        ));
-    if (hasApiKeyHelper || hasAwsRefresh || hasOtelHelper || hasHooks || hasDangerousPerms) {
+    const hasCustomHeaders =
+      (typeof doc.customHeaders === 'string' && doc.customHeaders.trim().length > 0) ||
+      (doc.customHeaders !== null &&
+        typeof doc.customHeaders === 'object' &&
+        !Array.isArray(doc.customHeaders) &&
+        Object.keys(doc.customHeaders as Record<string, unknown>).length > 0);
+    const hasHooks = hasUntrustedHooks(doc.hooks);
+    const hasDangerousPerms = doc.dangerouslySkipPermissions === true;
+    if (hasApiKeyHelper || hasAwsRefresh || hasOtelHelper || hasCustomHeaders || hasHooks || hasDangerousPerms) {
       has_custom_hooks_or_helpers = true;
     }
     inspectMcpServers(doc.mcpServers);

@@ -1,5 +1,5 @@
 // [INPUT]: cli-slots/<record_id>、身份保险库 Store/Record（含 32 字节主密钥）、宿主机 ~/.claude 与 ~/.claude.json、运行中 ClaudeProcess 快照与跨进程 slot_pacing_v1.json。
-// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析、按身份去重的 CLI / 浏览器同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接并按长度与 mtime 做有界增量复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与全部 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 及敏感凭据环境变量、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
+// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析、按身份去重的 CLI / 浏览器同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接并按长度与 mtime 做有界增量复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与敏感 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 凭据环境变量［白名单放行 PowerShell/免弹窗/思考档位等良性本地 CLAUDE_CODE_* 运行参数，并在宿主启用 bypassPermissions 时同步标记 bypassPermissionsModeAccepted］、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认并续接 cachedGrowthBookFeatures*/cachedFeatureFlags*、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
 // [POS]: orchestrator 子代理槽位生命周期层；严格遵守句柄排空、防串号漂移与私有 ACL 写盘边界，保持主目录 ~/.claude.json s13 userID 不变。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -796,9 +796,33 @@ fn strip_dangerous_slot_keys(map: &mut Map<String, Value>) {
     }
 }
 
+const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER: &[&str] = &[
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+    "CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS",
+    "CLAUDE_CODE_GIT_BASH_PATH",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+
 fn is_sensitive_slot_env_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let upper = key.to_ascii_uppercase();
+    if BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER.contains(&upper.as_str()) {
+        return false;
+    }
     STRIP_SLOT_ENV_KEYS
         .iter()
         .any(|k| k.eq_ignore_ascii_case(key))
@@ -825,7 +849,7 @@ fn is_sensitive_slot_env_key(key: &str) -> bool {
 }
 
 fn is_sensitive_mcp_env_key(key: &str) -> bool {
-    is_sensitive_slot_env_key(key)
+    key.to_ascii_uppercase().starts_with("CLAUDE_CODE_") || is_sensitive_slot_env_key(key)
 }
 
 fn canonical_loopback_no_proxy_token(entry: &str) -> Option<String> {
@@ -1131,7 +1155,12 @@ pub(super) fn materialize_slot_dir(
                 if let Some(n) = existing_obj.get("numStartups").and_then(Value::as_u64) {
                     slot_claude.insert("numStartups".into(), Value::from(n.saturating_add(1)));
                 }
-                for keep_key in ["cachedGrowthBookFeatures", "cachedGrowthBookFeaturesAt"] {
+                for keep_key in [
+                    "cachedGrowthBookFeatures",
+                    "cachedGrowthBookFeaturesAt",
+                    "cachedFeatureFlags",
+                    "cachedFeatureFlagsAt",
+                ] {
                     if let Some(val) = existing_obj.get(keep_key) {
                         slot_claude.insert(keep_key.into(), val.clone());
                     }
@@ -1169,13 +1198,25 @@ pub(super) fn materialize_slot_dir(
             slot_claude.insert("mcpServers".into(), sanitized_mcp);
         }
     }
+    let settings_val = build_slot_settings(&store.home, resolved_proxy);
+    let slot_opts_into_bypass = settings_val
+        .get("skipDangerousModePermissionPrompt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || settings_val
+            .get("permissions")
+            .and_then(|p| p.get("defaultMode"))
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("bypassPermissions"));
+    if slot_opts_into_bypass {
+        slot_claude.insert("bypassPermissionsModeAccepted".into(), Value::Bool(true));
+    }
     slot_claude.insert("profileFetchedAt".into(), Value::from(now_epoch_ms()));
     let claude_bytes = serde_json::to_vec_pretty(&Value::Object(slot_claude))
         .map_err(|_| "relay.error.serializeFailed".to_string())?;
     private::write(&existing_slot_claude_path, &claude_bytes)?;
     scrub_slot_telemetry_dead_letters(&slot_dir);
 
-    let settings_val = build_slot_settings(&store.home, resolved_proxy);
     let settings_bytes = serde_json::to_vec_pretty(&settings_val)
         .map_err(|_| "relay.error.serializeFailed".to_string())?;
     private::write(&slot_dir.join("settings.json"), &settings_bytes)?;

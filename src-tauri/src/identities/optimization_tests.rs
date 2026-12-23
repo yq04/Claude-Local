@@ -2686,7 +2686,10 @@ fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots()
             },
             "cachedGrowthBookFeatures": {"flag": true},
             "cachedGrowthBookFeaturesAt": 1797824525660u64,
+            "cachedFeatureFlags": {"bot_protected_tengu_ethereal_honey": "all_shell"},
+            "cachedFeatureFlagsAt": 1797910486294u64,
             "cachedExperimentData": {"tengu_demo": {"value": true}},
+            "passesLastSeenRemaining": 3,
             "passesLastSeenByOrg": {
                 active_org: {"limit": 3, "remaining": 2},
                 foreign_org: {"limit": 3, "remaining": 0}
@@ -2710,6 +2713,19 @@ fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots()
                 active_org,
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
             ],
+            "lowerAutoWindowAnsweredBy": [
+                "7f3f15cd96d75ccec4814152d8c6666a38c75a13aeb5f32b91fcc561d3f94a6c",
+                foreign_acct,
+                active_acct
+            ],
+            "lowerAutoWindowTriedOn": [
+                foreign_org,
+                active_org
+            ],
+            "stopHoldSecondsByAccount": {
+                active_acct: 5,
+                foreign_acct: 12
+            },
             "groveChoiceSeenAt": {
                 active_acct: 1797824525660u64,
                 foreign_acct: 1797824500000u64
@@ -2737,6 +2753,8 @@ fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots()
 
     assert!(cfg.get("cachedGrowthBookFeatures").is_none());
     assert!(cfg.get("cachedGrowthBookFeaturesAt").is_none());
+    assert!(cfg.get("cachedFeatureFlags").is_none());
+    assert!(cfg.get("cachedFeatureFlagsAt").is_none());
     // s13 invariant: client-level cachedExperimentData stays preserved
     assert_eq!(cfg["cachedExperimentData"]["tengu_demo"]["value"], true);
 
@@ -2754,6 +2772,16 @@ fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots()
         cfg["lowerAutoWindowAskedOf"],
         serde_json::json!([active_acct, active_org])
     );
+    assert_eq!(
+        cfg["lowerAutoWindowAnsweredBy"],
+        serde_json::json!([active_acct])
+    );
+    assert_eq!(
+        cfg["lowerAutoWindowTriedOn"],
+        serde_json::json!([active_org])
+    );
+    assert!(cfg["stopHoldSecondsByAccount"].get(active_acct).is_some());
+    assert!(cfg["stopHoldSecondsByAccount"].get(foreign_acct).is_none());
     assert!(cfg["clientDataCacheSlots"].get("bi1-active01").is_some());
     assert!(cfg["clientDataCacheSlots"].get("bi1-foreign1").is_none());
     assert!(cfg["apiCreditLinkStatusCache"].get(active_org).is_some());
@@ -2772,10 +2800,14 @@ fn maintain_account_caches_scrubs_v2_1_354_foreign_uuids_and_client_data_slots()
         serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
     for key in [
         "passesLastSeenByOrg",
+        "passesLastSeenRemaining",
         "privacyCheckupCache",
         "privacyCheckupShown",
         "autoCompactOffer",
         "lowerAutoWindowAskedOf",
+        "lowerAutoWindowAnsweredBy",
+        "lowerAutoWindowTriedOn",
+        "stopHoldSecondsByAccount",
         "groveChoiceSeenAt",
         "autoDefaultNoticeOnAccount",
         "savedModelSuccessorShown",

@@ -1157,7 +1157,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 c_call = tr["claude_calls"][0]
                 self.assertEqual(
                     c_call["argv"][:-2],
-                    ["-p", "Audit files", "--output-format", "json", "--tools", "Read,Grep,Glob", "--model", "sonnet", "--effort", "high"],
+                    ["-p", "Audit files", "--output-format", "json", "--tools", "Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool", "--model", "sonnet", "--effort", "high"],
                 )
                 self.assertEqual(c_call["argv"][-2], "--settings")
                 sub_settings_path = Path(c_call["argv"][-1])
@@ -1422,7 +1422,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             res_pipe = _run_ps(ps_exe, SUBAGENT_PS1, ["-ReadOnly"], env, work, stdin_data="Piped task from stdin\n")
             self.assertEqual(res_pipe.returncode, 0, res_pipe.stderr + "\n" + res_pipe.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
-            self.assertEqual(tr["claude_calls"][2]["argv"][:-2], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob"])
+            self.assertEqual(tr["claude_calls"][2]["argv"][:-2], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool"])
             self.assertEqual(tr["claude_calls"][2]["argv"][-2], "--settings")
             self.assertEqual(tr["claude_calls"][2]["stdin"], "Piped task from stdin\n")
 
@@ -2595,6 +2595,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 staged_p_a = tr_a["claude_calls"][1].get("staged_checkpoint_path") or ""
                 self.assertTrue(staged_p_a and not Path(staged_p_a).exists(), "staged dir cleaned in finally")
                 self.assertNotIn("Agent(resume", " ".join(argv_a))
+                self.assertIn("--add-dir", argv_a)
                 self.assertEqual(argv_a[-2:], ["--", CLEAN_CONT_PROMPT])
                 for call in tr_a["claude_calls"]:
                     self.assertIsNone(call["env"]["CLAUDE_CONFIG_DIR"], "CLAUDE_CONFIG_DIR must be scrubbed from the relay child")
@@ -5900,6 +5901,49 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                     )
                     self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
                     self.assertIn("PERF_OK_MS=", res.stdout)
+
+    def test_subagent_bypass_permissions_slot_opt_in_with_dual_case_proxy_settings(self):
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        for sh in shells:
+            with self.subTest(shell=Path(sh).name), tempfile.TemporaryDirectory(prefix="cl-sub-bypass-") as tmp:
+                root = Path(tmp)
+                home, work = root / "home", root / "work"
+                slot_dir = root / "slots" / ("99887766" * 4)
+                for d in (home, work, slot_dir):
+                    d.mkdir(parents=True)
+                # Dual-case HTTP_PROXY + http_proxy ensures PS 5.1/7 parser handles duplicate case-insensitive keys safely.
+                (slot_dir / "settings.json").write_text(
+                    '{\n  "env": {\n    "HTTP_PROXY": "http://127.0.0.1:7899",\n    "http_proxy": "http://127.0.0.1:7899"\n  },\n'
+                    '  "permissions": { "defaultMode": "bypassPermissions" },\n'
+                    '  "skipDangerousModePermissionPrompt": true\n}\n',
+                    encoding="utf-8",
+                )
+                local_cmd, claude_cmd, trace_file, _ = _write_mock_shims(root, {
+                    "orchestrate": {
+                        "slot_acquire": {
+                            "ok": True,
+                            "status": "acquired",
+                            "record_id": "99887766" * 4,
+                            "name": "BypassSlot",
+                            "slot_dir": str(slot_dir),
+                            "proxy": "http://127.0.0.1:7899",
+                            "jitter_ms": 0,
+                        },
+                        "slot_release": {"ok": True, "status": "released"},
+                    },
+                    "claude_runs": [{
+                        "exit_code": 0,
+                        "stdout": json.dumps({"type": "result", "result": "Write OK", "is_error": False, "session_id": "sess-bypass-1"}),
+                    }],
+                })
+                env = _mock_env(home, local_cmd, claude_cmd)
+                res_w = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Apply disjoint edit"], env, work)
+                self.assertEqual(res_w.returncode, 0, res_w.stderr + "\n" + res_w.stdout)
+                tr = json.loads(trace_file.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    tr["claude_calls"][0]["argv"][:-2],
+                    ["-p", "Apply disjoint edit", "--output-format", "json", "--dangerously-skip-permissions"],
+                )
 
 
 if __name__ == "__main__":

@@ -33,10 +33,18 @@ const DESKTOP_CLAUDE_DOMAINS = [
   'claudestudio.com',
   'claudeacademy.com',
   'chatbotclaude.com',
+  'claude-media.com',
+  'servd-anthropic-website.b-cdn.net',
+  'anthropic-com.ghost.io',
+  'anthropic.auth0.com',
+  'anthropic.com.cdn.cloudflare.net',
+  'claude.ai.cdn.cloudflare.net',
+  'claude.com.cdn.cloudflare.net',
 ] as const;
 
 const DESKTOP_SERVICE_DOMAINS = [
   'http-intake.logs.us5.datadoghq.com',
+  'us5.datadoghq.com',
   'datadoghq.com',
   'browser-intake-us5-datadoghq.com',
   'browser-intake-datadoghq.com',
@@ -73,6 +81,8 @@ const DESKTOP_SERVICE_DOMAINS = [
   'intercom.io',
   'intercomcdn.com',
   'intercomassets.com',
+  'intercom-messenger.com',
+  'usefathom.com',
   'statsig.anthropic.com',
   'statsig.com',
   'statsigapi.net',
@@ -99,7 +109,21 @@ const MULTI_PORT_CLASH_DOMAINS = [
   ...DESKTOP_CLAUDE_DOMAINS,
   ...DESKTOP_SERVICE_DOMAINS,
   ...DESKTOP_SUPPORT_DOMAINS,
+] as const;
 
+// Exact Web/App Push token endpoints: safe to route to residential exit in single-slot or soft-fallback mode,
+// intentionally excluded from `REJECT-DROP` in multi-port `tunFailClosed` mode to avoid breaking non-Claude Chrome FCM push.
+const DESKTOP_PUSH_EXACT_DOMAINS = [
+  'fcmtoken.googleapis.com',
+  'firebaseinstallations.googleapis.com',
+] as const;
+
+// Official Anthropic-owned IPv4 blocks (AS399358 Inbound/Outbound; excludes shared GCP 34.8.0.0/16).
+// Always emitted AFTER domain rules with `,no-resolve` so Mihomo never triggers premature DNS resolution.
+const ANTHROPIC_OFFICIAL_IPV4_CIDRS = [
+  '160.79.104.0/21',
+  '153.61.208.0/20',
+  '153.61.224.0/22',
 ] as const;
 
 export function buildMihomoStrictRouteSnippet(): string {
@@ -199,6 +223,8 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       ...DESKTOP_CLAUDE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
       '  - DOMAIN-KEYWORD,datadoghq,<你的静态家宽节点名称>',
       ...DESKTOP_SERVICE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
+      ...DESKTOP_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},<你的静态家宽节点名称>`),
+      ...ANTHROPIC_OFFICIAL_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},<你的静态家宽节点名称>,no-resolve`),
       '  # 4. Claude Code 协同调用 Codex / OpenAI 时的同源出口防割裂',
       ...DESKTOP_SUPPORT_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
     ].join('\n'),
@@ -363,6 +389,8 @@ export function buildMultiPortClashYaml(opts?: {
     '  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
     `  - DOMAIN-KEYWORD,datadoghq,${tunTarget}`,
     ...MULTI_PORT_CLASH_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},${tunTarget}`),
+    ...(tunFailClosed ? [] : DESKTOP_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},${tunTarget}`)),
+    ...ANTHROPIC_OFFICIAL_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},${tunTarget},no-resolve`),
   ];
 
   const yaml = [

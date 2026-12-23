@@ -745,7 +745,9 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                             rtype == "DOMAIN-KEYWORD" && pattern == "datadoghq";
                         let is_dd_logs_domain = matches!(
                             pattern.as_str(),
-                            "datadoghq.com" | "http-intake.logs.us5.datadoghq.com"
+                            "datadoghq.com"
+                                | "us5.datadoghq.com"
+                                | "http-intake.logs.us5.datadoghq.com"
                         );
                         let is_dd_aux_domain = matches!(
                             pattern.as_str(),
@@ -804,7 +806,9 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                         if (rtype == "DOMAIN-KEYWORD" && pattern == "datadoghq")
                             || matches!(
                                 pattern.as_str(),
-                                "datadoghq.com" | "http-intake.logs.us5.datadoghq.com"
+                                "datadoghq.com"
+                                    | "us5.datadoghq.com"
+                                    | "http-intake.logs.us5.datadoghq.com"
                             )
                         {
                             fail_closed_datadog = true;
