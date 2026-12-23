@@ -138,9 +138,9 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
   return {
     filename: 'claude-local-mihomo-antileak-override.yaml',
     configText: [
-      '# Claude-Local 电脑端一键防封覆写配置 (Clash Verge Rev / FlClash / Mihomo)',
+      '# Claude-Local 电脑端一键防封覆写配置 (Clash Verge Rev 全局扩展覆写 Merge)',
       '# 用法：将下方「<你的静态家宽节点名称>」替换为你实际的家宽节点或策略组名，',
-      '# 粘贴至 Clash Verge Rev「订阅 -> 全局扩展覆写配置 -> 编辑」并启用（刷新订阅不会丢失）。',
+      '# 粘贴至 Clash Verge Rev「订阅 -> 全局扩展覆写配置 -> 编辑」并启用（刷新订阅不会丢失；若用于原生 Mihomo / FlClash 完整配置请将 prepend-rules: 改为 rules:）。',
       'ipv6: false',
       '# 长 SSE 流保活：防止两跳链路在长思考静默期间被中间 NAT/前置节点回收导致 Connection lost mid-response',
       'disable-keep-alive: false',
@@ -217,7 +217,7 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  - IP-CIDR,1.0.0.1/32,<你的静态家宽节点名称>,no-resolve',
       '  - IP-CIDR,8.8.8.8/32,<你的静态家宽节点名称>,no-resolve',
       '  - IP-CIDR,8.8.4.4/32,<你的静态家宽节点名称>,no-resolve',
-      '  # 3. Claude / Anthropic 全矩阵 19 域名 + Datadog 日志/RUM 遥测 + Persona/Yoti KYC + Stripe / PayPal 支付 + Sift/Hexagon 风控探针同源家宽',
+      '  # 3. Claude / Anthropic 全矩阵 29 域名 + Datadog 日志/RUM 遥测 + Persona/Yoti KYC + Stripe / PayPal 支付 + Sift/Hexagon 风控探针同源家宽',
       '  # （若 Mihomo 已启用 GeoSite 库，亦可额外取消下一行注释启用 GEOSITE,anthropic 兜底）',
       '  # - GEOSITE,anthropic,<你的静态家宽节点名称>',
       ...DESKTOP_CLAUDE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
@@ -394,8 +394,8 @@ export function buildMultiPortClashYaml(opts?: {
   ];
 
   const yaml = [
-    '# Claude-Local Read-Only Multi-Port Clash Override (Mihomo / Clash Verge Rev)',
-    '# Dedicated TCP-only listeners on 127.0.0.1 bound to isolated sub-rules (`udp: false` + Fake-IP/QUIC/STUN/RFC1918 guards).',
+    '# Claude-Local Read-Only Multi-Port Clash Override (Clash Verge Rev Global Merge)',
+    '# Dedicated TCP-only listeners on 127.0.0.1 bound to isolated sub-rules (`udp: false` + Fake-IP/QUIC/STUN/RFC1918 guards; rename `prepend-rules:` to `rules:` if used in standalone raw Mihomo config).',
     ...(opts?.includeProxyGroups ? buildDoubleHopMergeLines(groups) : []),
     'listeners:',
     ...listenerLines,

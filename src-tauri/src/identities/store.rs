@@ -118,40 +118,45 @@ fn is_dotted_proxy_or_no_proxy_key(key: &str) -> bool {
 }
 
 fn is_protected_no_proxy_host(clean: &str) -> bool {
-    [
-        "claude.ai",
-        "anthropic.com",
-        "claude.com",
-        "claudeusercontent.com",
-        "claudemcpclient.com",
-        "claudemcpcontent.com",
-        "claudepages.dev",
-        "claude.site",
-        "claude.app",
-        "claude.dev",
-        "claude.new",
-        "claudestudio.com",
-        "claudeacademy.com",
-        "chatbotclaude.com",
-        "claude-media.com",
-        "servd-anthropic-website.b-cdn.net",
-        "anthropic-com.ghost.io",
-        "anthropic.auth0.com",
-        "anthropic.com.cdn.cloudflare.net",
-        "claude.ai.cdn.cloudflare.net",
-        "claude.com.cdn.cloudflare.net",
-        "ant.dev",
-        "antspace.dev",
-        "anthropic.dev",
-        "anthropic.team",
-        "clau.de",
-        "datadoghq.com",
-        "segment.com",
-        "anthropic-api.com",
-        "a-cdn.claude.ai",
-    ]
-    .iter()
-    .any(|p| clean == *p || clean.ends_with(&format!(".{p}")))
+    !clean.is_empty()
+        && [
+            "claude.ai",
+            "anthropic.com",
+            "claude.com",
+            "claudeusercontent.com",
+            "claudemcpclient.com",
+            "claudemcpcontent.com",
+            "claudepages.dev",
+            "claude.site",
+            "claude.app",
+            "claude.dev",
+            "claude.new",
+            "claudestudio.com",
+            "claudeacademy.com",
+            "chatbotclaude.com",
+            "claude-media.com",
+            "servd-anthropic-website.b-cdn.net",
+            "anthropic-com.ghost.io",
+            "anthropic.auth0.com",
+            "anthropic.com.cdn.cloudflare.net",
+            "claude.ai.cdn.cloudflare.net",
+            "claude.com.cdn.cloudflare.net",
+            "ant.dev",
+            "antspace.dev",
+            "anthropic.dev",
+            "anthropic.team",
+            "clau.de",
+            "datadoghq.com",
+            "segment.com",
+            "anthropic-api.com",
+            "a-cdn.claude.ai",
+        ]
+        .iter()
+        .any(|p| {
+            clean == *p
+                || clean.ends_with(&format!(".{p}"))
+                || p.ends_with(&format!(".{clean}"))
+        })
 }
 
 fn merge_full_safe_no_proxy(existing: Option<&str>) -> String {
@@ -168,6 +173,8 @@ fn merge_full_safe_no_proxy(existing: Option<&str>) -> String {
             let lower = trimmed.to_ascii_lowercase();
             let host_part = if lower.starts_with('[') {
                 lower.split(']').next().unwrap_or("").trim_start_matches('[')
+            } else if lower.matches(':').count() >= 2 {
+                lower.as_str()
             } else {
                 lower.split(':').next().unwrap_or("")
             };
@@ -199,6 +206,8 @@ fn has_full_safe_no_proxy(raw: &str) -> bool {
     for tok in &parts {
         let host_part = if tok.starts_with('[') {
             tok.split(']').next().unwrap_or("").trim_start_matches('[')
+        } else if tok.matches(':').count() >= 2 {
+            tok.as_str()
         } else {
             tok.split(':').next().unwrap_or("")
         };
@@ -1184,14 +1193,34 @@ impl Store {
             *env_entry = serde_json::Value::Object(serde_json::Map::new());
         }
         if let Some(env_map) = env_entry.as_object_mut() {
+            let existing_no_proxy_joined = {
+                let vals: Vec<&str> = env_map
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("no_proxy"))
+                    .filter_map(|(_, v)| v.as_str())
+                    .collect();
+                vals.join(",")
+            };
+            let stale_keys: Vec<String> = env_map
+                .keys()
+                .filter(|k| {
+                    ALIGN_KEYS.iter().any(|ak| k.eq_ignore_ascii_case(ak))
+                        || k.eq_ignore_ascii_case("no_proxy")
+                })
+                .cloned()
+                .collect();
+            for sk in stale_keys {
+                env_map.remove(&sk);
+            }
             for k in ALIGN_KEYS {
                 env_map.insert((*k).into(), serde_json::Value::String(proxy_url.into()));
             }
-            let existing_no_proxy = env_map
-                .get("NO_PROXY")
-                .or_else(|| env_map.get("no_proxy"))
-                .and_then(serde_json::Value::as_str);
-            let merged_no_proxy = merge_full_safe_no_proxy(existing_no_proxy);
+            let existing_opt = if existing_no_proxy_joined.is_empty() {
+                None
+            } else {
+                Some(existing_no_proxy_joined.as_str())
+            };
+            let merged_no_proxy = merge_full_safe_no_proxy(existing_opt);
             env_map.insert(
                 "NO_PROXY".into(),
                 serde_json::Value::String(merged_no_proxy.clone()),
@@ -1239,10 +1268,12 @@ impl Store {
             return false;
         };
         let env_obj = obj.get("env").and_then(serde_json::Value::as_object);
-        PROXY_KEYS
-            .iter()
-            .any(|k| env_obj.is_some_and(|e| e.contains_key(*k)))
-            || obj.keys().any(|k| is_dotted_proxy_or_no_proxy_key(k))
+        env_obj.is_some_and(|e| {
+            e.keys().any(|k| {
+                PROXY_KEYS.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+                    || k.eq_ignore_ascii_case("no_proxy")
+            })
+        }) || obj.keys().any(|k| is_dotted_proxy_or_no_proxy_key(k))
     }
     fn settings_proxy_aligned(settings_path: &Path, expected_proxy: &str) -> bool {
         const ALIGN_KEYS: &[&str] = &[
@@ -1297,6 +1328,34 @@ impl Store {
         let Some(env_obj) = obj.get("env").and_then(serde_json::Value::as_object) else {
             return false;
         };
+        let has_noncanonical_case_key = env_obj.keys().any(|k| {
+            let is_proxy_or_np = [
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "grpc_proxy",
+                "no_proxy",
+            ]
+            .iter()
+            .any(|base| k.eq_ignore_ascii_case(base));
+            is_proxy_or_np
+                && !matches!(
+                    k.as_str(),
+                    "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "ALL_PROXY"
+                        | "GRPC_PROXY"
+                        | "NO_PROXY"
+                        | "http_proxy"
+                        | "https_proxy"
+                        | "all_proxy"
+                        | "grpc_proxy"
+                        | "no_proxy"
+                )
+        });
+        if has_noncanonical_case_key {
+            return false;
+        }
         let np_upper = env_obj
             .get("NO_PROXY")
             .and_then(serde_json::Value::as_str)

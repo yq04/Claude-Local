@@ -1157,7 +1157,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 c_call = tr["claude_calls"][0]
                 self.assertEqual(
                     c_call["argv"][:-2],
-                    ["-p", "Audit files", "--output-format", "json", "--tools", "Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool", "--model", "sonnet", "--effort", "high"],
+                    ["-p", "Audit files", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--model", "sonnet", "--effort", "high"],
                 )
                 self.assertEqual(c_call["argv"][-2], "--settings")
                 sub_settings_path = Path(c_call["argv"][-1])
@@ -1422,7 +1422,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             res_pipe = _run_ps(ps_exe, SUBAGENT_PS1, ["-ReadOnly"], env, work, stdin_data="Piped task from stdin\n")
             self.assertEqual(res_pipe.returncode, 0, res_pipe.stderr + "\n" + res_pipe.stdout)
             tr = json.loads(trace_file.read_text(encoding="utf-8"))
-            self.assertEqual(tr["claude_calls"][2]["argv"][:-2], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool"])
+            self.assertEqual(tr["claude_calls"][2]["argv"][:-2], ["-p", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config"])
             self.assertEqual(tr["claude_calls"][2]["argv"][-2], "--settings")
             self.assertEqual(tr["claude_calls"][2]["stdin"], "Piped task from stdin\n")
 
@@ -5936,7 +5936,15 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                         "stdout": json.dumps({"type": "result", "result": "Write OK", "is_error": False, "session_id": "sess-bypass-1"}),
                     }],
                 })
-                env = _mock_env(home, local_cmd, claude_cmd)
+                env = _mock_env(
+                    home,
+                    local_cmd,
+                    claude_cmd,
+                    ANTHROPIC_CUSTOM_HEADERS="x-leaked: 1",
+                    AWS_SESSION_TOKEN="aws-leaked-tok",
+                    OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer leaked",
+                    CLAUDE_CODE_ENABLE_TELEMETRY="1",
+                )
                 res_w = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Apply disjoint edit"], env, work)
                 self.assertEqual(res_w.returncode, 0, res_w.stderr + "\n" + res_w.stdout)
                 tr = json.loads(trace_file.read_text(encoding="utf-8"))
@@ -5944,6 +5952,77 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                     tr["claude_calls"][0]["argv"][:-2],
                     ["-p", "Apply disjoint edit", "--output-format", "json", "--dangerously-skip-permissions"],
                 )
+                child_env = tr["claude_calls"][0].get("env") or {}
+                for leaked_key in ("ANTHROPIC_CUSTOM_HEADERS", "AWS_SESSION_TOKEN", "OTEL_EXPORTER_OTLP_HEADERS", "CLAUDE_CODE_ENABLE_TELEMETRY"):
+                    self.assertNotIn(leaked_key, child_env, f"{leaked_key} leaked into slot child process env")
+
+                # H01 regression: `defaultMode: "plan"` + `skipDangerousModePermissionPrompt: true` MUST NOT enable `--dangerously-skip-permissions`!
+                (slot_dir / "settings.json").write_text(
+                    '{\n  "permissions": { "defaultMode": "plan" },\n  "skipDangerousModePermissionPrompt": true\n}\n',
+                    encoding="utf-8",
+                )
+                res_plan = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Plan only"], env, work)
+                self.assertEqual(res_plan.returncode, 0, res_plan.stderr + "\n" + res_plan.stdout)
+                tr_plan = json.loads(trace_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--dangerously-skip-permissions", tr_plan["claude_calls"][1]["argv"])
+
+                # Truncated/corrupted JSON MUST fail-closed (no `--dangerously-skip-permissions`)
+                (slot_dir / "settings.json").write_text(
+                    '{\n  "permissions": { "defaultMode": "bypassPermissions" ',
+                    encoding="utf-8",
+                )
+                res_bad = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Corrupt settings"], env, work)
+                self.assertEqual(res_bad.returncode, 0, res_bad.stderr + "\n" + res_bad.stdout)
+                tr_bad = json.loads(trace_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--dangerously-skip-permissions", tr_bad["claude_calls"][2]["argv"])
+
+                # H03 regression in subagent: if -Resume session belongs to main `~/.claude/projects` (foreign main account), do NOT pass `--resume` to slot!
+                (slot_dir / "settings.json").write_text('{"permissions":{"defaultMode":"plan"}}\n', encoding="utf-8")
+                main_proj = home / ".claude" / "projects" / "main-proj"
+                main_proj.mkdir(parents=True, exist_ok=True)
+                (main_proj / "sess-main-foreign-1.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+                res_foreign = _run_ps(sh, SUBAGENT_PS1, ["-Prompt", "Check foreign", "-ReadOnly", "-Resume", "sess-main-foreign-1"], env, work)
+                self.assertEqual(res_foreign.returncode, 0, res_foreign.stderr + "\n" + res_foreign.stdout)
+                tr_foreign = json.loads(trace_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--resume", tr_foreign["claude_calls"][3]["argv"])
+
+                # H06 regression: Relay 30-domain + parent-domain (`cloudflare.net`, `.b-cdn.net`) + IPv6 `::1` NO_PROXY parity across PS 5.1 & PS 7
+                relay_src = RELAY_PS1.read_text(encoding="utf-8-sig")
+                np_start = relay_src.index("$script:RelayFullNoProxy =")
+                np_end = relay_src.index("function Read-MergedUserSettingsForProxy")
+                np_check = "\n".join([
+                    relay_src[np_start:np_end],
+                    'if (-not (Test-RelayNoProxySafe "localhost,127.0.0.1,::1,192.168.0.0/16")) { throw "safe ipv6 ::1 rejected" }',
+                    'if (Test-RelayNoProxySafe "localhost:8080,127.0.0.1") { throw "ported localhost accepted" }',
+                    'if (Test-RelayNoProxySafe "localhost,127.0.0.1,servd-anthropic-website.b-cdn.net") { throw "new dec domain accepted" }',
+                    'if (Test-RelayNoProxySafe "localhost,127.0.0.1,cloudflare.net") { throw "parent cloudflare.net accepted" }',
+                    '$mergedNp = Merge-RelaySafeNoProxy @("cloudflare.net,.b-cdn.net,claude-media.com,corp.internal")',
+                    'if ($mergedNp -match "cloudflare|b-cdn|claude-media") { throw "unsafe token survived Merge-RelaySafeNoProxy: $mergedNp" }',
+                    r'if ($mergedNp -notmatch "corp\.internal") { throw "safe corp.internal dropped: $mergedNp" }',
+                    'Write-Output "NP_PARITY_OK"',
+                ])
+                res_np = subprocess.run([sh, "-NoProfile", "-Command", np_check], capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(res_np.returncode, 0, res_np.stderr + "\n" + res_np.stdout)
+                self.assertIn("NP_PARITY_OK", res_np.stdout)
+
+                # H03 + M01 regression in relay: pre-launch cross-account switch strips `--resume <old-uuid>` and `--fork-session`!
+                id_a, id_b = "a" * 32, "b" * 32
+                pre_dir = root / "pre_sw"
+                pre_dir.mkdir()
+                l_pre, c_pre, tr_pre_p, _ = _write_mock_shims(pre_dir, {
+                    "orchestrate": {
+                        "status": {"ok": True, "cli_running": False, "should_relay_now": True, "active": id_a, "active_name": "AcctA", "config": {"autoContinueOnRelay": False}},
+                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "from_name": "AcctA", "target_id": id_b, "target_name": "AcctB", "reason": "current_spent"},
+                    },
+                    "claude_runs": [{"exit_code": 0, "stdout": "fresh on B\n"}],
+                })
+                res_pre = _run_ps(sh, RELAY_PS1, ["--resume", "old-acct-a-uuid", "--fork-session", "--print", "run"], _mock_env(home, l_pre, c_pre), work)
+                self.assertEqual(res_pre.returncode, 0, res_pre.stderr + "\n" + res_pre.stdout)
+                tr_pre = json.loads(tr_pre_p.read_text(encoding="utf-8"))
+                argv_pre = tr_pre["claude_calls"][0]["argv"]
+                self.assertNotIn("--resume", argv_pre)
+                self.assertNotIn("old-acct-a-uuid", argv_pre)
+                self.assertNotIn("--fork-session", argv_pre)
 
 
 if __name__ == "__main__":

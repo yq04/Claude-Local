@@ -1364,6 +1364,7 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                     "cachedGrowthBookFeaturesTimestamp",
                     "cachedFeatureFlags",
                     "cachedFeatureFlagsAt",
+                    "passesLastSeenRemaining",
                     "cachedStatsigGates",
                     "cachedDynamicConfigs",
                     "summonSidKey",
@@ -1431,12 +1432,25 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                             if let Some(entries) = val.as_object_mut() {
                                 let before = entries.len();
                                 entries.retain(|k, v| {
-                                    let key_matches = k == active_acct
-                                        || k.strip_prefix("acct:") == Some(active_acct.as_str())
-                                        || k.strip_prefix(&format!("acct:{active_acct}/")).is_some()
-                                        || active_org.is_some_and(|org_id| {
-                                            k == org_id || k.ends_with(&format!("/{org_id}"))
-                                        });
+                                    let key_matches = if let Some(rest) = k.strip_prefix("acct:") {
+                                        rest == active_acct
+                                            || rest
+                                                .strip_prefix(&format!("{active_acct}/"))
+                                                .is_some_and(|org_part| {
+                                                    active_org
+                                                        .is_none_or(|org_id| org_part == org_id)
+                                                })
+                                    } else {
+                                        k == active_acct
+                                            || active_org.is_some_and(|org_id| {
+                                                k == org_id
+                                                    || k.strip_suffix(&format!("/{org_id}"))
+                                                        .is_some_and(|prefix| {
+                                                            prefix.is_empty()
+                                                                || prefix == active_acct
+                                                        })
+                                            })
+                                    };
                                     key_matches && !entry_has_foreign_owner(v)
                                 });
                                 modified |= entries.len() != before;

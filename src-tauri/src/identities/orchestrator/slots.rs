@@ -35,6 +35,10 @@ const STRIP_SLOT_SETTINGS_KEYS_LOWER: &[&str] = &[
     "otel_headers_helper",
     "awsauthrefresh",
     "aws_auth_refresh",
+    "awscredentialexport",
+    "aws_credential_export",
+    "gcpauthrefresh",
+    "gcp_auth_refresh",
     "customheaders",
     "custom_headers",
     "statusline",
@@ -971,6 +975,104 @@ fn sanitize_mcp_servers_value(
     }
 }
 
+fn is_valid_benign_slot_claude_code_env_value(key: &str, val: &Value) -> bool {
+    let Some(raw) = val.as_str() else {
+        return false;
+    };
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 260 || s.chars().any(char::is_control) {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    match upper.as_str() {
+        "CLAUDE_CODE_USE_POWERSHELL_TOOL"
+        | "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT"
+        | "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT"
+        | "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT"
+        | "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY"
+        | "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK"
+        | "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD"
+        | "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP"
+        | "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"
+        | "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+        | "CLAUDE_CODE_DISABLE_AUTO_MEMORY" => {
+            matches!(s.to_ascii_lowercase().as_str(), "0" | "1" | "true" | "false")
+        }
+        "CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS"
+        | "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE"
+        | "CLAUDE_CODE_AUTO_COMPACT_WINDOW" => s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()),
+        "CLAUDE_CODE_EFFORT_LEVEL" | "CLAUDE_CODE_SUBAGENT_MODEL" => {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'[' | b']'))
+        }
+        "CLAUDE_CODE_GIT_BASH_PATH" | "CLAUDE_CODE_SHELL" => {
+            !s.starts_with("\\\\")
+                && !s.starts_with("//")
+                && !s.contains("://")
+                && !s
+                    .chars()
+                    .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '%' | '"' | '\''))
+        }
+        _ => false,
+    }
+}
+
+fn merge_unique_json_strings(base: Option<&Value>, extra: Option<&Value>) -> Option<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for arr in [base.and_then(Value::as_array), extra.and_then(Value::as_array)].into_iter().flatten() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !seen.iter().any(|existing| existing == s) {
+                    seen.push(s.to_string());
+                    out.push(Value::String(s.to_string()));
+                }
+            }
+        }
+    }
+    if out.is_empty() && base.is_none() && extra.is_none() {
+        None
+    } else {
+        Some(Value::Array(out))
+    }
+}
+
+fn merge_slot_permissions_objects(mut base: Map<String, Value>, local: Map<String, Value>) -> Value {
+    for array_key in ["deny", "ask", "allow", "additionalDirectories"] {
+        if base.contains_key(array_key) || local.contains_key(array_key) {
+            if let Some(merged) = merge_unique_json_strings(base.get(array_key), local.get(array_key)) {
+                base.insert(array_key.to_string(), merged);
+            }
+        }
+    }
+    for (k, v) in local {
+        if !matches!(k.as_str(), "deny" | "ask" | "allow" | "additionalDirectories") {
+            base.insert(k, v);
+        }
+    }
+    Value::Object(base)
+}
+
+fn merge_slot_hooks_objects(mut base: Map<String, Value>, local: Map<String, Value>) -> Value {
+    for (event_key, local_val) in local {
+        match (base.remove(&event_key), local_val) {
+            (Some(Value::Array(mut base_arr)), Value::Array(local_arr)) => {
+                for item in local_arr {
+                    if !base_arr.iter().any(|existing| existing == &item) {
+                        base_arr.push(item);
+                    }
+                }
+                base.insert(event_key, Value::Array(base_arr));
+            }
+            (_, other_val) => {
+                base.insert(event_key, other_val);
+            }
+        }
+    }
+    Value::Object(base)
+}
+
 fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
     let claude_dir = home.join(".claude");
     let mut root = match read_safe_value(&claude_dir.join("settings.json"), 2 * 1024 * 1024) {
@@ -990,6 +1092,38 @@ fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
             }
         }
         for (k, v) in local_map {
+            if k == "permissions" {
+                match (root.remove("permissions"), v) {
+                    (Some(Value::Object(base_perms)), Value::Object(local_perms)) => {
+                        root.insert(
+                            "permissions".into(),
+                            merge_slot_permissions_objects(base_perms, local_perms),
+                        );
+                    }
+                    (Some(Value::Object(base_perms)), _) => {
+                        root.insert("permissions".into(), Value::Object(base_perms));
+                    }
+                    (_, Value::Object(local_perms)) => {
+                        root.insert("permissions".into(), Value::Object(local_perms));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if k == "hooks" {
+                match (root.remove("hooks"), v) {
+                    (Some(Value::Object(base_hooks)), Value::Object(local_hooks)) => {
+                        root.insert(
+                            "hooks".into(),
+                            merge_slot_hooks_objects(base_hooks, local_hooks),
+                        );
+                    }
+                    (_, other_hooks) => {
+                        root.insert("hooks".into(), other_hooks);
+                    }
+                }
+                continue;
+            }
             root.insert(k, v);
         }
     }
@@ -1004,7 +1138,11 @@ fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
 
     strip_dangerous_slot_keys(&mut root);
     strip_dangerous_slot_keys(&mut env);
-    env.retain(|k, _| !is_sensitive_slot_env_key(k));
+    env.retain(|k, v| {
+        !is_sensitive_slot_env_key(k)
+            && (!k.to_ascii_uppercase().starts_with("CLAUDE_CODE_")
+                || is_valid_benign_slot_claude_code_env_value(k, v))
+    });
 
     env.insert("DISABLE_TELEMETRY".into(), Value::String("1".into()));
     env.insert("DISABLE_ERROR_REPORTING".into(), Value::String("1".into()));
@@ -1200,14 +1338,10 @@ pub(super) fn materialize_slot_dir(
     }
     let settings_val = build_slot_settings(&store.home, resolved_proxy);
     let slot_opts_into_bypass = settings_val
-        .get("skipDangerousModePermissionPrompt")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || settings_val
-            .get("permissions")
-            .and_then(|p| p.get("defaultMode"))
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("bypassPermissions"));
+        .get("permissions")
+        .and_then(|p| p.get("defaultMode"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("bypassPermissions"));
     if slot_opts_into_bypass {
         slot_claude.insert("bypassPermissionsModeAccepted".into(), Value::Bool(true));
     }

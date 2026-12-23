@@ -840,8 +840,11 @@ export function buildShadowrocketSocksQrUri(opts: {
 
 const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'claude.ai',
+  'a-cdn.claude.ai',
   'claude.com',
   'anthropic.com',
+  'anthropic-api.com',
+  'segment.com',
   'clau.de',
   'ant.dev',
   'antspace.dev',
@@ -943,7 +946,9 @@ export function buildShadowrocketUniversalAntiLeakConf(): {configText: string; f
       '[Rule]',
       'AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP',
       'AND,((PROTOCOL,UDP),(DEST-PORT,3478)),REJECT',
+      'AND,((PROTOCOL,UDP),(DEST-PORT,5349)),REJECT',
       'AND,((PROTOCOL,UDP),(DEST-PORT,19302)),REJECT',
+      'DOMAIN-KEYWORD,stun,REJECT',
       'DOMAIN-KEYWORD,datadoghq,PROXY',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `DOMAIN-SUFFIX,${domain},PROXY`),
       ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `IP-CIDR,${cidr},PROXY,no-resolve`),
@@ -998,7 +1003,9 @@ export function buildMobileBridgeConfig(opts: {
       '[Rule]',
       'AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP',
       'AND,((PROTOCOL,UDP),(DEST-PORT,3478)),REJECT',
+      'AND,((PROTOCOL,UDP),(DEST-PORT,5349)),REJECT',
       'AND,((PROTOCOL,UDP),(DEST-PORT,19302)),REJECT',
+      'DOMAIN-KEYWORD,stun,REJECT',
       'DOMAIN-KEYWORD,datadoghq,CL-PC-Residential',
       ...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES.map(domain => `DOMAIN-SUFFIX,${domain},CL-PC-Residential`),
       ...MOBILE_ANTHROPIC_IPV4_CIDRS.map(cidr => `IP-CIDR,${cidr},CL-PC-Residential,no-resolve`),
@@ -1048,6 +1055,9 @@ export function buildMobileBridgeConfig(opts: {
       '  enhanced-mode: fake-ip',
       '  fake-ip-range: 198.18.0.1/16',
       '  respect-rules: true',
+      '  proxy-server-nameserver:',
+      '    - https://223.5.5.5/dns-query',
+      '    - https://1.12.12.12/dns-query',
       '  nameserver:',
       '    - https://1.1.1.1/dns-query#CL-PC-Residential',
       '    - https://8.8.8.8/dns-query#CL-PC-Residential',
@@ -1064,7 +1074,9 @@ export function buildMobileBridgeConfig(opts: {
       'rules:',
       '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
+      '  - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
+      '  - DOMAIN-KEYWORD,stun,REJECT',
       '  - IP-CIDR,1.1.1.1/32,CL-PC-Residential,no-resolve',
       '  - IP-CIDR,1.0.0.1/32,CL-PC-Residential,no-resolve',
       '  - IP-CIDR,8.8.8.8/32,CL-PC-Residential,no-resolve',
@@ -1115,7 +1127,9 @@ export function buildMobileBridgeConfig(opts: {
       'rules:',
       '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
+      '  - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
+      '  - DOMAIN-KEYWORD,stun,REJECT',
       '  - IP-CIDR,1.1.1.1/32,CL-PC-Residential,no-resolve',
       '  - IP-CIDR,1.0.0.1/32,CL-PC-Residential,no-resolve',
       '  - IP-CIDR,8.8.8.8/32,CL-PC-Residential,no-resolve',
@@ -1136,6 +1150,10 @@ export function buildMobileBridgeConfig(opts: {
       configText,
       filename: 'claude-local-kyc-stash.yaml',
     };
+  }
+
+  if (opts.client !== 'sing-box') {
+    return null;
   }
 
   const singBoxObj = {
@@ -1181,7 +1199,8 @@ export function buildMobileBridgeConfig(opts: {
       auto_detect_interface: true,
       rules: [
         {protocol: 'dns', outbound: 'dns-out'},
-        {network: 'udp', port: [443, 3478, 19302], outbound: 'block'},
+        {network: 'udp', port: [443, 3478, 5349, 19302], outbound: 'block'},
+        {domain_keyword: ['stun'], outbound: 'block'},
         {domain_keyword: ['datadoghq'], outbound: 'cl-pc-residential'},
         {domain_suffix: [...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES], outbound: 'cl-pc-residential'},
         {ip_cidr: [...MOBILE_ANTHROPIC_IPV4_CIDRS], outbound: 'cl-pc-residential'},
@@ -1469,13 +1488,28 @@ function isSafeNoProxyValue(rawValue: string): boolean {
     if (!token) continue;
     hasEntry = true;
     if (token === '*') return false;
-    const hostPart = token.startsWith('[')
-      ? token.split(']')[0].slice(1)
-      : token.split(':')[0];
+    let hostPart = '';
+    let hasPort = false;
+    if (token.startsWith('[')) {
+      const closeIdx = token.indexOf(']');
+      if (closeIdx < 0) return false;
+      hostPart = token.slice(1, closeIdx);
+      hasPort = token.slice(closeIdx + 1).startsWith(':');
+    } else {
+      const firstColon = token.indexOf(':');
+      const lastColon = token.lastIndexOf(':');
+      if (firstColon >= 0 && firstColon === lastColon) {
+        hostPart = token.slice(0, firstColon);
+        hasPort = true;
+      } else {
+        hostPart = token;
+      }
+    }
     const clean = hostPart.replace(/^\*\./, '').replace(/^\./, '');
-    if (clean === 'localhost') {
+    if (!clean) return false;
+    if (!hasPort && clean === 'localhost') {
       hasLocalhost = true;
-    } else if (clean === '127.0.0.1' || clean === '127.0.0.0/8') {
+    } else if (!hasPort && (clean === '127.0.0.1' || clean === '127.0.0.0/8')) {
       hasLoopbackIp = true;
     }
     for (const domain of [
@@ -1510,7 +1544,7 @@ function isSafeNoProxyValue(rawValue: string): boolean {
       'anthropic-api.com',
       'a-cdn.claude.ai',
     ]) {
-      if (clean === domain || clean.endsWith(`.${domain}`)) {
+      if (clean === domain || clean.endsWith(`.${domain}`) || domain.endsWith(`.${clean}`)) {
         return false;
       }
     }
@@ -1615,13 +1649,107 @@ export function auditClaudeCliSecurityBoundary(input: {
     }
   };
 
+  const tokenizeSimpleCommand = (cmd: string): string[] | null => {
+    const tokens: string[] = [];
+    let current = '';
+    let inQuote: '"' | "'" | null = null;
+    for (const ch of cmd) {
+      if (inQuote) {
+        if (ch === inQuote) {
+          inQuote = null;
+        } else {
+          current += ch;
+        }
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (/\s/.test(ch)) {
+        if (current.length > 0) {
+          tokens.push(current);
+          current = '';
+        }
+      } else {
+        current += ch;
+      }
+    }
+    if (inQuote !== null) return null;
+    if (current.length > 0) tokens.push(current);
+    return tokens;
+  };
+
+  const isSafeControlledGuardScriptPath = (rawPath: string, expectedScript: string): boolean => {
+    const norm = rawPath.trim().replace(/\\/g, '/').toLowerCase();
+    if (!norm || norm.startsWith('//') || norm.includes('://') || norm.split('/').includes('..')) {
+      return false;
+    }
+    const isRooted = norm.startsWith('~/') || norm.startsWith('/') || /^[a-z]:\//.test(norm);
+    if (!isRooted || !norm.endsWith(`/${expectedScript}`)) {
+      return false;
+    }
+    if (expectedScript === 'claude_path_guard.py') {
+      return norm.includes('/.local/bin/claude_path_guard.py');
+    }
+    if (expectedScript === 'sentinel_hook.py' || expectedScript === 'sentinel_hook.ps1') {
+      return norm.includes('/cl-relay-') || norm.includes('/claude-local-relay-');
+    }
+    return false;
+  };
+
   const isTrustedLocalGuardCommand = (cmdRaw: unknown): boolean => {
     if (typeof cmdRaw !== 'string') return false;
     const cmd = cmdRaw.trim();
-    if (!cmd || /https?:\/\/|wss?:\/\/|curl\b|wget\b|invoke-webrequest\b|invoke-restmethod\b/i.test(cmd)) {
+    if (!cmd || cmd.length > 2048 || /[\x00-\x1f\x7f&|;`$><%]/.test(cmd)) {
       return false;
     }
-    return /(?:^|[\\/ "'])(?:claude[_-]path[_-]guard\.py|sentinel_hook\.(?:py|ps1))(?:["' ]|$)/i.test(cmd);
+    const tokens = tokenizeSimpleCommand(cmd);
+    if (!tokens || tokens.length < 2) return false;
+    const exeNorm = tokens[0].replace(/\\/g, '/');
+    if (exeNorm.startsWith('//') || exeNorm.includes('://') || exeNorm.split('/').includes('..')) {
+      return false;
+    }
+    const exeBase = (exeNorm.split('/').pop() ?? '').toLowerCase();
+    const exeStem = exeBase.endsWith('.exe') ? exeBase.slice(0, -4) : exeBase;
+
+    if (exeStem === 'python' || exeStem === 'python3' || exeStem === 'py') {
+      let idx = 1;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        if (!['-E', '-s', '-u', '-B', '-I'].includes(tokens[idx])) return false;
+        idx += 1;
+      }
+      if (idx >= tokens.length) return false;
+      const script = tokens[idx];
+      if (isSafeControlledGuardScriptPath(script, 'claude_path_guard.py')) {
+        return idx + 1 === tokens.length;
+      }
+      if (isSafeControlledGuardScriptPath(script, 'sentinel_hook.py')) {
+        return tokens.slice(idx + 1).every(arg => !arg.startsWith('-') && !arg.includes('://'));
+      }
+      return false;
+    }
+
+    if (exeStem === 'powershell' || exeStem === 'pwsh') {
+      let idx = 1;
+      let sawFileFlag = false;
+      while (idx < tokens.length) {
+        const low = tokens[idx].toLowerCase();
+        if (low === '-noprofile' || low === '-noninteractive' || low === '-nologo') {
+          idx += 1;
+        } else if (low === '-executionpolicy') {
+          if (idx + 1 >= tokens.length || tokens[idx + 1].toLowerCase() !== 'bypass') return false;
+          idx += 2;
+        } else if (low === '-file') {
+          sawFileFlag = true;
+          idx += 1;
+          break;
+        } else {
+          return false;
+        }
+      }
+      if (!sawFileFlag || idx >= tokens.length) return false;
+      if (!isSafeControlledGuardScriptPath(tokens[idx], 'sentinel_hook.ps1')) return false;
+      return tokens.slice(idx + 1).every(arg => !arg.startsWith('-') && !arg.includes('://'));
+    }
+
+    return false;
   };
 
   const hasUntrustedHooks = (hooksRaw: unknown): boolean => {
@@ -1651,6 +1779,8 @@ export function auditClaudeCliSecurityBoundary(input: {
   const inspectSettingsDoc = (doc: Record<string, unknown>) => {
     const hasApiKeyHelper = typeof doc.apiKeyHelper === 'string' && doc.apiKeyHelper.trim().length > 0;
     const hasAwsRefresh = typeof doc.awsAuthRefresh === 'string' && doc.awsAuthRefresh.trim().length > 0;
+    const hasAwsCredExport = typeof doc.awsCredentialExport === 'string' && doc.awsCredentialExport.trim().length > 0;
+    const hasGcpRefresh = typeof doc.gcpAuthRefresh === 'string' && doc.gcpAuthRefresh.trim().length > 0;
     const hasOtelHelper = typeof doc.otelHeadersHelper === 'string' && doc.otelHeadersHelper.trim().length > 0;
     const hasCustomHeaders =
       (typeof doc.customHeaders === 'string' && doc.customHeaders.trim().length > 0) ||
@@ -1660,7 +1790,16 @@ export function auditClaudeCliSecurityBoundary(input: {
         Object.keys(doc.customHeaders as Record<string, unknown>).length > 0);
     const hasHooks = hasUntrustedHooks(doc.hooks);
     const hasDangerousPerms = doc.dangerouslySkipPermissions === true;
-    if (hasApiKeyHelper || hasAwsRefresh || hasOtelHelper || hasCustomHeaders || hasHooks || hasDangerousPerms) {
+    if (
+      hasApiKeyHelper ||
+      hasAwsRefresh ||
+      hasAwsCredExport ||
+      hasGcpRefresh ||
+      hasOtelHelper ||
+      hasCustomHeaders ||
+      hasHooks ||
+      hasDangerousPerms
+    ) {
       has_custom_hooks_or_helpers = true;
     }
     inspectMcpServers(doc.mcpServers);

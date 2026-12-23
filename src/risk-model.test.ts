@@ -269,7 +269,7 @@ test('buildMobileBridgeConfig generates hardened profiles for all 4 mobile clien
   const parsed = JSON.parse(sb!.configText);
   expect(parsed.outbounds[0].server).toBe('192.168.31.18');
   expect(parsed.outbounds[0].network).toBe('tcp');
-  expect(parsed.route.rules[1].port).toEqual([443, 3478, 19302]);
+  expect(parsed.route.rules[1].port).toEqual([443, 3478, 5349, 19302]);
 
   for (const profileText of [sr!.configText, cm!.configText, stash!.configText, sb!.configText]) {
     expect(profileText).toContain('browser-intake-us5-datadoghq.com');
@@ -1528,4 +1528,41 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
     },
   });
   expect(segmentNoProxyAudit.proxy_env_complete).toBe(false);
+
+  // Adversarial hook command chaining, inline `-c`, untrusted paths, awsCredentialExport/gcpAuthRefresh, and parent-domain NO_PROXY bypasses MUST fail!
+  for (const spoofedCmd of [
+    'evil.py && echo claude_path_guard.py',
+    'python C:/evil.py && python C:/Users/demo/.local/bin/claude_path_guard.py',
+    'python -c "import os" C:/Users/demo/.local/bin/claude_path_guard.py',
+    'python C:/tmp/untrusted/claude_path_guard.py',
+    'pwsh -NoProfile -Command "evil; sentinel_hook.ps1"',
+  ]) {
+    const spoofedAudit = auditClaudeCliSecurityBoundary({
+      settingsJson: {
+        ...baseSettings,
+        hooks: {
+          PreToolUse: [{matcher: 'Bash', hooks: [{type: 'command', command: spoofedCmd}]}],
+        },
+      },
+    });
+    expect(spoofedAudit.has_custom_hooks_or_helpers).toBe(true);
+    expect(isCliMcpBoundarySafe(spoofedAudit)).toBe(false);
+  }
+  expect(
+    auditClaudeCliSecurityBoundary({
+      settingsJson: {...baseSettings, awsCredentialExport: 'aws-export-cmd'},
+    }).has_custom_hooks_or_helpers,
+  ).toBe(true);
+  for (const badNp of [
+    'localhost,127.0.0.1,cloudflare.net',
+    'localhost,127.0.0.1,.b-cdn.net',
+    'localhost,127.0.0.1,com',
+    'localhost:8080,127.0.0.1',
+  ]) {
+    expect(
+      auditClaudeCliSecurityBoundary({
+        settingsJson: {env: {...baseSettings.env, NO_PROXY: badNp}},
+      }).proxy_env_complete,
+    ).toBe(false);
+  }
 });

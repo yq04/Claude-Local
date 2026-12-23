@@ -6,6 +6,8 @@
 
 > **独立 Windows x64 发行说明 / Standalone Windows x64 Release Notes**
 > 发布日期 Date: `2026-12-23` · 应用标识 Bundle ID: `ai.local.claude-local` · 主程序 Executable: `claude-local.exe` · 伴侣浏览器 Companion Browser: `Claude-Local-Browser`
+>
+> **维护提示 / Maintenance Note**：`v0.4.15` 标签与资产保持不可变；后续发布后审计补充加固了槽位 `bypassPermissions` 与 `skipDangerousModePermissionPrompt` 严格解耦、`-ReadOnly` 外部 MCP `--strict-mcp-config` 写隔离、受控本地守卫 Hook 零元字符分词校验、全栈父域/裸 IPv6 `::1` `NO_PROXY` 防绕行及预启动跨号 `--resume` 剥离，推荐直接安装或升级至最新补丁版本 **[`v0.4.16`](RELEASE_NOTES_0.4.16.md)**（Recommended patch release: [`v0.4.16`](RELEASE_NOTES_0.4.16.md)）。
 
 ---
 

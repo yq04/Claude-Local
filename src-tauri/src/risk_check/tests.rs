@@ -1274,6 +1274,60 @@ sub-rules:
         let untrusted_audit = audit_claude_cli_security_dir(&home);
         assert!(untrusted_audit.has_custom_hooks_or_helpers);
 
+        // Adversarial hook command chaining, inline `-c`, or untrusted directory spoofing `claude_path_guard.py` MUST fail!
+        for spoofed_cmd in [
+            "evil.py && echo claude_path_guard.py",
+            "python C:/evil.py && python C:/Users/demo/.local/bin/claude_path_guard.py",
+            "python -c \"import os\" C:/Users/demo/.local/bin/claude_path_guard.py",
+            "python C:/tmp/untrusted/claude_path_guard.py",
+            "pwsh -NoProfile -Command \"evil; sentinel_hook.ps1\"",
+        ] {
+            let doc = serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": spoofed_cmd}]
+                    }]
+                }
+            });
+            std::fs::write(
+                home.join(".claude/settings.json"),
+                serde_json::to_vec(&doc).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                audit_claude_cli_security_dir(&home).has_custom_hooks_or_helpers,
+                "spoofed hook command must NOT be trusted: {spoofed_cmd}"
+            );
+        }
+
+        // Verify parent-domain NO_PROXY bypass (e.g. cloudflare.net / b-cdn.net / .com) and port-scoped localhost:8080 fail safety check.
+        for bad_np in [
+            "localhost,127.0.0.1,cloudflare.net",
+            "localhost,127.0.0.1,.b-cdn.net",
+            "localhost,127.0.0.1,com",
+            "localhost:8080,127.0.0.1",
+        ] {
+            let doc = serde_json::json!({
+                "env": {
+                    "HTTP_PROXY": "http://127.0.0.1:7899",
+                    "HTTPS_PROXY": "http://127.0.0.1:7899",
+                    "ALL_PROXY": "http://127.0.0.1:7899",
+                    "GRPC_PROXY": "http://127.0.0.1:7899",
+                    "NO_PROXY": bad_np
+                }
+            });
+            std::fs::write(
+                home.join(".claude/settings.json"),
+                serde_json::to_vec(&doc).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !audit_claude_cli_security_dir(&home).proxy_env_complete,
+                "unsafe NO_PROXY must fail: {bad_np}"
+            );
+        }
+
         // Verify newly absorbed Anthropic-owned domains in NO_PROXY fail safety check and us5.datadoghq.com satisfies telemetry rule check.
         std::fs::write(
             home.join(".claude/settings.json"),

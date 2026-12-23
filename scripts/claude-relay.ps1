@@ -1406,6 +1406,9 @@ function Split-RelayClaudeArgs {
         '--from-pr', '--prefill', '--prefill-b64',
         '--resume-session-at', '--resume-drops-turn'
     )
+    $booleanSessionOnlyFlags = @(
+        '--fork-session', '--allow-account-switch'
+    )
 
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
         $a = $ArgList[$i]
@@ -1439,6 +1442,10 @@ function Split-RelayClaudeArgs {
             if (($i + 1 -lt $ArgList.Count) -and (-not $ArgList[$i + 1].StartsWith('-'))) {
                 $i++
             }
+            continue
+        }
+        if ($booleanSessionOnlyFlags -contains $a) {
+            if ($a -eq '--fork-session') { $hadResumeOrContinue = $true }
             continue
         }
         if ($sessionOnlyFlags -contains $a) {
@@ -1550,29 +1557,60 @@ function ConvertTo-RelayOrderedObject {
     return $Node
 }
 
+$script:RelayProtectedNoProxyDomains = @(
+    'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
+    'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
+    'claude.site', 'claude.app', 'claude.dev', 'claude.new',
+    'claudestudio.com', 'claudeacademy.com', 'chatbotclaude.com',
+    'claude-media.com', 'servd-anthropic-website.b-cdn.net',
+    'anthropic-com.ghost.io', 'anthropic.auth0.com',
+    'anthropic.com.cdn.cloudflare.net', 'claude.ai.cdn.cloudflare.net',
+    'claude.com.cdn.cloudflare.net', 'ant.dev', 'antspace.dev',
+    'anthropic.dev', 'anthropic.team', 'clau.de', 'datadoghq.com',
+    'segment.com', 'anthropic-api.com', 'a-cdn.claude.ai'
+)
+
 function Test-RelayNoProxySafe {
     param([string]$Raw)
     $trimmed = if ($Raw) { $Raw.Trim() } else { '' }
     if (-not $trimmed) { return $false }
-    $protected = @(
-        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
-        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
-        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
-        'claudestudio.com', 'ant.dev', 'antspace.dev', 'anthropic.dev',
-        'anthropic.team', 'clau.de', 'datadoghq.com', 'segment.com',
-        'anthropic-api.com', 'a-cdn.claude.ai'
-    )
+    $hasEntry = $false
+    $hasLocalhost = $false
+    $hasLoopbackIp = $false
     foreach ($part in ($trimmed -split ',')) {
         $tok = $part.Trim().ToLowerInvariant()
         if (-not $tok) { continue }
+        $hasEntry = $true
         if ($tok -eq '*') { return $false }
-        $hostPart = if ($tok.StartsWith('[')) { ($tok -split '\]')[0].TrimStart('[') } else { ($tok -split ':')[0] }
+        $hostPart = ''
+        $hasPort = $false
+        if ($tok.StartsWith('[')) {
+            $closeIdx = $tok.IndexOf(']')
+            if ($closeIdx -lt 0) { return $false }
+            $hostPart = $tok.Substring(1, $closeIdx - 1)
+            $hasPort = $tok.Substring($closeIdx + 1).StartsWith(':')
+        } else {
+            $firstColon = $tok.IndexOf(':')
+            $lastColon = $tok.LastIndexOf(':')
+            if ($firstColon -ge 0 -and $firstColon -eq $lastColon) {
+                $hostPart = $tok.Substring(0, $firstColon)
+                $hasPort = $true
+            } else {
+                $hostPart = $tok
+            }
+        }
         $clean = $hostPart.TrimStart('*').TrimStart('.')
-        foreach ($p in $protected) {
-            if ($clean -eq $p -or $clean.EndsWith('.' + $p)) { return $false }
+        if (-not $clean) { return $false }
+        if ((-not $hasPort) -and ($clean -eq 'localhost')) {
+            $hasLocalhost = $true
+        } elseif ((-not $hasPort) -and ($clean -eq '127.0.0.1' -or $clean -eq '127.0.0.0/8')) {
+            $hasLoopbackIp = $true
+        }
+        foreach ($p in $script:RelayProtectedNoProxyDomains) {
+            if ($clean -eq $p -or $clean.EndsWith('.' + $p) -or $p.EndsWith('.' + $clean)) { return $false }
         }
     }
-    return $true
+    return ($hasEntry -and $hasLocalhost -and $hasLoopbackIp)
 }
 
 function ConvertFrom-RelayJsonObject {
@@ -1594,25 +1632,24 @@ function Merge-RelaySafeNoProxy {
         $bt = $baseTok.Trim()
         if ($bt) { [void]$tokens.Add($bt) }
     }
-    $protected = @(
-        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
-        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
-        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
-        'claudestudio.com', 'ant.dev', 'antspace.dev', 'anthropic.dev',
-        'anthropic.team', 'clau.de', 'datadoghq.com', 'segment.com',
-        'anthropic-api.com', 'a-cdn.claude.ai'
-    )
     foreach ($rawVal in @($ExistingValues)) {
         if (-not $rawVal) { continue }
         foreach ($part in ($rawVal -split ',')) {
             $trimmed = $part.Trim()
             if (-not $trimmed -or $trimmed -eq '*') { continue }
             $lower = $trimmed.ToLowerInvariant()
-            $hostPart = if ($lower.StartsWith('[')) { ($lower -split '\]')[0].TrimStart('[') } else { ($lower -split ':')[0] }
+            $hostPart = if ($lower.StartsWith('[')) {
+                ($lower -split '\]')[0].TrimStart('[')
+            } elseif ($lower.IndexOf(':') -ne $lower.LastIndexOf(':')) {
+                $lower
+            } else {
+                ($lower -split ':')[0]
+            }
             $clean = $hostPart.TrimStart('*').TrimStart('.')
+            if (-not $clean) { continue }
             $isProtected = $false
-            foreach ($p in $protected) {
-                if ($clean -eq $p -or $clean.EndsWith('.' + $p)) { $isProtected = $true; break }
+            foreach ($p in $script:RelayProtectedNoProxyDomains) {
+                if ($clean -eq $p -or $clean.EndsWith('.' + $p) -or $p.EndsWith('.' + $clean)) { $isProtected = $true; break }
             }
             if ($isProtected) { continue }
             $exists = $false
@@ -2475,7 +2512,7 @@ if ($effectiveEvent -eq 'Stop') {
                     model       = 'claude-haiku-5-5'
                     effort      = 'low'
                     tools       = @('PowerShell', 'Bash', 'Read', 'Grep', 'Glob')
-                    prompt      = 'Run scoped subtasks via $HOME/.local/bin/claude-subagent.ps1. Before fanning out 3 or more parallel subtasks, run $HOME/.local/bin/claude-subagent.ps1 -Status once to inspect available capacity and concurrency limit (default 1). Pass -ReadOnly unless the worker owns disjoint file edits, and pass -Resume with the session UUID from the runner trace footer for follow-up turns.'
+                    prompt      = 'Run scoped subtasks via $HOME/.local/bin/claude-subagent.ps1 -PromptFile PATH -SessionTag TAG -ReadOnly. Before fanning out 3 or more parallel subtasks, run $HOME/.local/bin/claude-subagent.ps1 -Status once to inspect available capacity and concurrency limit (default 1), dispatching in waves of 2 to avoid queue waits. Omit -ReadOnly only when the worker owns disjoint file edits, and pass -Resume UUID from the runner trace footer for follow-up turns.'
                 }
             }
             $agentsInlineJson = ($agentsObj | ConvertTo-Json -Depth 6 -Compress)
@@ -4184,6 +4221,12 @@ function Invoke-ClaudeRelayChild {
     foreach ($scrubKey in $scrubRelayEnvKeys) {
         $psi.Environment.Remove($scrubKey) | Out-Null
     }
+    foreach ($dynKey in @($psi.Environment.Keys)) {
+        $dkUpper = ([string]$dynKey).ToUpperInvariant()
+        if ($dkUpper.StartsWith('ANTHROPIC_') -or $dkUpper.StartsWith('OTEL_')) {
+            $psi.Environment.Remove($dynKey) | Out-Null
+        }
+    }
     foreach ($pKey in $proxyEnvKeys) {
         $psi.Environment.Remove($pKey) | Out-Null
     }
@@ -4957,8 +5000,14 @@ function Build-CleanHandoffArgs {
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($wnArg in @($withNote)) { [void]$out.Add([string]$wnArg) }
     if ($stagedDir) {
-        [void]$out.Add('--add-dir')
-        [void]$out.Add($stagedDir)
+        $existingDashIdx = $out.IndexOf('--')
+        if ($existingDashIdx -ge 0) {
+            $out.Insert($existingDashIdx, $stagedDir)
+            $out.Insert($existingDashIdx, '--add-dir')
+        } else {
+            [void]$out.Add('--add-dir')
+            [void]$out.Add($stagedDir)
+        }
     }
     if ($WantPrompt) {
         $contText = if ($CustomContinuationPrompt) { $CustomContinuationPrompt } else { $script:CleanContinuationPrompt }
@@ -5078,14 +5127,41 @@ try {
                 if ($ThresholdPct -gt 0) { $preSwitchPayload['threshold_pct'] = $ThresholdPct }
                 $preSwitch = Invoke-RelaySwitchWithRetry -ClaudeLocalExe $claudeLocalExe -Payload $preSwitchPayload
                 if ([bool](Get-SafeProp $preSwitch @('switched') $false)) {
+                    $preFromId = [string](Get-SafeProp $preSwitch @('from_record_id') $activeRecordId)
+                    $preFromName = [string](Get-SafeProp $preSwitch @('from_name') $bannerActive)
                     $targetName = [string](Get-SafeProp $preSwitch @('target_name', 'target', 'name') 'next')
                     $preTargetId = [string](Get-SafeProp $preSwitch @('target_id') '')
+                    $isCrossPreSwitch = [bool]($preTargetId -and ($preTargetId -ne $preFromId))
                     if ($preTargetId) { $activeRecordId = $preTargetId }
                     $initialLedgerStamp = ''
                     $reason = Get-SafeProp $preSwitch @('reason') 'prelaunch_relay'
                     Write-Host ("[Claude-Local Relay] Pre-launch switched to [{0}] ({1})." -f $targetName, $reason)
                     Show-AwaitingResetReminders $preSwitch
                     $bannerActive = $targetName
+                    if ($isCrossPreSwitch -and ([bool]$cliSplit.HadResumeOrContinue -or [bool]$knownSessionId)) {
+                        $preSrcJsonl = if ($knownSessionId) { Find-TranscriptBySessionId -ClaudeDir $claudeDir -SessionId $knownSessionId } else { '' }
+                        $preLits = New-Object System.Collections.Generic.List[string]
+                        foreach ($lit in @($preFromName, $targetName, $preFromId, $preTargetId)) {
+                            if ($lit) { [void]$preLits.Add([string]$lit) }
+                        }
+                        $preWantPrompt = $effectiveAutoContinue -or [bool]$cliSplit.HasPrint
+                        $preClean = Build-CleanHandoffArgs `
+                            -SwitchResp $preSwitch `
+                            -AppDataDir $appDataDir `
+                            -SourceJsonl $preSrcJsonl `
+                            -SourceSessionId $knownSessionId `
+                            -WorkingDir $workDir `
+                            -SubagentItems @() `
+                            -Literals ([string[]]$preLits.ToArray()) `
+                            -CliSplit $cliSplit `
+                            -BasePersistentArgs $basePersistentArgs `
+                            -EphemeralExtraArgs $ephemeralExtraArgs `
+                            -WantPrompt $preWantPrompt `
+                            -CustomContinuationPrompt $ContinuationPrompt
+                        if ($preClean.StageDir) { [void]$stagedCheckpointDirs.Add([string]$preClean.StageDir) }
+                        $effectiveArgs = [string[]]$preClean.Args
+                        $knownSessionId = ''
+                    }
                 } else {
                     Show-RelayExhaustion $preSwitch $preStatus
                     Show-ScriptDriftWarningIfUpdated

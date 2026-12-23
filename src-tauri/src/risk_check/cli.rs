@@ -197,15 +197,26 @@ fn is_safe_no_proxy_value(raw: &str) -> bool {
         if token == "*" {
             return false;
         }
-        let host_part = if token.starts_with('[') {
-            token.split(']').next().unwrap_or("").trim_start_matches('[')
+        let (host_part, has_port) = if let Some(rest) = token.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, tail)) => (h, tail.starts_with(':')),
+                None => return false,
+            }
+        } else if token.matches(':').count() >= 2 {
+            (token.as_str(), false)
         } else {
-            token.split(':').next().unwrap_or("")
+            match token.split_once(':') {
+                Some((h, _)) => (h, true),
+                None => (token.as_str(), false),
+            }
         };
         let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
-        if clean == "localhost" {
+        if clean.is_empty() {
+            return false;
+        }
+        if !has_port && clean == "localhost" {
             has_localhost = true;
-        } else if matches!(clean, "127.0.0.1" | "127.0.0.0/8") {
+        } else if !has_port && matches!(clean, "127.0.0.1" | "127.0.0.0/8") {
             has_loopback_ip = true;
         }
         for protected in [
@@ -240,7 +251,10 @@ fn is_safe_no_proxy_value(raw: &str) -> bool {
             "anthropic-api.com",
             "a-cdn.claude.ai",
         ] {
-            if clean == protected || clean.ends_with(&format!(".{protected}")) {
+            if clean == protected
+                || clean.ends_with(&format!(".{protected}"))
+                || protected.ends_with(&format!(".{clean}"))
+            {
                 return false;
             }
         }
@@ -257,38 +271,154 @@ fn is_english_language_pref(raw: &str) -> bool {
         || s.starts_with("english")
 }
 
-fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
-    let cmd = cmd_raw.trim();
-    if cmd.is_empty() {
-        return false;
+fn tokenize_simple_command(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match in_quote {
+            Some(q) => {
+                if ch == q {
+                    in_quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    in_quote = Some(ch);
+                } else if ch.is_ascii_whitespace() {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
     }
-    let lower = cmd.to_ascii_lowercase();
-    if lower.contains("http://")
-        || lower.contains("https://")
-        || lower.contains("ws://")
-        || lower.contains("wss://")
-        || lower.contains("curl ")
-        || lower.contains("wget ")
-        || lower.contains("invoke-webrequest")
-        || lower.contains("invoke-restmethod")
+    if in_quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+fn is_safe_controlled_guard_script_path(raw_path: &str, expected_script: &str) -> bool {
+    let norm = raw_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.starts_with("//")
+        || norm.contains("://")
+        || norm.split('/').any(|seg| seg == "..")
     {
         return false;
     }
-    ["claude_path_guard.py", "claude-path-guard.py", "sentinel_hook.py", "sentinel_hook.ps1"]
-        .iter()
-        .any(|needle| {
-            lower.find(needle).is_some_and(|idx| {
-                let prev_ok = idx == 0
-                    || matches!(
-                        lower.as_bytes()[idx - 1],
-                        b'/' | b'\\' | b' ' | b'"' | b'\''
-                    );
-                let after = idx + needle.len();
-                let next_ok = after == lower.len()
-                    || matches!(lower.as_bytes()[after], b'"' | b'\'' | b' ');
-                prev_ok && next_ok
-            })
+    let is_rooted = norm.starts_with("~/")
+        || norm.starts_with('/')
+        || (norm.len() >= 3
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+            && norm.as_bytes()[2] == b'/');
+    if !is_rooted || !norm.ends_with(&format!("/{expected_script}")) {
+        return false;
+    }
+    match expected_script {
+        "claude_path_guard.py" => norm.contains("/.local/bin/claude_path_guard.py"),
+        "sentinel_hook.py" | "sentinel_hook.ps1" => {
+            norm.contains("/cl-relay-") || norm.contains("/claude-local-relay-")
+        }
+        _ => false,
+    }
+}
+
+fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
+    let cmd = cmd_raw.trim();
+    if cmd.is_empty()
+        || cmd.len() > 2048
+        || cmd.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '%')
         })
+    {
+        return false;
+    }
+    let Some(tokens) = tokenize_simple_command(cmd) else {
+        return false;
+    };
+    if tokens.len() < 2 {
+        return false;
+    }
+    let exe_norm = tokens[0].replace('\\', "/");
+    if exe_norm.starts_with("//") || exe_norm.contains("://") || exe_norm.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let exe_base = exe_norm
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe_stem = exe_base.strip_suffix(".exe").unwrap_or(&exe_base);
+
+    if matches!(exe_stem, "python" | "python3" | "py") {
+        let mut idx = 1usize;
+        while idx < tokens.len() && tokens[idx].starts_with('-') {
+            if !matches!(tokens[idx].as_str(), "-E" | "-s" | "-u" | "-B" | "-I") {
+                return false;
+            }
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+        let script = &tokens[idx];
+        if is_safe_controlled_guard_script_path(script, "claude_path_guard.py") {
+            return idx + 1 == tokens.len();
+        }
+        if is_safe_controlled_guard_script_path(script, "sentinel_hook.py") {
+            return tokens[idx + 1..]
+                .iter()
+                .all(|arg| !arg.starts_with('-') && !arg.contains("://"));
+        }
+        return false;
+    }
+
+    if matches!(exe_stem, "powershell" | "pwsh") {
+        let mut idx = 1usize;
+        let mut saw_file_flag = false;
+        while idx < tokens.len() {
+            let t_low = tokens[idx].to_ascii_lowercase();
+            match t_low.as_str() {
+                "-noprofile" | "-noninteractive" | "-nologo" => {
+                    idx += 1;
+                }
+                "-executionpolicy" => {
+                    if idx + 1 >= tokens.len() || !tokens[idx + 1].eq_ignore_ascii_case("bypass") {
+                        return false;
+                    }
+                    idx += 2;
+                }
+                "-file" => {
+                    saw_file_flag = true;
+                    idx += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        if !saw_file_flag || idx >= tokens.len() {
+            return false;
+        }
+        if !is_safe_controlled_guard_script_path(&tokens[idx], "sentinel_hook.ps1") {
+            return false;
+        }
+        return tokens[idx + 1..]
+            .iter()
+            .all(|arg| !arg.starts_with('-') && !arg.contains("://"));
+    }
+
+    false
 }
 
 fn has_untrusted_hooks_value(val: &serde_json::Value) -> bool {
@@ -342,7 +472,14 @@ fn inspect_settings_object(
     merged_env: &mut serde_json::Map<String, serde_json::Value>,
     audit: &mut CliSecurityAudit,
 ) {
-    for key in ["apiKeyHelper", "awsAuthRefresh", "otelHeadersHelper", "customHeaders"] {
+    for key in [
+        "apiKeyHelper",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+        "gcpAuthRefresh",
+        "otelHeadersHelper",
+        "customHeaders",
+    ] {
         if match settings.get(key) {
             Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
             Some(serde_json::Value::Object(m)) => !m.is_empty(),

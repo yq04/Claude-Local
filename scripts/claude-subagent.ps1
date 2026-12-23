@@ -325,45 +325,59 @@ function Test-SlotBypassPermissionsEnabled {
     } catch {
         return $false
     }
-    if (-not $rawText -or -not $rawText.Trim()) { return $false }
+    if (-not $rawText) { return $false }
+    $cleanJson = $rawText.TrimStart([char]0xFEFF).Trim()
+    if (-not $cleanJson) { return $false }
 
     $jsonDocType = 'System.Text.Json.JsonDocument' -as [type]
     if ($null -ne $jsonDocType) {
         $doc = $null
         try {
-            $doc = $jsonDocType::Parse($rawText)
+            $doc = $jsonDocType::Parse($cleanJson)
             $root = $doc.RootElement
-            if ($root.ValueKind.ToString() -eq 'Object') {
-                foreach ($prop in $root.EnumerateObject()) {
-                    if ($prop.Name -eq 'skipDangerousModePermissionPrompt' -and $prop.Value.ValueKind.ToString() -eq 'True') {
-                        return $true
-                    }
-                    if ($prop.Name -eq 'permissions' -and $prop.Value.ValueKind.ToString() -eq 'Object') {
-                        foreach ($pp in $prop.Value.EnumerateObject()) {
-                            if ($pp.Name -eq 'defaultMode' -and $pp.Value.ValueKind.ToString() -eq 'String') {
-                                $dm = $pp.Value.GetString()
-                                if ($dm -and ($dm.Trim() -ieq 'bypassPermissions')) {
-                                    return $true
-                                }
+            if ($root.ValueKind.ToString() -ne 'Object') { return $false }
+            $modeVal = $null
+            foreach ($prop in $root.EnumerateObject()) {
+                if ($prop.Name -ceq 'permissions' -and $prop.Value.ValueKind.ToString() -eq 'Object') {
+                    foreach ($pp in $prop.Value.EnumerateObject()) {
+                        if ($pp.Name -ceq 'defaultMode') {
+                            if ($pp.Value.ValueKind.ToString() -eq 'String') {
+                                $modeVal = $pp.Value.GetString()
+                            } else {
+                                $modeVal = ''
                             }
                         }
                     }
                 }
             }
-            return $false
+            return [bool]($modeVal -and ($modeVal.Trim() -ieq 'bypassPermissions'))
         } catch {
+            return $false
         } finally {
             if ($null -ne $doc) { $doc.Dispose() }
         }
     }
 
-    if ($rawText -match '"skipDangerousModePermissionPrompt"\s*:\s*true\b') {
-        return $true
+    try {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $serializer.MaxJsonLength = 8388608
+        $parsed = $serializer.DeserializeObject($cleanJson)
+        if ($null -eq $parsed -or ($parsed -isnot [System.Collections.IDictionary])) { return $false }
+        $perms = $null
+        foreach ($k in $parsed.Keys) {
+            if ([string]$k -ceq 'permissions') { $perms = $parsed[$k] }
+        }
+        if ($null -eq $perms -or ($perms -isnot [System.Collections.IDictionary])) { return $false }
+        $dm = $null
+        foreach ($pk in $perms.Keys) {
+            if ([string]$pk -ceq 'defaultMode') { $dm = $perms[$pk] }
+        }
+        if ($dm -isnot [string]) { return $false }
+        return [bool]($dm.Trim() -ieq 'bypassPermissions')
+    } catch {
+        return $false
     }
-    if ($rawText -match '"defaultMode"\s*:\s*"(?i:bypassPermissions)"') {
-        return $true
-    }
-    return $false
 }
 
 function Normalize-HttpProxyUri {
@@ -1248,7 +1262,27 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             $handoffSrcSlotDir = $resumeOwnerSlotDir
             $handoffSrcSessionId = $effectiveResume
         } elseif ($effectiveResume -and ((-not $resumeOwnerRecordId) -or ($acquiredId -eq $resumeOwnerRecordId))) {
-            $resumeThisAttempt = $effectiveResume
+            $foreignMainTranscript = $false
+            if (-not $resumeOwnerRecordId) {
+                $slotProjRoot = Join-Path $slotDir 'projects'
+                $inCurrentSlot = $false
+                if ((Test-Path -LiteralPath $slotProjRoot -PathType Container) -and ($effectiveResume -match '^[A-Za-z0-9][A-Za-z0-9_\-]{3,127}$')) {
+                    foreach ($sd in @(Get-ChildItem -LiteralPath $slotProjRoot -Directory -ErrorAction SilentlyContinue)) {
+                        if (Test-Path -LiteralPath (Join-Path $sd.FullName ($effectiveResume + '.jsonl')) -PathType Leaf) { $inCurrentSlot = $true; break }
+                    }
+                }
+                if (-not $inCurrentSlot) {
+                    $mainProjRoot = Join-Path (Join-Path (Get-UserHomeDir) '.claude') 'projects'
+                    if ((Test-Path -LiteralPath $mainProjRoot -PathType Container) -and ($effectiveResume -match '^[A-Za-z0-9][A-Za-z0-9_\-]{3,127}$')) {
+                        foreach ($md in @(Get-ChildItem -LiteralPath $mainProjRoot -Directory -ErrorAction SilentlyContinue)) {
+                            if (Test-Path -LiteralPath (Join-Path $md.FullName ($effectiveResume + '.jsonl')) -PathType Leaf) { $foreignMainTranscript = $true; break }
+                        }
+                    }
+                }
+            }
+            if (-not $foreignMainTranscript) {
+                $resumeThisAttempt = $effectiveResume
+            }
         }
         $handoffExtraLiterals = New-Object System.Collections.Generic.List[string]
         foreach ($candLit in @($pendingMigrationAccountName, $acquiredName, $acquiredId, $preferredResumeOwnerId)) {
@@ -1303,7 +1337,8 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         [void]$cliArgs.Add('json')
         if ($ReadOnly.IsPresent) {
             [void]$cliArgs.Add('--tools')
-            [void]$cliArgs.Add('Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool')
+            [void]$cliArgs.Add('Read,Grep,Glob')
+            [void]$cliArgs.Add('--strict-mcp-config')
         } elseif (Test-SlotBypassPermissionsEnabled -SlotDir $slotDir) {
             [void]$cliArgs.Add('--dangerously-skip-permissions')
         }
@@ -1349,8 +1384,41 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $psi.StandardErrorEncoding = $utf8NoBom
 
         $proxyEnvKeys = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'GRPC_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'grpc_proxy')
+        $benignSlotClaudeEnvUpper = @(
+            'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+            'CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS',
+            'CLAUDE_CODE_GIT_BASH_PATH',
+            'CLAUDE_CODE_SHELL',
+            'CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT',
+            'CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT',
+            'CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT',
+            'CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY',
+            'CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK',
+            'CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD',
+            'CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP',
+            'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
+            'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
+            'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE',
+            'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+            'CLAUDE_CODE_SUBAGENT_MODEL'
+        )
         foreach ($scrubKey in $scrubEnvKeys) {
             $psi.Environment.Remove($scrubKey) | Out-Null
+        }
+        foreach ($envKey in @($psi.Environment.Keys)) {
+            $ekUpper = ([string]$envKey).ToUpperInvariant()
+            if (
+                $ekUpper -eq 'CLAUDE_CONFIG_DIR' -or
+                $ekUpper -eq 'CLAUDECODE' -or
+                $ekUpper.StartsWith('ANTHROPIC_') -or
+                $ekUpper.StartsWith('AWS_') -or
+                $ekUpper.StartsWith('OTEL_') -or
+                ($ekUpper.StartsWith('CLAUDE_CODE_') -and ($benignSlotClaudeEnvUpper -notcontains $ekUpper))
+            ) {
+                $psi.Environment.Remove($envKey) | Out-Null
+            }
         }
         foreach ($pKey in $proxyEnvKeys) {
             $psi.Environment.Remove($pKey) | Out-Null

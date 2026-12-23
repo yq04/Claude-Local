@@ -36,6 +36,8 @@ pub(super) const ACCOUNT_KEYS: &[&str] = &[
     "oauthAccount",
     "primaryApiKey",
     "customApiKeyResponses",
+    "cachedFeatureFlags",
+    "cachedFeatureFlagsAt",
     "cachedArtifactRoster",
     "cachedUsageUtilization",
     "githubWebConnectionStatusCache",
