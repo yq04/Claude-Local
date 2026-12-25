@@ -12,7 +12,7 @@ use super::{
         PROXY_ENV_KEYS_URL, SLOT_DRIFTED_FILE, SLOT_LEASE_FILE, SLOT_MANIFEST_FILE,
         SLOT_PACING_FILE, STRIP_SLOT_ENV_KEYS,
     },
-    evaluator::{evaluate_pool, resolve_slot_proxy, AccountView, ActiveSlotView},
+    evaluator::{evaluate_pool, resolve_slot_proxy_with_fallback, AccountView, ActiveSlotView},
 };
 use crate::{
     cleaner::{self, identity, ClaudeProcess},
@@ -560,11 +560,13 @@ fn cli_exit_key(
     slot_exit_key(None, baseline.as_deref())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exit_concurrency_counts(
     app_data_dir: &Path,
     home: &Path,
     active_id: &str,
     config: &SmartRelayConfig,
+    global_default_proxy: Option<&str>,
     cli_running: bool,
     active_slots: &[ActiveSlotView],
     browser_slots: &HashMap<String, String>,
@@ -575,7 +577,8 @@ fn exit_concurrency_counts(
             .slot_proxies
             .get(active_id)
             .cloned()
-            .or_else(|| read_claude_dir_http_proxy(&home.join(".claude")));
+            .or_else(|| read_claude_dir_http_proxy(&home.join(".claude")))
+            .or_else(|| global_default_proxy.map(str::to_string));
         let key = cli_exit_key(
             app_data_dir,
             browser_slots,
@@ -1563,29 +1566,24 @@ pub(crate) fn slot_acquire_in(
         }
     }
 
-    let db = match database::Database::open(vault) {
-        Ok(d) => d,
-        Err(e) => return slot_acquire_error("error", &e),
+    let summaries = store.db.summaries().unwrap_or_default();
+    let browser_slots = if app_data_dir.join("browser").is_dir() {
+        let mut map = store.db.all_browser_bindings().unwrap_or_default();
+        if eval.active == "current" && store.db.browser_draft().ok().flatten().is_some() {
+            if let Ok(slot) = store.db.browser_slot() {
+                map.entry(eval.active.clone()).or_insert(slot);
+            }
+        }
+        map
+    } else {
+        HashMap::new()
     };
-    let summaries = db.summaries().unwrap_or_default();
-    let mut browser_slots = HashMap::new();
-    if app_data_dir.join("browser").is_dir() {
-        for account in &eval.accounts {
-            if let Ok(Some(slot)) = db.browser_for(&account.id) {
-                browser_slots.insert(account.id.clone(), slot);
-            }
-        }
-        if eval.active == "current" && db.browser_draft().ok().flatten().is_some() {
-            if let Ok(slot) = db.browser_slot() {
-                browser_slots.entry(eval.active.clone()).or_insert(slot);
-            }
-        }
-    }
     let exit_counts = exit_concurrency_counts(
         app_data_dir,
         home,
         &eval.active,
         &eval.config,
+        eval.global_default_proxy.as_deref(),
         eval.cli_running,
         &eval.active_slots,
         &browser_slots,
@@ -1648,12 +1646,11 @@ pub(crate) fn slot_acquire_in(
             return slot_acquire_error("error", "relay.error.targetSlotBusy");
         }
         let sum = summaries.get(&acct.id).cloned().unwrap_or_default();
-        let proxy = match resolve_slot_proxy(
+        let proxy = match resolve_slot_proxy_with_fallback(
             &acct.id,
             &sum,
             &eval.config,
-            vault,
-            home,
+            eval.global_default_proxy.as_deref(),
             proxy_override_opt,
         ) {
             Ok(p) => p,
@@ -1696,12 +1693,11 @@ pub(crate) fn slot_acquire_in(
                 continue;
             };
             let sum = summaries.get(&acct.id).cloned().unwrap_or_default();
-            let proxy = match resolve_slot_proxy(
+            let proxy = match resolve_slot_proxy_with_fallback(
                 &acct.id,
                 &sum,
                 &eval.config,
-                vault,
-                home,
+                eval.global_default_proxy.as_deref(),
                 proxy_override_opt,
             ) {
                     Ok(p) => p,

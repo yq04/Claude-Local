@@ -1,5 +1,5 @@
 // [INPUT]: 冻结浏览器代理配置、目标地区参数以及用户触发的三路 trace URL。
-// [OUTPUT]: 浏览器 DNS/代理防护投影（parse_browser_dns_guard，对齐 browser::config::proxy 覆盖 http/https/socks5/socks5h 远端 DNS 锁定）、Cloudflare trace 解析、远端 DNS 解析器防 CN/HK/JP 泄露核验（probe_remote_dns_exit_with_url）、多槽位代理批量验纯（probe_slot_proxies_batch）及并发验证的一致性报告（ConsistencyProbeReport）。
+// [OUTPUT]: 浏览器 DNS/代理防护投影（parse_browser_dns_guard，对齐 browser::config::proxy 覆盖 http/https/socks5/socks5h 远端 DNS 锁定）、Cloudflare trace 解析、远端 DNS 解析器防 CN/HK/JP 泄露核验（probe_remote_dns_exit_with_url）、多槽位代理批量验纯（probe_slot_proxies_batch）、按脱敏账号归属与 `has_unattributed` 区分跨号/养号卡同端口碰撞、混合未归属 `/24` 聚集与单账号复用的聚集告警（exit_cluster_warnings）及并发验证的一致性报告（ConsistencyProbeReport）。
 // [POS]: risk_check 子模块：只读浏览器代理语义投影与边缘 trace 出口一致性并发探测。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{
@@ -274,6 +274,8 @@ pub(crate) fn build_slot_purity_audit_from_exit(
         subnet_proxy_count: exit.subnet_proxy_count,
         purity_risk: risk,
         error: None,
+        owner_keys: Vec::new(),
+        has_unattributed: false,
     }
 }
 
@@ -283,26 +285,41 @@ fn batch_probe_group_key(raw_proxy: &str) -> (String, bool) {
         .unwrap_or((normalized, false))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SlotProbeTarget {
+    pub label: String,
+    pub source: String,
+    pub proxy: String,
+    pub owner_key: Option<String>,
+}
+
 #[derive(Default)]
-struct ProxyProbeGroup {
-    labels: BTreeSet<String>,
-    sources: BTreeSet<String>,
+pub(crate) struct ProxyProbeGroup {
+    pub(crate) labels: BTreeSet<String>,
+    pub(crate) sources: BTreeSet<String>,
+    pub(crate) owners: BTreeSet<String>,
+    pub(crate) has_unattributed: bool,
     socks: Option<String>,
     other: Option<String>,
     http: Option<String>,
 }
 
-fn group_slot_probes(targets: Vec<(String, String, String)>) -> BTreeMap<String, ProxyProbeGroup> {
+pub(crate) fn group_slot_probes(targets: Vec<SlotProbeTarget>) -> BTreeMap<String, ProxyProbeGroup> {
     let mut groups = BTreeMap::<String, ProxyProbeGroup>::new();
-    for (label, source, raw_proxy) in targets {
-        let trimmed = raw_proxy.trim();
+    for target in targets {
+        let trimmed = target.proxy.trim();
         if trimmed.is_empty() {
             continue;
         }
         let (key, prefers_socks) = batch_probe_group_key(trimmed);
         let entry = groups.entry(key).or_default();
-        entry.labels.insert(label);
-        entry.sources.insert(source);
+        entry.labels.insert(target.label);
+        entry.sources.insert(target.source);
+        if let Some(owner) = target.owner_key.filter(|s| !s.trim().is_empty()) {
+            entry.owners.insert(owner);
+        } else {
+            entry.has_unattributed = true;
+        }
         if prefers_socks {
             entry.socks.get_or_insert_with(|| trimmed.to_string());
         } else {
@@ -334,7 +351,7 @@ where
 }
 
 pub(crate) async fn probe_slot_proxies_batch(
-    targets: Vec<(String, String, String)>,
+    targets: Vec<SlotProbeTarget>,
 ) -> (Vec<SlotExitPurityAudit>, usize) {
     const MAX_PROXY_GROUPS: usize = 32;
     let grouped = group_slot_probes(targets);
@@ -352,8 +369,15 @@ pub(crate) async fn probe_slot_proxies_batch(
             }).await;
             let labels: Vec<_> = group.labels.into_iter().collect();
             let source = group.sources.into_iter().collect::<Vec<_>>().join("+");
+            let owner_keys: Vec<_> = group.owners.into_iter().collect();
+            let has_unattributed = group.has_unattributed;
             match result {
-                Ok(exit) => build_slot_purity_audit_from_exit(labels, source, port, exit),
+                Ok(exit) => {
+                    let mut audit = build_slot_purity_audit_from_exit(labels, source, port, exit);
+                    audit.owner_keys = owner_keys;
+                    audit.has_unattributed = has_unattributed;
+                    audit
+                }
                 Err(err) => SlotExitPurityAudit {
                     slot_label: labels.join(" / "),
                     slot_labels: labels,
@@ -371,6 +395,8 @@ pub(crate) async fn probe_slot_proxies_batch(
                     subnet_proxy_count: None,
                     purity_risk: None,
                     error: Some(err),
+                    owner_keys,
+                    has_unattributed,
                 },
             }
         }));
@@ -433,16 +459,62 @@ pub(crate) fn exit_cluster_warnings(items: &[SlotExitPurityAudit]) -> Vec<ExitCl
     };
     let mut warnings = Vec::new();
     for (ip, rows) in &ips {
-        // A browser + CLI probe grouped at one listener can represent the same account.
-        let multiple_slots = rows.iter().any(|row| ["browser", "relay"].iter().any(|prefix| {
-            row.slot_labels.iter().filter(|label| label.starts_with(prefix)).take(2).count() > 1
-        }));
-        if rows.len() > 1 || multiple_slots {
+        let distinct_acct_owners: BTreeSet<&str> = rows
+            .iter()
+            .flat_map(|row| row.owner_keys.iter().map(String::as_str))
+            .collect();
+        let all_targets_attributed = rows
+            .iter()
+            .all(|row| !row.has_unattributed && !row.owner_keys.is_empty());
+        let browser_labels = rows
+            .iter()
+            .flat_map(|row| row.slot_labels.iter())
+            .filter(|label| label.starts_with("browser"))
+            .count();
+        let relay_labels = rows
+            .iter()
+            .flat_map(|row| row.slot_labels.iter())
+            .filter(|label| label.starts_with("relay"))
+            .count();
+        let same_single_owner_across_rows = all_targets_attributed
+            && distinct_acct_owners.len() == 1
+            && browser_labels <= 1
+            && relay_labels <= 1;
+        let has_collision = distinct_acct_owners.len() > 1
+            || browser_labels > 1
+            || relay_labels > 1
+            || (rows.len() > 1 && !same_single_owner_across_rows);
+        if has_collision {
             warnings.push(warning("same_ip", ip.to_string(), rows.clone()));
         }
     }
     for (subnet, members) in subnets.into_iter().filter(|(_, members)| members.len() > 1) {
-        let rows = members.iter().flat_map(|ip| ips[ip].iter().copied()).collect();
+        let rows: Vec<&SlotExitPurityAudit> =
+            members.iter().flat_map(|ip| ips[ip].iter().copied()).collect();
+        let distinct_acct_owners: BTreeSet<&str> = rows
+            .iter()
+            .flat_map(|row| row.owner_keys.iter().map(String::as_str))
+            .collect();
+        let all_targets_attributed = rows
+            .iter()
+            .all(|row| !row.has_unattributed && !row.owner_keys.is_empty());
+        let browser_labels = rows
+            .iter()
+            .flat_map(|row| row.slot_labels.iter())
+            .filter(|label| label.starts_with("browser"))
+            .count();
+        let relay_labels = rows
+            .iter()
+            .flat_map(|row| row.slot_labels.iter())
+            .filter(|label| label.starts_with("relay"))
+            .count();
+        if all_targets_attributed
+            && distinct_acct_owners.len() == 1
+            && browser_labels <= 1
+            && relay_labels <= 1
+        {
+            continue;
+        }
         warnings.push(warning("same_subnet24", format!("{subnet}/24"), rows));
     }
     warnings

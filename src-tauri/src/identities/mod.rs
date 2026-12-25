@@ -24,7 +24,7 @@ pub(crate) mod orchestrator;
 pub(crate) use orchestrator::config::read_claude_dir_http_proxy;
 pub(crate) mod private;
 pub(crate) mod profile;
-mod store;
+pub(crate) mod store;
 pub(crate) use store::{
     effective_global_proxy, effective_global_proxy_with_db, resolve_active_cli_http_proxy_in,
     FULL_SAFE_NO_PROXY,

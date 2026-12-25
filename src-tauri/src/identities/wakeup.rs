@@ -165,6 +165,7 @@ impl ProxyContext {
 }
 /// Minimal session view needed for same-exit counting; built from `State` without cloning sessions.
 struct RouteView<'a> {
+    active_id: &'a str,
     cli_running: bool,
     current_proxy: Option<&'a str>,
     busy_slots: Vec<(&'a str, Option<&'a str>)>,
@@ -172,6 +173,7 @@ struct RouteView<'a> {
 impl<'a> RouteView<'a> {
     fn from_state(state: &'a super::State) -> Self {
         Self {
+            active_id: state.active.as_str(),
             cli_running: state.cli_running,
             current_proxy: state.current.proxy.as_deref(),
             busy_slots: state
@@ -214,21 +216,37 @@ fn effective_route(
         (String::new(), false)
     }
 }
-/// Same-exit concurrency cap; the managed-browser process scan runs at most once per call.
-fn exit_capped(
+/// Same-exit concurrency cap; deduplicates active identities per exit and excludes the
+/// candidate's own identity (e.g. its bound browser slot) so an account never self-blocks wakeup.
+fn exit_capped_for_candidate(
     ctx: &ProxyContext,
     view: &RouteView<'_>,
+    candidate_id: Option<&str>,
     effective_proxy: &str,
     scan_browsers: &mut dyn FnMut(&Path) -> Vec<(String, PathBuf)>,
 ) -> bool {
     let target_exit = super::orchestrator::config::exit_key(
         (!effective_proxy.trim().is_empty()).then_some(effective_proxy),
     );
-    let mut active_on_exit = 0usize;
+    let resolved_candidate = candidate_id.map(|id| {
+        if id == "current" {
+            view.active_id
+        } else {
+            id
+        }
+    });
+    let mut active_identities = std::collections::HashSet::<String>::new();
     if view.cli_running {
-        let main_proxy = view.current_proxy.or(ctx.claude_dir_proxy.as_deref());
+        let main_proxy = ctx
+            .relay_cfg
+            .slot_proxies
+            .get(view.active_id)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| view.current_proxy.filter(|s| !s.trim().is_empty()))
+            .or_else(|| ctx.claude_dir_proxy.as_deref().filter(|s| !s.trim().is_empty()));
         if super::orchestrator::config::exit_key(main_proxy) == target_exit {
-            active_on_exit += 1;
+            active_identities.insert(view.active_id.to_string());
         }
     }
     for (rec_id, summary_proxy) in &view.busy_slots {
@@ -237,28 +255,52 @@ fn exit_capped(
             .slot_proxies
             .get(*rec_id)
             .map(String::as_str)
-            .or(*summary_proxy)
-            .or(ctx.claude_dir_proxy.as_deref());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| summary_proxy.filter(|s| !s.trim().is_empty()))
+            .or_else(|| ctx.claude_dir_proxy.as_deref().filter(|s| !s.trim().is_empty()));
         if super::orchestrator::config::exit_key(sp) == target_exit {
-            active_on_exit += 1;
+            active_identities.insert((*rec_id).to_string());
         }
     }
     if let Some(ref app_dir) = ctx.app_data_dir {
         let browser_root = app_dir.join("browser");
         if browser_root.is_dir() {
-            for (_slot, profile_dir) in scan_browsers(&browser_root) {
-                let b_proxy = profile_dir
-                    .parent()
-                    .and_then(|scope| crate::browser::config::load(scope).ok())
-                    .map(|cfg| cfg.proxy)
-                    .filter(|p| !p.trim().is_empty());
-                if super::orchestrator::config::exit_key(b_proxy.as_deref()) == target_exit {
-                    active_on_exit += 1;
+            let running_browsers = scan_browsers(&browser_root);
+            if !running_browsers.is_empty() {
+                let slot_owners = super::database::read_browser_slot_owners_readonly(
+                    &app_dir.join("identity-vault"),
+                );
+                for (slot, profile_dir) in running_browsers {
+                    let b_proxy = profile_dir
+                        .parent()
+                        .and_then(|scope| crate::browser::config::load(scope).ok())
+                        .map(|cfg| cfg.proxy)
+                        .filter(|p| !p.trim().is_empty());
+                    if super::orchestrator::config::exit_key(b_proxy.as_deref()) == target_exit {
+                        let owner = slot_owners
+                            .get(&slot)
+                            .cloned()
+                            .unwrap_or_else(|| format!("browser:{slot}"));
+                        active_identities.insert(owner);
+                    }
                 }
             }
         }
     }
-    active_on_exit >= ctx.relay_cfg.max_same_exit_concurrency as usize
+    if let Some(cand) = resolved_candidate {
+        active_identities.remove(cand);
+    }
+    active_identities.len() >= ctx.relay_cfg.max_same_exit_concurrency as usize
+}
+
+#[cfg(test)]
+fn exit_capped(
+    ctx: &ProxyContext,
+    view: &RouteView<'_>,
+    effective_proxy: &str,
+    scan_browsers: &mut dyn FnMut(&Path) -> Vec<(String, PathBuf)>,
+) -> bool {
+    exit_capped_for_candidate(ctx, view, None, effective_proxy, scan_browsers)
 }
 
 fn resolve_candidate_proxy_and_exit_cap(
@@ -272,9 +314,10 @@ fn resolve_candidate_proxy_and_exit_cap(
     let (effective_proxy, inherited) =
         effective_route(&ctx, &state.active, account_id, summary_proxy);
     let capped = check_exit_cap
-        && exit_capped(
+        && exit_capped_for_candidate(
             &ctx,
             &RouteView::from_state(state),
+            Some(account_id),
             &effective_proxy,
             &mut crate::browser::kill_switch::running_managed_profiles,
         );
@@ -1174,6 +1217,16 @@ pub(super) fn propagate_rate_limit_cooldown_in(
     let prev = cfg.cooldown_until_sec.get(record_id).copied().unwrap_or(0);
     cfg.cooldown_until_sec
         .insert(record_id.to_string(), prev.max(until));
+    if cfg.rate_limit_mode == "sink_to_end" {
+        let next_sink = cfg
+            .sunk_order
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        cfg.sunk_order.insert(record_id.to_string(), next_sink);
+    }
     let next_tick = cfg
         .rotation_tick
         .values()

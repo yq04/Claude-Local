@@ -1,5 +1,5 @@
 ﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and workspace/session-scoped claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, adaptive bounded FileStream-seek JSONL tail reading + mtime/length-cached live transcript 429/auto-wait polling (eliminating Get-Content -Tail O(N^2) freezes on multi-MB oversized-line transcripts, ignoring api-request-blob/attachment/metadata and non-error assistant prose, preserving prior 429 across synthetic errors), Claude Code 2.1.354 PowerShell AST sidecar exclusion, quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit, conditional Option '2' with 4s migration grace), daemon stop before breather, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, deduplicated subagent classification & verified-native-handoff fast path for cross-account clean_handoff/fork_resume (1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging with zero product-path exposure to the model), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, defer_forced_stop & live background_tasks silent deferral below hard_cap_pct preventing hook_stopped_continuation spam, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, adaptive bounded FileStream-seek JSONL tail reading + mtime/length-cached live transcript 429/auto-wait polling + system turn_duration/stop_hook_summary aborted tool_use clearing + stale/429/main-resolved subagent meta filtering, 1000ms cached WMI process snapshots + Claude Code 2.1.354 PowerShell AST sidecar exclusion, quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit with 4.5s-5.5s retry reset across attempts 2..6 & 15s fallback poll, conditional Option '2' with 4s migration grace), daemon stop across all threshold/proactive/spent relay paths, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, deduplicated subagent classification & verified-native-handoff fast path for cross-account clean_handoff 2.0 (<=2400-char sanitized Build-InlineCheckpointSummary pre-injected into --append-system-prompt + 1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging) and fork_resume 2.0 (v2.1.358 latch/signature stripping, uuid/parentUuid chain re-anchoring, (srv)toolu_01* ID remapping, and unpaired tool_use/tool_result pruning), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -1199,6 +1199,13 @@ function Test-TranscriptHasPendingToolUse {
             $entry = $rawLine | ConvertFrom-Json
             if ($null -eq $entry) { continue }
             $recType = ([string](Get-SafeProp $entry @('type') '')).Trim()
+            if ($recType -eq 'system') {
+                $subType = ([string](Get-SafeProp $entry @('subtype') '')).Trim()
+                if ($subType -in @('turn_duration', 'stop_hook_summary')) {
+                    $pending.Clear()
+                }
+                continue
+            }
             if ($recType -and ($recType -ne 'user') -and ($recType -ne 'assistant')) { continue }
             $msg = Get-SafeProp $entry @('message') $entry
             $content = Get-SafeProp $msg @('content') $null
@@ -2085,6 +2092,7 @@ def _main():
         eff_sid = sid or str(pstate.get("session_id") or "")
         eff_tpath = tpath or str(pstate.get("transcript_path") or "")
         now_ms = int(time.time() * 1000)
+        defer_forced = bool(armed.get("defer_forced_stop")) or has_bg
 
         if (not cur_stage) and (max_used < hard_cap_pct):
             write_atomic(proactive_state_path, {
@@ -2140,6 +2148,21 @@ def _main():
                 },
             }
             print(json.dumps(out, ensure_ascii=False), flush=True)
+        elif defer_forced and (max_used < hard_cap_pct):
+            # Live background tasks are still running and usage is below hard_cap_pct:
+            # avoid spamming PostToolUse hook_stopped_continuation banners until bg tasks settle.
+            write_atomic(proactive_state_path, {
+                "stage": cur_stage or "wrapping_up",
+                "post_notice_tools": post_notice_tools + 1,
+                "max_wrapup_tools": max_wrapup_tools,
+                "threshold_pct": threshold_pct,
+                "used_5h": u5_val,
+                "used_7d": u7_val,
+                "standby_name": standby,
+                "session_id": eff_sid,
+                "transcript_path": eff_tpath,
+                "ts_ms": now_ms,
+            })
         else:
             new_cnt = (post_notice_tools + 1) if cur_stage else post_notice_tools
             write_atomic(proactive_state_path, {
@@ -2378,6 +2401,8 @@ if (($ExpectedEvent -eq 'PostToolUse') -or ($eventName -eq 'PostToolUse')) {
     $effSid = if ($sid) { $sid } else { [string](Get-JsonProp $pState 'session_id' '') }
     $effTpath = if ($tpath) { $tpath } else { [string](Get-JsonProp $pState 'transcript_path' '') }
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $deferForcedRaw = Get-JsonProp $armedObj 'defer_forced_stop' $false
+    $deferForced = ([bool]$deferForcedRaw) -or [bool]$hasBg
 
     if ((-not $curStage) -and ($maxUsed -lt $hardCapPct)) {
         Write-AtomicJson $ProactiveStatePath ([ordered]@{
@@ -2422,6 +2447,19 @@ if (($ExpectedEvent -eq 'PostToolUse') -or ($eventName -eq 'PostToolUse')) {
             }
         }
         [Console]::WriteLine(($outObj | ConvertTo-Json -Depth 6 -Compress))
+    } elseif ($deferForced -and ($maxUsed -lt $hardCapPct)) {
+        Write-AtomicJson $ProactiveStatePath ([ordered]@{
+            stage             = $(if ($curStage) { $curStage } else { 'wrapping_up' })
+            post_notice_tools = ($postNoticeTools + 1)
+            max_wrapup_tools  = $maxWrapupTools
+            threshold_pct     = $thresholdPct
+            used_5h           = $u5Val
+            used_7d           = $u7Val
+            standby_name      = $standby
+            session_id        = $effSid
+            transcript_path   = $effTpath
+            ts_ms             = $nowMs
+        })
     } else {
         $newCnt = if ($curStage) { $postNoticeTools + 1 } else { $postNoticeTools }
         Write-AtomicJson $ProactiveStatePath ([ordered]@{
@@ -2814,16 +2852,33 @@ function Send-ConsoleBackgroundChoice {
     }
 }
 
+$script:RelayProcSnapCache = $null
+$script:RelayProcSnapCacheAtUtc = [DateTime]::MinValue
+
 function Get-Win32ProcessSnapshot {
-    try {
-        return @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
-    } catch {
-        try {
-            return @(Get-WmiObject Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
-        } catch {
-            return @()
+    param([switch]$ForceRefresh)
+    $useCache = (-not $ForceRefresh) -and ($env:CLAUDE_RELAY_TEST_FAST -ne '1')
+    if ($useCache -and $null -ne $script:RelayProcSnapCache) {
+        $ageMs = ([DateTime]::UtcNow - $script:RelayProcSnapCacheAtUtc).TotalMilliseconds
+        if ($ageMs -ge 0 -and $ageMs -lt 1000) {
+            return @($script:RelayProcSnapCache)
         }
     }
+    $snapshot = @()
+    try {
+        $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+    } catch {
+        try {
+            $snapshot = @(Get-WmiObject Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+        } catch {
+            $snapshot = @()
+        }
+    }
+    if ($snapshot.Count -gt 0) {
+        $script:RelayProcSnapCache = $snapshot
+        $script:RelayProcSnapCacheAtUtc = [DateTime]::UtcNow
+    }
+    return $snapshot
 }
 
 function Get-DescendantProcessInfo {
@@ -2877,15 +2932,52 @@ function Get-SubagentsDirForTranscript {
     return ''
 }
 
+function Get-ResolvedMainToolResultIds {
+    param([string]$JsonlPath)
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if (-not $JsonlPath -or -not (Test-Path -LiteralPath $JsonlPath -PathType Leaf)) {
+        return ,$ids
+    }
+    $lines = @(Read-JsonlTailLines -JsonlPath $JsonlPath -StartOffset 0 -MaxTail 120)
+    foreach ($rawLine in $lines) {
+        if (-not $rawLine -or ($rawLine.IndexOf('tool_result', [System.StringComparison]::Ordinal) -lt 0)) { continue }
+        try {
+            $entry = $rawLine | ConvertFrom-Json
+            if ($null -eq $entry) { continue }
+            $msg = Get-SafeProp $entry @('message') $entry
+            $content = Get-SafeProp $msg @('content') $null
+            if ($null -ne $content -and ($content -isnot [string])) {
+                foreach ($blk in @($content)) {
+                    if ($null -eq $blk) { continue }
+                    if (([string](Get-SafeProp $blk @('type') '')) -eq 'tool_result') {
+                        $tuid = ([string](Get-SafeProp $blk @('tool_use_id', 'toolUseId') '')).Trim()
+                        if ($tuid) { [void]$ids.Add($tuid) }
+                    }
+                }
+            }
+        } catch {}
+    }
+    return ,$ids
+}
+
 function Test-HasUnfinishedSubagentMeta {
     param(
         [string]$JsonlPath,
         [datetime]$RunStartUtc = [DateTime]::MinValue,
-        [bool]$ExternalOnly = $false
+        [bool]$ExternalOnly = $false,
+        [int]$StaleAfterSec = 600
     )
     $subDir = Get-SubagentsDirForTranscript $JsonlPath
     if (-not $subDir) { return $false }
+    if ($env:CLAUDE_RELAY_SUBAGENT_STALE_SEC) {
+        $parsedStale = 0
+        if ([int]::TryParse($env:CLAUDE_RELAY_SUBAGENT_STALE_SEC, [ref]$parsedStale) -and $parsedStale -gt 0) {
+            $StaleAfterSec = $parsedStale
+        }
+    }
     $cutoff = if ($RunStartUtc -gt [DateTime]::MinValue) { $RunStartUtc.AddSeconds(-5) } else { [DateTime]::MinValue }
+    $nowUtc = [DateTime]::UtcNow
+    $resolvedMainToolIds = $null
     try {
         $metas = @(Get-ChildItem -LiteralPath $subDir -Filter '*.meta.json' -File -ErrorAction SilentlyContinue |
             Where-Object { (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and $_.LastWriteTimeUtc -ge $cutoff })
@@ -2894,6 +2986,36 @@ function Test-HasUnfinishedSubagentMeta {
                 $obj = (Get-Content -LiteralPath $mf.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
                 $finishedVal = Get-SafeProp $obj @('finished') $null
                 if ($null -ne $finishedVal -and [bool]$finishedVal) { continue }
+                $stem = $mf.Name.Substring(0, $mf.Name.Length - '.meta.json'.Length)
+                $companionPath = Join-Path $subDir ($stem + '.jsonl')
+                $latestTouchUtc = $mf.LastWriteTimeUtc
+                $hasCompanion = $false
+                if (Test-Path -LiteralPath $companionPath -PathType Leaf) {
+                    try {
+                        $cItem = Get-Item -LiteralPath $companionPath -Force -ErrorAction Stop
+                        if (($cItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                            $hasCompanion = $true
+                            if ($cItem.LastWriteTimeUtc -gt $latestTouchUtc) {
+                                $latestTouchUtc = $cItem.LastWriteTimeUtc
+                            }
+                        }
+                    } catch {}
+                }
+                if (($StaleAfterSec -gt 0) -and (($nowUtc - $latestTouchUtc).TotalSeconds -ge $StaleAfterSec)) {
+                    continue
+                }
+                if ($hasCompanion -and (Test-SingleJsonlRateLimited -JsonlPath $companionPath -RunStartUtc $RunStartUtc)) {
+                    continue
+                }
+                $metaToolUseId = ([string](Get-SafeProp $obj @('toolUseId', 'tool_use_id') '')).Trim()
+                if ($metaToolUseId -and $JsonlPath) {
+                    if ($null -eq $resolvedMainToolIds) {
+                        $resolvedMainToolIds = Get-ResolvedMainToolResultIds -JsonlPath $JsonlPath
+                    }
+                    if ($null -ne $resolvedMainToolIds -and $resolvedMainToolIds.Contains($metaToolUseId)) {
+                        continue
+                    }
+                }
                 if ($ExternalOnly) {
                     $agentType = [string](Get-SafeProp $obj @('agentType', 'agent_type', 'subagent_type') '')
                     if ($agentType -match '(?i)gemini|gpt|codex|argon|carbon|hydrogen') {
@@ -2976,7 +3098,7 @@ function Stop-ClaudeDaemonIfAlive {
     )
     if (-not $ClaudeExe) { return }
     $daemonPids = New-Object System.Collections.Generic.List[int]
-    $procs = Get-Win32ProcessSnapshot
+    $procs = Get-Win32ProcessSnapshot -ForceRefresh
     foreach ($p in $procs) {
         $pName = [string]$p.Name
         $pCmd = [string]$p.CommandLine
@@ -3051,15 +3173,23 @@ function Stop-ClaudeDaemonIfAlive {
 
     # Verify daemon actually exited so stale daemons never retain an outgoing account's proxy port.
     Start-Sleep -Milliseconds 150
-    $afterProcs = Get-Win32ProcessSnapshot
+    $afterProcs = Get-Win32ProcessSnapshot -ForceRefresh
+    $killedResidual = $false
     foreach ($ap in $afterProcs) {
         $apId = if ($null -ne $ap.ProcessId) { [int]$ap.ProcessId } else { 0 }
         if ($apId -le 0 -or (-not $daemonPids.Contains($apId))) { continue }
         $apName = [string]$ap.Name
         $apCmd = [string]$ap.CommandLine
         if ($apName -match '^(?i)claude(\.exe)?$' -and ($apCmd -match '(?i)\bdaemon\b') -and ($apCmd -notmatch '(?i)--bg-pty-host')) {
-            try { Stop-Process -Id $apId -Force -ErrorAction SilentlyContinue } catch {}
+            try {
+                Stop-Process -Id $apId -Force -ErrorAction SilentlyContinue
+                $killedResidual = $true
+            } catch {}
         }
+    }
+    if ($killedResidual) {
+        $script:RelayProcSnapCache = $null
+        $script:RelayProcSnapCacheAtUtc = [DateTime]::MinValue
     }
 }
 
@@ -3934,13 +4064,66 @@ function Resolve-RelayHandoffFiles {
     }
 }
 
+function Build-InlineCheckpointSummary {
+    param(
+        [string]$StagedMdPath = '',
+        [int]$MaxChars = 2400
+    )
+    if (-not $StagedMdPath -or -not (Test-Path -LiteralPath $StagedMdPath -PathType Leaf)) {
+        return ''
+    }
+    try {
+        $item = Get-Item -LiteralPath $StagedMdPath -Force -ErrorAction Stop
+        if ((($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ($item.Length -le 0) -or ($item.Length -gt 262144)) {
+            return ''
+        }
+        $raw = Get-Content -LiteralPath $StagedMdPath -Raw -Encoding UTF8 -ErrorAction Stop
+        if (-not $raw) { return '' }
+        $parts = New-Object System.Collections.Generic.List[string]
+        $skipSection = $false
+        foreach ($rawLine in (($raw -replace "`r`n", "`n") -split "`n")) {
+            $ln = ([string]$rawLine).Trim()
+            if (-not $ln) { continue }
+            if ($ln -match '^##\s+(?:Continuation Guidelines|Notes)\b') {
+                $skipSection = $true
+                continue
+            }
+            if ($ln -match '^##\s+') {
+                $skipSection = $false
+            }
+            if ($skipSection) { continue }
+            if ($ln -match '^(?:#\s+Local [Ww]orkspace [Cc]heckpoint|Local working summary|- CreatedAtSec:|- SessionsCaptured:|- OutputReady:|- IncompleteItems:|- ActiveBackgroundItems:)') {
+                continue
+            }
+            $cleanLn = ($ln -replace '[<>]', '' -replace '\s+', ' ').Trim()
+            if ($cleanLn) { [void]$parts.Add($cleanLn) }
+        }
+        if ($parts.Count -eq 0) { return '' }
+        $joined = ($parts -join ' | ')
+        $joined = Remove-RelayAndChineseSwitchMarkers -Text $joined
+        if ($MaxChars -gt 0 -and $joined.Length -gt $MaxChars) {
+            $joined = $joined.Substring(0, $MaxChars).TrimEnd() + '...'
+        }
+        return $joined
+    } catch {
+        return ''
+    }
+}
+
 function Build-RelayHandoffNote {
-    param([string]$MdPath = '')
+    param(
+        [string]$MdPath = '',
+        [string]$InlineSummary = ''
+    )
     if (-not $MdPath) {
         return '[Workspace Checkpoint] This is a fresh session continuing earlier workspace progress; prior conversation history is not loaded. Verify the working tree before repeating any step, and start any needed subtask cleanly from scratch as a new independent task; never try to resume an earlier task or session by ID. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).'
     }
     $outDir = Join-Path (Split-Path -Parent $MdPath) 'subagent-outputs'
-    return ('[Workspace Checkpoint] This is a fresh session continuing earlier workspace progress. Read the local checkpoint note first (path: {0}). If it lists completed task outputs, read the matching sub-NN.md under {1} directly instead of re-running that task. Start any incomplete subtask cleanly from scratch as a new independent task; never try to resume an earlier task or session by ID. Verify the working tree before repeating any step. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).' -f $MdPath, $outDir)
+    $base = ('[Workspace Checkpoint] This is a fresh session continuing earlier workspace progress. Read the local checkpoint note first (path: {0}). If it lists completed task outputs, read the matching sub-NN.md under {1} directly instead of re-running that task. Start any incomplete subtask cleanly from scratch as a new independent task; never try to resume an earlier task or session by ID. Verify the working tree before repeating any step. Do not write session pause or checkpoint notes into project files or auto-memory (MEMORY.md / memory/).' -f $MdPath, $outDir)
+    if ($InlineSummary -and $InlineSummary.Trim()) {
+        return ($base + ' Inline checkpoint digest (already loaded; only read the checkpoint file or sub-NN.md if full subtask outputs are needed): ' + $InlineSummary.Trim())
+    }
+    return $base
 }
 
 function Add-AppendSystemPromptNote {
@@ -4014,22 +4197,74 @@ function Remove-ForkVisibleSensitiveText {
     return $t
 }
 
+function Get-RemappedForkToolId {
+    param(
+        [string]$OldId,
+        [System.Collections.Generic.Dictionary[string,string]]$ToolIdMap
+    )
+    if (-not $OldId) { return $OldId }
+    if ($null -eq $ToolIdMap) { return $OldId }
+    if ($OldId -notmatch '^(?:srv)?toolu_01[A-Za-z0-9]{6,}$') { return $OldId }
+    if (-not $ToolIdMap.ContainsKey($OldId)) {
+        $randHex = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')).Substring(0, 22)
+        $ToolIdMap[$OldId] = 'toolu_01' + $randHex
+    }
+    return [string]$ToolIdMap[$OldId]
+}
+
+function Get-RemappedForkUuid {
+    param(
+        [string]$OldUuid,
+        [System.Collections.Generic.Dictionary[string,string]]$UuidMap
+    )
+    if (-not $OldUuid) { return $OldUuid }
+    if ($null -eq $UuidMap) { return $OldUuid }
+    if (-not $UuidMap.ContainsKey($OldUuid)) {
+        $UuidMap[$OldUuid] = [guid]::NewGuid().ToString()
+    }
+    return [string]$UuidMap[$OldUuid]
+}
+
 function Remove-TranscriptForkMarkers {
-    param($Node, [string[]]$Aliases = @(), [string]$PropName = '')
+    param(
+        $Node,
+        [string[]]$Aliases = @(),
+        [string]$PropName = '',
+        [System.Collections.Generic.Dictionary[string,string]]$ToolIdMap = $null,
+        [System.Collections.Generic.Dictionary[string,string]]$UuidMap = $null
+    )
     if ($null -eq $Node) { return $null }
     if ($Node -is [string]) {
-        $structuralKeys = @('id', 'tool_use_id', 'toolUseId', 'uuid', 'parentUuid', 'sessionId', 'type', 'role', 'name', 'model', 'timestamp', 'cwd')
+        if ($PropName -in @('tool_use_id', 'toolUseId', 'sourceToolUseID', 'parentToolUseID', 'parent_tool_use_id')) {
+            return (Get-RemappedForkToolId -OldId $Node -ToolIdMap $ToolIdMap)
+        }
+        if ($PropName -in @('uuid', 'parentUuid')) {
+            return (Get-RemappedForkUuid -OldUuid $Node -UuidMap $UuidMap)
+        }
+        $structuralKeys = @('id', 'tool_use_id', 'toolUseId', 'sourceToolUseID', 'parentToolUseID', 'parent_tool_use_id', 'uuid', 'parentUuid', 'sessionId', 'type', 'role', 'name', 'model', 'timestamp', 'cwd')
         if ($PropName -and ($structuralKeys -contains $PropName)) {
             return $Node
         }
         return (Remove-ForkVisibleSensitiveText -Text $Node -Aliases $Aliases)
     }
     if ($Node -is [System.Management.Automation.PSCustomObject]) {
-        foreach ($drop in @('signature', 'credential_org', 'accountUuid', 'organizationUuid', 'emailAddress')) {
+        foreach ($drop in @('signature', 'credential_org', 'accountUuid', 'organizationUuid', 'orgUuid', 'emailAddress', 'requestId')) {
             if ($null -ne $Node.PSObject.Properties[$drop]) { $Node.PSObject.Properties.Remove($drop) }
         }
+        $nodeType = [string](Get-SafeProp $Node @('type') '')
+        if ($nodeType -eq 'tool_use' -or $nodeType -eq 'server_tool_use') {
+            $tidProp = $Node.PSObject.Properties['id']
+            if ($null -ne $tidProp -and ($tidProp.Value -is [string]) -and $tidProp.Value) {
+                $Node.id = Get-RemappedForkToolId -OldId ([string]$tidProp.Value) -ToolIdMap $ToolIdMap
+            }
+        } elseif ($null -ne $Node.PSObject.Properties['id'] -and ($Node.id -is [string]) -and ([string]$Node.id -match '^msg_')) {
+            $Node.PSObject.Properties.Remove('id')
+        }
         foreach ($prop in @($Node.PSObject.Properties)) {
-            $Node.($prop.Name) = Remove-TranscriptForkMarkers -Node $prop.Value -Aliases $Aliases -PropName $prop.Name
+            if ($prop.Name -eq 'id' -and ($nodeType -eq 'tool_use' -or $nodeType -eq 'server_tool_use')) {
+                continue
+            }
+            $Node.($prop.Name) = Remove-TranscriptForkMarkers -Node $prop.Value -Aliases $Aliases -PropName $prop.Name -ToolIdMap $ToolIdMap -UuidMap $UuidMap
         }
         return $Node
     }
@@ -4040,7 +4275,7 @@ function Remove-TranscriptForkMarkers {
                 $elType = [string](Get-SafeProp $el @('type') '')
                 if ($elType -eq 'thinking' -or $elType -eq 'redacted_thinking') { continue }
             }
-            [void]$outList.Add((Remove-TranscriptForkMarkers -Node $el -Aliases $Aliases -PropName ''))
+            [void]$outList.Add((Remove-TranscriptForkMarkers -Node $el -Aliases $Aliases -PropName '' -ToolIdMap $ToolIdMap -UuidMap $UuidMap))
         }
         return ,($outList.ToArray())
     }
@@ -4055,24 +4290,111 @@ function New-ScrubbedForkTranscript {
     $newId = [guid]::NewGuid().ToString()
     $destPath = Join-Path (Split-Path -Parent $SourceJsonl) ($newId + '.jsonl')
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $dropRecordTypes = @(
+        'session-owner', 'isolation-latch', 'history-suppression', 'atis-latch',
+        'bridge-session', 'api-request', 'api-request-blob', 'api-request-shape',
+        'api-request-route', 'call-started', 'cost-state', 'session_cron_carry'
+    )
+    $dropAttachmentTypes = @(
+        'credential_org', 'hook_stopped_continuation', 'hook_system_message',
+        'hook_additional_context', 'hook_success', 'session_cron_carry'
+    )
+    $parsedRows = New-Object System.Collections.ArrayList
+    $seenToolUseIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $seenToolResultIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $writer = $null
     $reader = $null
     $kept = 0
     try {
         $reader = New-Object System.IO.StreamReader($SourceJsonl, $utf8NoBom, $true)
-        $writer = New-Object System.IO.StreamWriter($destPath, $false, $utf8NoBom)
         while ($null -ne ($ln = $reader.ReadLine())) {
             if (-not $ln.Trim()) { continue }
             $obj = $null
             try { $obj = $ln | ConvertFrom-Json } catch { $obj = $null }
             if ($null -eq $obj) { continue }
             $recType = [string](Get-SafeProp $obj @('type') '')
-            if ($recType -eq 'session-owner') { continue }
+            if ($dropRecordTypes -contains $recType) { continue }
+            if ($recType -eq 'attachment') {
+                $attObj = Get-SafeProp $obj @('attachment') $null
+                $attType = [string](Get-SafeProp $attObj @('type') '')
+                if ($attType -and ($dropAttachmentTypes -contains $attType)) { continue }
+            }
             if ([bool](Get-SafeProp $obj @('isApiErrorMessage', 'is_api_error_message') $false)) { continue }
             $forkMsg = Get-SafeProp $obj @('message') $obj
             if (([string](Get-SafeProp $forkMsg @('model') (Get-SafeProp $obj @('model') ''))).Trim() -eq '<synthetic>') { continue }
-            $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $Aliases
+            if ($recType -eq 'user' -or $recType -eq 'assistant') {
+                $msgContent = Get-SafeProp $forkMsg @('content') $null
+                if ($null -ne $msgContent -and ($msgContent -isnot [string])) {
+                    foreach ($blk in @($msgContent)) {
+                        if ($null -eq $blk) { continue }
+                        $bType = [string](Get-SafeProp $blk @('type') '')
+                        if ($bType -eq 'tool_use' -or $bType -eq 'server_tool_use') {
+                            $tid = ([string](Get-SafeProp $blk @('id') '')).Trim()
+                            if ($tid) { [void]$seenToolUseIds.Add($tid) }
+                        } elseif ($bType -eq 'tool_result') {
+                            $tuid = ([string](Get-SafeProp $blk @('tool_use_id', 'toolUseId') '')).Trim()
+                            if ($tuid) { [void]$seenToolResultIds.Add($tuid) }
+                        }
+                    }
+                }
+            }
+            [void]$parsedRows.Add($obj)
+        }
+        $reader.Dispose()
+        $reader = $null
+
+        $pairedToolIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($tid in $seenToolUseIds) {
+            if ($seenToolResultIds.Contains($tid)) { [void]$pairedToolIds.Add($tid) }
+        }
+        $toolIdMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+        $uuidMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        $writer = New-Object System.IO.StreamWriter($destPath, $false, $utf8NoBom)
+        $keptOrigUuids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $lastKeptMappedUuid = ''
+        foreach ($obj in $parsedRows) {
+            $recType = [string](Get-SafeProp $obj @('type') '')
+            if ($recType -eq 'user' -or $recType -eq 'assistant') {
+                $forkMsg = Get-SafeProp $obj @('message') $null
+                if ($null -ne $forkMsg) {
+                    $msgContent = Get-SafeProp $forkMsg @('content') $null
+                    if ($null -ne $msgContent -and ($msgContent -isnot [string])) {
+                        $filtered = New-Object System.Collections.ArrayList
+                        foreach ($blk in @($msgContent)) {
+                            if ($null -eq $blk) { continue }
+                            $bType = [string](Get-SafeProp $blk @('type') '')
+                            if ($bType -eq 'thinking' -or $bType -eq 'redacted_thinking') { continue }
+                            if ($bType -eq 'tool_use' -or $bType -eq 'server_tool_use') {
+                                $tid = ([string](Get-SafeProp $blk @('id') '')).Trim()
+                                if ($tid -and (-not $pairedToolIds.Contains($tid))) { continue }
+                            } elseif ($bType -eq 'tool_result') {
+                                $tuid = ([string](Get-SafeProp $blk @('tool_use_id', 'toolUseId') '')).Trim()
+                                if ($tuid -and (-not $pairedToolIds.Contains($tuid))) { continue }
+                            }
+                            [void]$filtered.Add($blk)
+                        }
+                        if ($filtered.Count -eq 0) {
+                            # Drop message whose content was solely thinking or unpaired tool blocks to prevent HTTP 400.
+                            continue
+                        }
+                        $forkMsg.content = @($filtered.ToArray())
+                    }
+                }
+            }
+            $origUuid = [string](Get-SafeProp $obj @('uuid') '')
+            $origParent = [string](Get-SafeProp $obj @('parentUuid') '')
+            $parentWasKept = [bool]($origParent -and $keptOrigUuids.Contains($origParent))
+            $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $Aliases -ToolIdMap $toolIdMap -UuidMap $uuidMap
             if ($null -ne $clean.PSObject.Properties['sessionId']) { $clean.sessionId = $newId }
+            if ($origParent -and ($null -ne $clean.PSObject.Properties['parentUuid'])) {
+                if (-not $parentWasKept) {
+                    $clean.parentUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
+                }
+            }
+            if ($origUuid) { [void]$keptOrigUuids.Add($origUuid) }
+            $mappedUuid = [string](Get-SafeProp $clean @('uuid') '')
+            if ($mappedUuid) { $lastKeptMappedUuid = $mappedUuid }
             $outLine = ($clean | ConvertTo-Json -Depth 64 -Compress)
             $writer.Write($outLine + "`n")
             if ($recType -eq 'user' -or $recType -eq 'assistant') { $kept++ }
@@ -4112,6 +4434,36 @@ function Test-StatusProactiveEligible {
         return (($null -ne $StatusResp.rankedAutoTargets) -and (@($StatusResp.rankedAutoTargets).Count -gt 0))
     }
     return (-not [bool]$RequireExplicitTargets)
+}
+
+function Set-ThresholdArmedDeferForcedStop {
+    param(
+        [string]$ThresholdArmedPath,
+        [bool]$Defer
+    )
+    if (-not $ThresholdArmedPath -or -not (Test-Path -LiteralPath $ThresholdArmedPath -PathType Leaf)) {
+        return
+    }
+    try {
+        $raw = Get-Content -LiteralPath $ThresholdArmedPath -Raw -Encoding UTF8 -ErrorAction Stop
+        if (-not $raw -or -not $raw.Trim()) { return }
+        $obj = $raw | ConvertFrom-Json
+        if ($null -eq $obj) { return }
+        $curDefer = [bool](Get-SafeProp $obj @('defer_forced_stop') $false)
+        if ($curDefer -eq $Defer) { return }
+        $updated = [ordered]@{
+            armed             = [bool](Get-SafeProp $obj @('armed') $true)
+            threshold_pct     = [int](Get-SafeProp $obj @('threshold_pct') 98)
+            hard_cap_pct      = [int](Get-SafeProp $obj @('hard_cap_pct') 99)
+            used_5h           = Get-SafeProp $obj @('used_5h') $null
+            used_7d           = Get-SafeProp $obj @('used_7d') $null
+            standby_name      = [string](Get-SafeProp $obj @('standby_name') 'next')
+            trigger_kind      = [string](Get-SafeProp $obj @('trigger_kind') '')
+            defer_forced_stop = [bool]$Defer
+            ts_ms             = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }
+        Write-RelayAtomicJsonFile -Path $ThresholdArmedPath -Obj $updated
+    } catch {}
 }
 
 function Clear-ProactiveRelayStateFiles {
@@ -4181,6 +4533,8 @@ function Invoke-ClaudeRelayChild {
         [string]$StandbyLabel = 'next',
         [string]$VerifiedIneligibleLedgerStamp = ''
     )
+    $script:RelayProcSnapCache = $null
+    $script:RelayProcSnapCacheAtUtc = [DateTime]::MinValue
     $scrubRelayEnvKeys = @(
         'ANTHROPIC_API_KEY',
         'ANTHROPIC_AUTH_TOKEN',
@@ -4298,6 +4652,7 @@ function Invoke-ClaudeRelayChild {
         $bgChoiceGraceUntilUtc = [DateTime]::MinValue
         $cookedWaitLogged = $false
         $sentExitCommand = $false
+        $exitCommandSentAtUtc = [DateTime]::MinValue
         $lastInjectUtc = [DateTime]::MinValue
         $timedOutLogged = $false
         $lastTimeoutPollUtc = [DateTime]::MinValue
@@ -4583,7 +4938,10 @@ function Invoke-ClaudeRelayChild {
                                     $turnEndBgSawMeta = $false
                                 }
                                 $skipCleanBg = $turnEnd.HasBg -or $unfinishedSubMeta -or $hasExtWorker
-                                if (-not $skipCleanBg) {
+                                if ($skipCleanBg) {
+                                    Set-ThresholdArmedDeferForcedStop -ThresholdArmedPath $ThresholdArmedPath -Defer $true
+                                } else {
+                                    Set-ThresholdArmedDeferForcedStop -ThresholdArmedPath $ThresholdArmedPath -Defer $false
                                     $stTurn = $null
                                     if (-not $ledgerCheckedForTurn) {
                                         try {
@@ -4665,6 +5023,7 @@ function Invoke-ClaudeRelayChild {
 
                             $deferForcedExit = ($hasForcedExtWorker -or $hasForcedInternalBg) -and (-not $hitHardCap)
                             if ($deferForcedExit) {
+                                Set-ThresholdArmedDeferForcedStop -ThresholdArmedPath $ThresholdArmedPath -Defer $true
                                 if ($externalWaitStartUtc -eq [DateTime]::MinValue) {
                                     $externalWaitStartUtc = [DateTime]::UtcNow
                                 }
@@ -4684,6 +5043,7 @@ function Invoke-ClaudeRelayChild {
                                 }
                             }
                             if (-not $deferForcedExit) {
+                                Set-ThresholdArmedDeferForcedStop -ThresholdArmedPath $ThresholdArmedPath -Defer $false
                                 $externalWaitStartUtc = [DateTime]::MinValue
                                 $waitingExternalLogged = $false
                                 $stForced = $null
@@ -4719,6 +5079,14 @@ function Invoke-ClaudeRelayChild {
                 if ($bgChoiceGraceUntilUtc -gt [DateTime]::UtcNow) {
                     continue
                 }
+                if ($sentExitCommand -and $sentBgChoice -and ($injectAttempts -lt 6)) {
+                    $sinceExitMs = if ($exitCommandSentAtUtc -eq [DateTime]::MinValue) { 999999.0 } else { ([DateTime]::UtcNow - $exitCommandSentAtUtc).TotalMilliseconds }
+                    $retryAfterExitMs = if ($hasBackgroundWork) { 5500.0 } else { 4500.0 }
+                    if ($sinceExitMs -ge $retryAfterExitMs) {
+                        $sentExitCommand = $false
+                        $sentBgChoice = $false
+                    }
+                }
                 $elapsedMs = if ($lastInjectUtc -eq [DateTime]::MinValue) { 999999.0 } else { ([DateTime]::UtcNow - $lastInjectUtc).TotalMilliseconds }
                 if (-not $hasBackgroundWork) {
                     if (Test-HasLiveChildShellOrWork -ChildPid $childPid -JsonlPath $lastKnownJsonl -RunStartUtc $RunStartUtc) {
@@ -4744,6 +5112,7 @@ function Invoke-ClaudeRelayChild {
                         $exitOk = Send-ConsolePhasedExitCommand -SendSecondEscape $sawAutoContinueNotice -ChildProcess $proc
                         if ($exitOk) {
                             $sentExitCommand = $true
+                            $exitCommandSentAtUtc = [DateTime]::UtcNow
                         }
                     }
                 } else {
@@ -4755,15 +5124,20 @@ function Invoke-ClaudeRelayChild {
                     } elseif ($timedOutLogged -and (([DateTime]::UtcNow - $lastTimeoutPollUtc).TotalSeconds -ge 15.0)) {
                         $lastTimeoutPollUtc = [DateTime]::UtcNow
                         if ((-not [Console]::IsInputRedirected) -and ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -ne '1')) {
-                            if ($hasBackgroundWork -and $sentExitCommand) {
+                            if ($hasBackgroundWork -and $sentExitCommand -and ($bgChoiceSentCount -lt 2)) {
                                 if (Send-ConsoleBackgroundChoice) {
                                     $bgChoiceSentCount++
                                     $lastInjectUtc = [DateTime]::UtcNow
                                     $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
                                 }
-                            } elseif (-not $sentExitCommand) {
+                            } else {
+                                $sentExitCommand = $false
+                                $sentBgChoice = $false
                                 $retryOk = Send-ConsolePhasedExitCommand -SendSecondEscape $sawAutoContinueNotice -ChildProcess $proc
-                                if ($retryOk) { $sentExitCommand = $true }
+                                if ($retryOk) {
+                                    $sentExitCommand = $true
+                                    $exitCommandSentAtUtc = [DateTime]::UtcNow
+                                }
                             }
                         }
                     }
@@ -4989,6 +5363,7 @@ function Build-CleanHandoffArgs {
     $stagedBundle = if ($handoffMdCanonical) { Publish-NeutralCheckpointBundle -SourceMdPath $handoffMdCanonical -Literals $Literals } else { $null }
     $handoffMdForNote = if ($null -ne $stagedBundle -and $stagedBundle.StagedMdPath) { [string]$stagedBundle.StagedMdPath } else { '' }
     $stagedDir = if ($null -ne $stagedBundle -and $stagedBundle.StageDir) { [string]$stagedBundle.StageDir } else { '' }
+    $inlineSummary = if ($handoffMdForNote) { Build-InlineCheckpointSummary -StagedMdPath $handoffMdForNote -MaxChars 2400 } else { '' }
     $list = New-Object System.Collections.Generic.List[string]
     if ([bool]$CliSplit.HasPrint) {
         $pFlag = if ($CliSplit.PrintFlag) { [string]$CliSplit.PrintFlag } else { '--print' }
@@ -4996,7 +5371,7 @@ function Build-CleanHandoffArgs {
     }
     foreach ($pArg in @($BasePersistentArgs)) { [void]$list.Add([string]$pArg) }
     foreach ($eArg in @($EphemeralExtraArgs)) { [void]$list.Add([string]$eArg) }
-    $withNote = Add-AppendSystemPromptNote -ArgList $list.ToArray() -Note (Build-RelayHandoffNote -MdPath $handoffMdForNote)
+    $withNote = Add-AppendSystemPromptNote -ArgList $list.ToArray() -Note (Build-RelayHandoffNote -MdPath $handoffMdForNote -InlineSummary $inlineSummary)
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($wnArg in @($withNote)) { [void]$out.Add([string]$wnArg) }
     if ($stagedDir) {
@@ -5337,14 +5712,19 @@ try {
             Write-Host '[Claude-Local Relay] Rate-limited session exited via Ctrl+C; rescuing session via SmartRelay...'
         }
 
-        if ($rateLimited -or $hasBgWork) {
+        $daemonStoppedThisTurn = $false
+        if ($rateLimited -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay) {
             Stop-ClaudeDaemonIfAlive -ClaudeExe $claudeExe -ResolvedProxy $resolvedRelayProxy -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
+            $daemonStoppedThisTurn = $true
         }
 
         $postStatus = Invoke-Orchestrate $claudeLocalExe (Build-StatusRequest $Strategy $ThresholdPct)
         $postShouldRelay = [bool](Get-SafeProp $postStatus @('should_relay_now') $false)
         $postTriggerKind = [string](Get-SafeProp $postStatus @('relay_trigger_kind', 'relayTriggerKind') '')
         $postSpentTrigger = $postShouldRelay -and ($postTriggerKind -in @('threshold_reached', 'awaiting_manual_reset', 'current_spent'))
+        if ((-not $daemonStoppedThisTurn) -and $postSpentTrigger) {
+            Stop-ClaudeDaemonIfAlive -ClaudeExe $claudeExe -ResolvedProxy $resolvedRelayProxy -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
+        }
         $cfgObj = Get-SafeProp $postStatus @('config') $null
         $cfgAutoContinue = [bool](Get-SafeProp $cfgObj @('autoContinueOnRelay') $false)
         $effectiveAutoContinue = if ($AutoContinueSpecified) { $AutoContinue } else { $cfgAutoContinue }

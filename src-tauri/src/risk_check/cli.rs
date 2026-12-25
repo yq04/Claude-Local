@@ -178,8 +178,8 @@ fn normalize_http_proxy_host_port(raw: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// Parity with `src/risk-model.ts::isSafeNoProxyValue`: requires explicit loopback coverage
-/// (`localhost` AND `127.0.0.1`/`127.0.0.0/8`) while blocking `*` and Claude/Datadog bypasses.
+/// Parity with `src/risk-model.ts::isSafeNoProxyValue` and `identities::store::PROTECTED_NO_PROXY_DOMAINS`:
+/// requires explicit loopback coverage (`localhost` AND `127.0.0.1`/`127.0.0.0/8`) while blocking `*` and Claude/Datadog bypasses.
 fn is_safe_no_proxy_value(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -197,66 +197,18 @@ fn is_safe_no_proxy_value(raw: &str) -> bool {
         if token == "*" {
             return false;
         }
-        let (host_part, has_port) = if let Some(rest) = token.strip_prefix('[') {
-            match rest.split_once(']') {
-                Some((h, tail)) => (h, tail.starts_with(':')),
-                None => return false,
-            }
-        } else if token.matches(':').count() >= 2 {
-            (token.as_str(), false)
-        } else {
-            match token.split_once(':') {
-                Some((h, _)) => (h, true),
-                None => (token.as_str(), false),
-            }
-        };
-        let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
-        if clean.is_empty() {
+        let Some((clean, has_port)) =
+            crate::identities::store::parse_no_proxy_host_token(&token)
+        else {
             return false;
-        }
+        };
         if !has_port && clean == "localhost" {
             has_localhost = true;
         } else if !has_port && matches!(clean, "127.0.0.1" | "127.0.0.0/8") {
             has_loopback_ip = true;
         }
-        for protected in [
-            "claude.ai",
-            "anthropic.com",
-            "claude.com",
-            "claudeusercontent.com",
-            "claudemcpclient.com",
-            "claudemcpcontent.com",
-            "claudepages.dev",
-            "claude.site",
-            "claude.app",
-            "claude.dev",
-            "claude.new",
-            "claudestudio.com",
-            "claudeacademy.com",
-            "chatbotclaude.com",
-            "claude-media.com",
-            "servd-anthropic-website.b-cdn.net",
-            "anthropic-com.ghost.io",
-            "anthropic.auth0.com",
-            "anthropic.com.cdn.cloudflare.net",
-            "claude.ai.cdn.cloudflare.net",
-            "claude.com.cdn.cloudflare.net",
-            "ant.dev",
-            "antspace.dev",
-            "anthropic.dev",
-            "anthropic.team",
-            "clau.de",
-            "datadoghq.com",
-            "segment.com",
-            "anthropic-api.com",
-            "a-cdn.claude.ai",
-        ] {
-            if clean == protected
-                || clean.ends_with(&format!(".{protected}"))
-                || protected.ends_with(&format!(".{clean}"))
-            {
-                return false;
-            }
+        if crate::identities::store::is_protected_no_proxy_host(clean) {
+            return false;
         }
     }
     has_entry && has_localhost && has_loopback_ip

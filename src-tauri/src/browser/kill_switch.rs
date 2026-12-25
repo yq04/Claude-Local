@@ -473,8 +473,10 @@ pub(crate) fn ensure_launch_route_healthy_when_triggered(
         if Some(origin.as_str()) != slot {
             let route = recovery_route(app, &origin, alert)?;
             let proxy = route.route.effective_proxy.clone();
-            let exit = super::config::block_on_exit_probe(async move { super::network::probe(&proxy).await })
-                .and_then(Result::ok);
+            let exit = super::config::block_on_exit_probe(async move {
+                super::network::probe_fresh(&proxy).await
+            })
+            .and_then(Result::ok);
             if !recovery_exit_is_healthy(alert, &route, exit.as_ref()) {
                 return Err("断线保护处于全局告警状态，触发槽位出口复核未通过。".into());
             }
@@ -490,7 +492,7 @@ pub(crate) fn ensure_launch_route_healthy_when_triggered(
         effective_config.acknowledged_purity_ip = None;
     }
     let exit_probe = super::config::block_on_exit_probe(async move {
-        super::network::probe(&probe_proxy).await
+        super::network::probe_fresh(&probe_proxy).await
     })
     .and_then(Result::ok);
     evaluate_triggered_launch_route(
@@ -1919,7 +1921,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                             let key = route2.effective_proxy.trim().to_string();
                             if !rehosting_cache.contains_key(&key) {
                                 rehosting_cache
-                                    .insert(key.clone(), super::network::probe(&key).await);
+                                    .insert(key.clone(), super::network::probe_fresh(&key).await);
                             }
                             if let Some(Ok(exit2)) = rehosting_cache.get(&key) {
                                 let obs2 = exit2.country.trim().to_ascii_uppercase();
@@ -1961,7 +1963,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                             };
                             let key = route2.effective_proxy.trim().to_string();
                             if !rehosting_cache.contains_key(&key) {
-                                rehosting_cache.insert(key.clone(), super::network::probe(&key).await);
+                                rehosting_cache.insert(key.clone(), super::network::probe_fresh(&key).await);
                             }
                             let Some(Ok(exit2)) = rehosting_cache.get(&key) else {
                                 continue;
@@ -2132,7 +2134,7 @@ fn recovery_alert(
 }
 
 async fn probe_recovery_route(route: &RecoveryRoute) -> Result<super::network::Exit, String> {
-    tokio::time::timeout(Duration::from_secs(8), super::network::probe(&route.route.effective_proxy))
+    tokio::time::timeout(Duration::from_secs(8), super::network::probe_fresh(&route.route.effective_proxy))
         .await
         .map_err(|_| "复核出口超时，请稍后重试。".to_string())?
 }

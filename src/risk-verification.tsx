@@ -224,23 +224,29 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     setProbing(true);
     setProbeError('');
     setProbe(null);
-    setLocal(null);
     setInspectError('');
     try {
-      const before = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
-      if (!current()) return;
       const freshProbe = await invoke<ConsistencyProbeReport>('risk_probe_consistency');
       if (!current()) return;
       const freshLocal = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
       if (!current()) return;
       setLocal(freshLocal);
-      if (!isCurrentRiskProbe(before, freshProbe) || !isCurrentRiskProbe(freshLocal, freshProbe)) {
+      if (!isCurrentRiskProbe(freshLocal, freshProbe)) {
         setProbeError('risk.contextChanged');
         return;
       }
       setProbe(freshProbe);
     } catch (err) {
-      if (current()) setProbeError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (current()) setProbeError(msg);
+      if (msg === 'risk_context_changed' && current()) {
+        try {
+          const updatedLocal = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
+          if (current()) setLocal(updatedLocal);
+        } catch {
+          /* Keep previous snapshot alongside context-changed notice */
+        }
+      }
     } finally {
       if (request.current === id) operationBusy.current = false;
       if (live.current && request.current === id) {

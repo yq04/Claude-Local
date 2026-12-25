@@ -1,5 +1,5 @@
 # [INPUT]: scripts/claude-relay.ps1, scripts/claude-subagent.ps1, and temporary mock claude/claude-local shims.
-# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up & forced_stop via quota_ledger.json watcher), continued-in background session resume, adaptive bounded FileStream-seek oversized-line JSONL tail reading, O(N) PS 5.1/7 anchored redaction, deduplicated subagent classification, verified-native-handoff fast path, Claude Code 2.1.354 3-phase Base64 AST sidecar exclusion, 1200-char progress digest, proxy preflight, worker gating, scoped handoff validation, TUN proxy clearing, and streaming O(1)-memory subagent 429 replay guards.
+# [OUTPUT]: Encoding/BOM/LF/PS5.1+PS7 AST checks and end-to-end synthetic relay, flag-preservation, Ctrl+C rescue, StopFailure/Stop/PostToolUse sentinels (2-stage proactive threshold wrap-up, defer_forced_stop silent deferral & forced_stop via quota_ledger.json watcher), continued-in background session resume, adaptive bounded FileStream-seek oversized-line JSONL tail reading, O(N) PS 5.1/7 anchored redaction, deduplicated subagent classification, stale/429/main-resolved subagent meta filtering, turn_duration aborted tool_use clearing, /exit retry deadlock reset, verified-native-handoff fast path, <=2400-char inline checkpoint digest, v2.1.358-hardened fork_resume ID remapping & unpaired tool repair, Claude Code 2.1.354 3-phase Base64 AST sidecar exclusion, 1200-char progress digest, proxy preflight, worker gating, scoped handoff validation, TUN proxy clearing, and streaming O(1)-memory subagent 429 replay guards.
 # [POS]: Offline orchestrator script tests; never runs real claude.exe, modifies %APPDATA%, or stops live processes.
 # [PROTOCOL]: Update scripts/CLAUDE.md when adding or altering orchestrator wrapper flags or protocol fields.
 """Synthetic end-to-end tests for claude-relay.ps1 and claude-subagent.ps1."""
@@ -2358,7 +2358,8 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 "external report ready",
             )
             self.assertFalse((handoff_md.parent / "subagent-outputs" / "sub-02.md").exists())
-            self.assertLessEqual(len(note), 1200)
+            self.assertIn("Inline checkpoint digest", note)
+            self.assertLessEqual(len(note), 3600)
 
     def test_subagent_resume_slot_discovery_readonly_tools_and_distilled_cross_slot_handoff(self):
         ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
@@ -6023,6 +6024,325 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                 self.assertNotIn("--resume", argv_pre)
                 self.assertNotIn("old-acct-a-uuid", argv_pre)
                 self.assertNotIn("--fork-session", argv_pre)
+
+    def test_relay_wmi_snapshot_cache_and_clean_threshold_daemon_stop(self):
+        shells = [s for s in [shutil.which("pwsh"), shutil.which("powershell.exe")] if s]
+        self.assertTrue(shells)
+        relay_src = RELAY_PS1.read_text(encoding="utf-8-sig")
+        self.assertIn("if ($rateLimited -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay)", relay_src)
+        self.assertIn("if ((-not $daemonStoppedThisTurn) -and $postSpentTrigger)", relay_src)
+        self.assertIn("Get-Win32ProcessSnapshot -ForceRefresh", relay_src)
+        self.assertIn("if ($killedResidual)", relay_src)
+        self.assertGreaterEqual(relay_src.count("$script:RelayProcSnapCache = $null"), 3)
+
+        fn_start = relay_src.index("$script:RelayProcSnapCache = $null")
+        fn_end = relay_src.index("function Get-DescendantProcessInfo")
+        cache_check = "\n".join([
+            relay_src[fn_start:fn_end],
+            "$script:CimHits = 0",
+            "function Get-CimInstance {",
+            "    param([string]$ClassName, [string]$ErrorAction)",
+            "    $script:CimHits++",
+            "    return @([pscustomobject]@{ ProcessId = 100 + $script:CimHits; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = 'claude' })",
+            "}",
+            "$env:CLAUDE_RELAY_TEST_FAST = '0'",
+            "$a = Get-Win32ProcessSnapshot",
+            "$b = Get-Win32ProcessSnapshot",
+            "if ($script:CimHits -ne 1) { throw \"expected 1 CIM hit with 1000ms cache, got $($script:CimHits)\" }",
+            "$c = Get-Win32ProcessSnapshot -ForceRefresh",
+            "if ($script:CimHits -ne 2) { throw \"expected 2 CIM hits after -ForceRefresh, got $($script:CimHits)\" }",
+            "$env:CLAUDE_RELAY_TEST_FAST = '1'",
+            "$d = Get-Win32ProcessSnapshot",
+            "if ($script:CimHits -ne 3) { throw \"expected 3 CIM hits when TEST_FAST=1, got $($script:CimHits)\" }",
+            'Write-Output "WMI_CACHE_OK"',
+        ])
+        for sh in shells:
+            res = subprocess.run([sh, "-NoProfile", "-Command", cache_check], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(res.returncode, 0, f"{sh}: {res.stderr}\n{res.stdout}")
+            self.assertIn("WMI_CACHE_OK", res.stdout)
+
+    def test_cross_end_30_domain_no_proxy_parity(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        ps_src = RELAY_PS1.read_text(encoding="utf-8-sig")
+        rust_src = (repo_root / "src-tauri" / "src" / "identities" / "store.rs").read_text(encoding="utf-8")
+        ts_src = (repo_root / "src" / "risk-clash-template.ts").read_text(encoding="utf-8")
+
+        ps_block = re.search(r"\$script:RelayProtectedNoProxyDomains\s*=\s*@\((.*?)\)", ps_src, re.S)
+        self.assertIsNotNone(ps_block)
+        ps_domains = re.findall(r"'([^']+)'", ps_block.group(1))
+
+        rust_block = re.search(
+            r"pub\(crate\)\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+            rust_src,
+            re.S,
+        )
+        self.assertIsNotNone(rust_block)
+        rust_domains = re.findall(r'"([^"]+)"', rust_block.group(1))
+
+        ts_core_block = re.search(r"export\s+const\s+ANTHROPIC_CORE_DOMAINS\s*=\s*\[(.*?)\]\s*as\s+const;", ts_src, re.S)
+        ts_np_block = re.search(r"export\s+const\s+PROTECTED_NO_PROXY_DOMAINS\s*=\s*\[(.*?)\]\s*as\s+const;", ts_src, re.S)
+        self.assertIsNotNone(ts_core_block)
+        self.assertIsNotNone(ts_np_block)
+        ts_core = re.findall(r"'([^']+)'", ts_core_block.group(1))
+        ts_extra = re.findall(r"'([^']+)'", ts_np_block.group(1))
+        ts_domains = (ts_core if "...ANTHROPIC_CORE_DOMAINS" in ts_np_block.group(1) else []) + ts_extra
+
+        self.assertEqual(len(ps_domains), 30)
+        self.assertEqual(len(rust_domains), 30)
+        self.assertEqual(len(ts_domains), 30)
+        self.assertEqual(len(set(ps_domains)), 30)
+        self.assertEqual(set(ps_domains), set(rust_domains))
+        self.assertEqual(set(ps_domains), set(ts_domains))
+
+    def test_v0417_relay_exit_retry_stale_subagent_turn_duration_defer_hook_inline_and_fork_hardening(self):
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        self.assertTrue(shells, "Need pwsh or powershell.exe")
+        relay_text = RELAY_PS1.read_text(encoding="utf-8-sig")
+
+        # 1. Verify /exit retry deadlock fix is present in Invoke-ClaudeRelayChild
+        live_body = relay_text.split("function Invoke-ClaudeRelayChild", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("$exitCommandSentAtUtc", live_body)
+        self.assertIn("if ($sentExitCommand -and $sentBgChoice -and ($injectAttempts -lt 6))", live_body)
+        self.assertIn("$sentExitCommand = $false", live_body)
+        self.assertIn("Set-ThresholdArmedDeferForcedStop", live_body)
+
+        # Extract helper functions from claude-relay.ps1 for direct dual-engine unit checks
+        def extract_fn(name: str) -> str:
+            lines = relay_text.splitlines()
+            start = next(i for i, ln in enumerate(lines) if ln.startswith(f"function {name}"))
+            end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+            return "\n".join(lines[start:end + 1])
+
+        def extract_const(prefix: str) -> str:
+            lines = relay_text.splitlines()
+            start = next(i for i, ln in enumerate(lines) if ln.startswith(prefix))
+            if "@(" in lines[start] and ")" not in lines[start]:
+                end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == ")")
+                return "\n".join(lines[start:end + 1])
+            return lines[start]
+
+        harness_prelude = "\n\n".join([
+            extract_const("$script:RelayRatePattern"),
+            extract_const("$script:RelayNonResponseRecordTypes"),
+            extract_const("$script:RelayPartialSkipTypePattern"),
+            extract_const("$script:RelayPartialErrorMarkerPattern"),
+            extract_fn("Get-SafeProp"),
+            extract_fn("Get-EntryText"),
+            extract_fn("Test-EntryHasMeaningfulContent"),
+            extract_fn("Read-JsonlTailLines"),
+            extract_fn("Get-JsonlEntryErrorState"),
+            extract_fn("Test-PartialJsonLineHasRateLimit"),
+            extract_fn("Test-SingleJsonlRateLimited"),
+            extract_fn("Test-TranscriptHasPendingToolUse"),
+            extract_fn("Get-SubagentsDirForTranscript"),
+            extract_fn("Get-ResolvedMainToolResultIds"),
+            extract_fn("Test-HasUnfinishedSubagentMeta"),
+            extract_fn("Remove-RelayAndChineseSwitchMarkers"),
+            extract_fn("Remove-HandoffAliasLiterals"),
+            extract_fn("Remove-ForkVisibleSensitiveText"),
+            extract_fn("Build-InlineCheckpointSummary"),
+            extract_fn("Build-RelayHandoffNote"),
+            extract_fn("Get-RemappedForkToolId"),
+            extract_fn("Get-RemappedForkUuid"),
+            extract_fn("Remove-TranscriptForkMarkers"),
+            extract_fn("New-ScrubbedForkTranscript"),
+        ])
+
+        with tempfile.TemporaryDirectory(prefix="cl-v0417-hardening-") as tmp:
+            root = Path(tmp)
+
+            # 2. Test-TranscriptHasPendingToolUse clears aborted tool_use after system/turn_duration
+            t_aborted = root / "aborted.jsonl"
+            t_aborted.write_text("\n".join([
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01ABORT1", "name": "Bash", "input": {}}]}}),
+                json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 500}),
+            ]) + "\n", encoding="utf-8")
+
+            t_live_after = root / "live_after.jsonl"
+            t_live_after.write_text("\n".join([
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01OLD", "name": "Bash", "input": {}}]}}),
+                json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 500}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01ACTIVE", "name": "Bash", "input": {}}]}}),
+            ]) + "\n", encoding="utf-8")
+
+            # 3. Test-HasUnfinishedSubagentMeta: stale / 429 / resolved toolUseId -> False; truly live -> True
+            main_t = root / "sess-main.jsonl"
+            main_t.write_text("\n".join([
+                json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01SUBDONE", "content": "done"}]}}),
+            ]) + "\n", encoding="utf-8")
+            sub_dir = root / "sess-main" / "subagents"
+            sub_dir.mkdir(parents=True)
+            # Case A: resolved via toolUseId in main transcript
+            (sub_dir / "agent-resolved.meta.json").write_text(json.dumps({"agentType": "general-purpose", "toolUseId": "toolu_01SUBDONE"}), encoding="utf-8")
+            # Case B: companion jsonl ended in 429
+            (sub_dir / "agent-rl.meta.json").write_text(json.dumps({"agentType": "general-purpose"}), encoding="utf-8")
+            (sub_dir / "agent-rl.jsonl").write_text(json.dumps({"type": "assistant", "isApiErrorMessage": True, "apiErrorStatus": 429, "error": "rate_limit", "message": {"content": "rate limit"}}) + "\n", encoding="utf-8")
+            # Case C: stale beyond 600s
+            stale_meta = sub_dir / "agent-stale.meta.json"
+            stale_jsonl = sub_dir / "agent-stale.jsonl"
+            stale_meta.write_text(json.dumps({"agentType": "general-purpose"}), encoding="utf-8")
+            stale_jsonl.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "old"}}) + "\n", encoding="utf-8")
+            old_ts = time.time() - 3600
+            os.utime(stale_meta, (old_ts, old_ts))
+            os.utime(stale_jsonl, (old_ts, old_ts))
+
+            # Separate dir for truly live subagent
+            live_t = root / "sess-live.jsonl"
+            live_t.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8")
+            live_sub = root / "sess-live" / "subagents"
+            live_sub.mkdir(parents=True)
+            (live_sub / "agent-running.meta.json").write_text(json.dumps({"agentType": "Explore", "toolUseId": "toolu_01STILLRUN"}), encoding="utf-8")
+
+            # 4. Inline checkpoint summary from staged neutral checkpoint.md
+            staged_dir = root / "ws-ctx-112233445566"
+            staged_dir.mkdir()
+            staged_md = staged_dir / "checkpoint.md"
+            staged_md.write_text(
+                "# Local Workspace Checkpoint\n\n"
+                "- CreatedAtSec: `1798100000`\n"
+                "- SessionsCaptured: `1`\n\n"
+                "## Continuation Guidelines\n\n"
+                "- NEVER call Agent(resume:)\n\n"
+                "## Recent Sessions\n\n"
+                "### session-01\n"
+                "- Goal: Optimize relay handoff <angle>\n"
+                "- LatestRequest: Keep context inline\n"
+                "- LastProgress: Patched relay loop and verified tests\n"
+                "- TouchedFiles: scripts/claude-relay.ps1\n",
+                encoding="utf-8",
+            )
+
+            # 5. Hardened fork_resume transcript (2.1.358 markers, msg_/req_/toolu_ remap, unpaired tool repair, parentUuid re-anchor)
+            fork_src = root / "orig-fork.jsonl"
+            fork_rows = [
+                {"type": "session-owner", "accountUuid": "acct-A", "organizationUuid": "org-A"},
+                {"type": "isolation-latch", "organizationUuid": "org-A"},
+                {"type": "history-suppression", "reason": "cross_org"},
+                {"type": "atis-latch", "value": True},
+                {"type": "api-request", "requestId": "req_01DROPME"},
+                {"type": "api-request-blob", "blob": "SECRET_BLOB"},
+                {"type": "cost-state", "cost": 1.23},
+                {"type": "attachment", "attachment": {"type": "credential_org", "organizationUuid": "org-A"}},
+                {"type": "attachment", "attachment": {"type": "hook_stopped_continuation", "message": "Local checkpoint: pausing"}},
+                {"type": "user", "uuid": "11111111-1111-4111-8111-111111111111", "parentUuid": None, "sessionId": "orig-fork", "message": {"role": "user", "content": "Run build"}},
+                # Thinking-only intermediate row that gets dropped -> next row's parentUuid must re-anchor!
+                {"type": "assistant", "uuid": "22222222-2222-4222-8222-222222222222", "parentUuid": "11111111-1111-4111-8111-111111111111", "sessionId": "orig-fork", "requestId": "req_01THINK", "message": {"id": "msg_01THINK", "role": "assistant", "content": [{"type": "thinking", "thinking": "hidden", "signature": "SIG1"}]}},
+                # Paired tool_use + unpaired trailing tool_use in same assistant turn
+                {"type": "assistant", "uuid": "33333333-3333-4333-8333-333333333333", "parentUuid": "22222222-2222-4222-8222-222222222222", "sessionId": "orig-fork", "requestId": "req_01ASSIST", "message": {"id": "msg_01ASSIST", "role": "assistant", "content": [
+                    {"type": "text", "text": "Running check"},
+                    {"type": "tool_use", "id": "toolu_01PAIREDOLD", "name": "Read", "input": {"file_path": "README.md"}},
+                    {"type": "tool_use", "id": "toolu_01UNPAIREDOLD", "name": "Bash", "input": {"command": "echo hi"}},
+                ]}},
+                # Paired tool_result + orphan tool_result
+                {"type": "user", "uuid": "44444444-4444-4444-8444-444444444444", "parentUuid": "33333333-3333-4333-8333-333333333333", "sessionId": "orig-fork", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01PAIREDOLD", "content": "readme ok"},
+                    {"type": "tool_result", "tool_use_id": "toolu_01ORPHANRES", "content": "orphan"},
+                ]}},
+            ]
+            fork_src.write_text("\n".join(json.dumps(r) for r in fork_rows) + "\n", encoding="utf-8")
+
+            for ps_exe in shells:
+                with self.subTest(shell=Path(ps_exe).name):
+                    out_json = root / f"out-{Path(ps_exe).stem}.json"
+                    driver = root / f"driver-{Path(ps_exe).stem}.ps1"
+                    driver.write_text(
+                        harness_prelude + "\n\n"
+                        + f"$pAborted = Test-TranscriptHasPendingToolUse -JsonlPath '{t_aborted}'\n"
+                        + f"$pLive = Test-TranscriptHasPendingToolUse -JsonlPath '{t_live_after}'\n"
+                        + f"$runStart = [DateTime]::UtcNow.AddHours(-5)\n"
+                        + f"$uMain = Test-HasUnfinishedSubagentMeta -JsonlPath '{main_t}' -RunStartUtc $runStart -ExternalOnly $false\n"
+                        + f"$uLive = Test-HasUnfinishedSubagentMeta -JsonlPath '{live_t}' -RunStartUtc $runStart -ExternalOnly $false\n"
+                        + f"$inline = Build-InlineCheckpointSummary -StagedMdPath '{staged_md}' -MaxChars 2400\n"
+                        + f"$note = Build-RelayHandoffNote -MdPath '{staged_md}' -InlineSummary $inline\n"
+                        + f"$fk = New-ScrubbedForkTranscript -SourceJsonl '{fork_src}' -Aliases @('AcctA')\n"
+                        + "$fkText = if ($null -ne $fk) { [System.IO.File]::ReadAllText($fk.Path, [System.Text.Encoding]::UTF8) } else { '' }\n"
+                        + "if ($null -ne $fk -and (Test-Path -LiteralPath $fk.Path)) { Remove-Item -LiteralPath $fk.Path -Force }\n"
+                        + "@{ pAborted=[bool]$pAborted; pLive=[bool]$pLive; uMain=[bool]$uMain; uLive=[bool]$uLive; inline=[string]$inline; note=[string]$note; fkSid=[string]$(if ($fk) {$fk.SessionId} else {''}); fkText=[string]$fkText } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '" + str(out_json) + "' -Encoding UTF8\n",
+                        encoding="utf-8-sig",
+                    )
+                    res = subprocess.run([ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(driver)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(res.returncode, 0, f"{ps_exe}: {res.stderr}\n{res.stdout}")
+                    got = json.loads(out_json.read_text(encoding="utf-8-sig"))
+                    self.assertFalse(got["pAborted"], "aborted tool_use before turn_duration must not deadlock")
+                    self.assertTrue(got["pLive"], "active tool_use after turn_duration must still be pending")
+                    self.assertFalse(got["uMain"], "stale, 429, and main-resolved subagent metas must not block relay")
+                    self.assertTrue(got["uLive"], "fresh live subagent meta must still be respected")
+
+                    self.assertIn("Optimize relay handoff angle", got["inline"])
+                    self.assertIn("Keep context inline", got["inline"])
+                    self.assertNotIn("<", got["inline"])
+                    self.assertNotIn(">", got["inline"])
+                    self.assertIn("Inline checkpoint digest", got["note"])
+                    self.assertIn("Patched relay loop and verified tests", got["note"])
+
+                    fk_text = got["fkText"]
+                    self.assertTrue(fk_text.strip())
+                    for forbidden in (
+                        "session-owner", "isolation-latch", "history-suppression", "atis-latch",
+                        "api-request", "SECRET_BLOB", "cost-state", "credential_org", "hook_stopped_continuation",
+                        "req_01DROPME", "req_01THINK", "req_01ASSIST", "msg_01THINK", "msg_01ASSIST",
+                        "toolu_01PAIREDOLD", "toolu_01UNPAIREDOLD", "toolu_01ORPHANRES",
+                        "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+                        "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444",
+                    ):
+                        self.assertNotIn(forbidden, fk_text, f"fork_resume leaked {forbidden!r}:\n{fk_text}")
+
+                    fk_rows = [json.loads(ln) for ln in fk_text.splitlines() if ln.strip()]
+                    self.assertEqual(len(fk_rows), 3, f"expected 3 kept turns (user, assistant, tool_result user): {fk_rows}")
+                    u1, a1, u2 = fk_rows
+                    self.assertEqual(a1["parentUuid"], u1["uuid"], "assistant parentUuid must re-anchor across dropped thinking row")
+                    self.assertEqual(u2["parentUuid"], a1["uuid"])
+                    self.assertIsInstance(a1["message"]["content"], list)
+                    self.assertIsInstance(u2["message"]["content"], list, "single-item tool_result content must remain a JSON array")
+                    tu_blocks = [b for b in a1["message"]["content"] if b.get("type") == "tool_use"]
+                    tr_blocks = [b for b in u2["message"]["content"] if b.get("type") == "tool_result"]
+                    self.assertEqual(len(tu_blocks), 1)
+                    self.assertEqual(len(tr_blocks), 1)
+                    self.assertTrue(tu_blocks[0]["id"].startswith("toolu_01"))
+                    self.assertEqual(tu_blocks[0]["id"], tr_blocks[0]["tool_use_id"], "remapped tool_use.id and tool_result.tool_use_id must match")
+
+            # 6. Verify sentinel_hook.py (and ps1 fallback) defer_forced_stop & background_tasks anti-spam behavior
+            # Extract embedded python hook code
+            py_match = re.search(r"\$pyCode = @'\r?\n(.*?)\r?\n'@", relay_text, re.S)
+            self.assertIsNotNone(py_match)
+            hook_py = root / "sentinel_hook.py"
+            hook_py.write_text(py_match.group(1), encoding="utf-8")
+            trig_p = root / "trig.json"
+            te_p = root / "te.json"
+            pro_p = root / "pro.json"
+            arm_p = root / "arm.json"
+            pro_p.write_text(json.dumps({"stage": "wrapping_up", "post_notice_tools": 1, "max_wrapup_tools": 2}), encoding="utf-8")
+            arm_p.write_text(json.dumps({"armed": True, "threshold_pct": 95, "hard_cap_pct": 97, "used_5h": 95, "defer_forced_stop": True}), encoding="utf-8")
+            # Under hard_cap with defer_forced_stop=True -> silent exit 0, no continue:false spam!
+            r_def = subprocess.run(
+                [sys.executable, "-E", "-s", str(hook_py), str(trig_p), str(te_p), str(pro_p), str(arm_p), "PostToolUse"],
+                input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "s1"}),
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(r_def.returncode, 0, r_def.stderr)
+            self.assertEqual(r_def.stdout.strip(), "", f"expected silent defer, got: {r_def.stdout}")
+
+            # Under hard_cap with defer_forced_stop=False but background_tasks non-empty -> silent exit 0!
+            arm_p.write_text(json.dumps({"armed": True, "threshold_pct": 95, "hard_cap_pct": 97, "used_5h": 95, "defer_forced_stop": False}), encoding="utf-8")
+            r_bg_in = subprocess.run(
+                [sys.executable, "-E", "-s", str(hook_py), str(trig_p), str(te_p), str(pro_p), str(arm_p), "PostToolUse"],
+                input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "s1", "background_tasks": [{"id": "bg1"}]}),
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(r_bg_in.returncode, 0, r_bg_in.stderr)
+            self.assertEqual(r_bg_in.stdout.strip(), "", f"expected silent defer with live background_tasks, got: {r_bg_in.stdout}")
+
+            # At hard_cap_pct (97 >= 97) -> emergency forced_stop STILL fires even with defer_forced_stop=True!
+            arm_p.write_text(json.dumps({"armed": True, "threshold_pct": 95, "hard_cap_pct": 97, "used_5h": 97, "defer_forced_stop": True}), encoding="utf-8")
+            r_hc = subprocess.run(
+                [sys.executable, "-E", "-s", str(hook_py), str(trig_p), str(te_p), str(pro_p), str(arm_p), "PostToolUse"],
+                input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "s1", "background_tasks": [{"id": "bg1"}]}),
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(r_hc.returncode, 0, r_hc.stderr)
+            hc_out = json.loads(r_hc.stdout.strip())
+            self.assertIs(hc_out["continue"], False)
+            self.assertIn("Local checkpoint:", hc_out["stopReason"])
 
 
 if __name__ == "__main__":

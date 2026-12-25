@@ -1,5 +1,5 @@
 // [INPUT]: Optional relay workspace/session scope; 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
-// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft、自适应 256KiB->4MiB 尾部有界窗口防超长单行截断与至多 1200 字符会话进度摘要、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
+// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft、自适应 256KiB->4MiB 尾部有界窗口防超长单行截断、提取首条目标/最新用户指令/多步前序进展/至多 1200 字符最终进度摘要与最多 20 项改动文件并过滤 v2.1.358 闩锁元记录、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
 // [POS]: 身份切换后的跨账号断点续接与防封隔离防火墙；绝不写入 ~/.claude/settings.json 或 ~/.claude/projects/*.jsonl。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{codec, private, profile};
@@ -75,6 +75,8 @@ pub(crate) struct HandoffDraftItem {
 pub(crate) struct HandoffSessionBrief {
     pub label: String,
     pub goal: String,
+    pub latest_request: Option<String>,
+    pub prior_progress: Vec<String>,
     pub last_progress: String,
     pub touched_files: Vec<String>,
     #[cfg(test)]
@@ -1103,7 +1105,7 @@ fn collect_relative_path_candidate(raw: &str, home: &Path, out: &mut Vec<String>
     } else {
         trimmed.replace('\\', "/")
     };
-    if !normalized.is_empty() && !out.contains(&normalized) && out.len() < 12 {
+    if !normalized.is_empty() && !out.contains(&normalized) && out.len() < 20 {
         out.push(normalized);
     }
 }
@@ -1402,6 +1404,8 @@ fn collect_live_secrets_from_claude_json(home: &Path, ctx: &mut ScrubContext) {
 
 struct JsonlInspection {
     first_user: String,
+    latest_user: String,
+    prior_progress: Vec<String>,
     last_progress: String,
     touched_files: Vec<String>,
     effective_rl: bool,
@@ -1414,6 +1418,8 @@ fn inspect_jsonl_lines(
     ctx: &mut ScrubContext,
 ) -> JsonlInspection {
     let mut first_user = String::new();
+    let mut latest_user = String::new();
+    let mut recent_assistants: Vec<String> = Vec::new();
     let mut last_assistant = String::new();
     let mut last_progress = String::new();
     let mut touched_files = Vec::new();
@@ -1447,8 +1453,12 @@ fn inspect_jsonl_lines(
             "api-request"
                 | "api-request-shape"
                 | "api-request-blob"
+                | "api-request-route"
                 | "bridge-session"
                 | "session-owner"
+                | "isolation-latch"
+                | "history-suppression"
+                | "atis-latch"
         ) {
             continue;
         }
@@ -1459,12 +1469,13 @@ fn inspect_jsonl_lines(
                     || trimmed_lower.starts_with("<command-name")
                     || trimmed_lower.starts_with("<command-message")
                     || trimmed_lower.starts_with("<local-command")
+                    || trimmed_lower.starts_with("<task-notification")
                     || trimmed_lower.starts_with("<ide_");
-                if first_user.is_empty()
-                    && !is_internal_tag
-                    && !txt.contains("The user's email address is ")
-                {
-                    first_user = txt;
+                if !is_internal_tag && !txt.contains("The user's email address is ") {
+                    if first_user.is_empty() {
+                        first_user = txt.clone();
+                    }
+                    latest_user = txt;
                 }
             }
             continue;
@@ -1494,6 +1505,12 @@ fn inspect_jsonl_lines(
             }
             if !is_rl && !is_api_err {
                 if let Some(txt) = extract_visible_text_from_message(&val) {
+                    if recent_assistants.last().map(String::as_str) != Some(txt.as_str()) {
+                        recent_assistants.push(txt.clone());
+                        if recent_assistants.len() > 3 {
+                            recent_assistants.remove(0);
+                        }
+                    }
                     last_assistant = txt.clone();
                     last_progress = txt;
                     if saw_rate_limit {
@@ -1507,7 +1524,14 @@ fn inspect_jsonl_lines(
         } else if kind == "result" && !is_rl && !is_api_err {
             if let Some(txt) = val.get("result").and_then(Value::as_str) {
                 if !txt.trim().is_empty() {
-                    last_assistant = txt.trim().to_string();
+                    let clean_res = txt.trim().to_string();
+                    if recent_assistants.last().map(String::as_str) != Some(clean_res.as_str()) {
+                        recent_assistants.push(clean_res.clone());
+                        if recent_assistants.len() > 3 {
+                            recent_assistants.remove(0);
+                        }
+                    }
+                    last_assistant = clean_res;
                     last_progress = last_assistant.clone();
                     if saw_rate_limit {
                         saw_real_assistant_after_rl = true;
@@ -1521,8 +1545,15 @@ fn inspect_jsonl_lines(
     }
     let effective_rl = saw_rate_limit && !saw_real_assistant_after_rl;
     let effective_api_error = saw_api_error && !saw_real_assistant_after_err;
+    let prior_progress = if recent_assistants.len() > 1 {
+        recent_assistants[..recent_assistants.len() - 1].to_vec()
+    } else {
+        Vec::new()
+    };
     JsonlInspection {
         first_user,
+        latest_user,
+        prior_progress,
         last_progress: if !last_assistant.is_empty() {
             last_assistant
         } else {
@@ -1828,11 +1859,26 @@ pub(crate) fn capture_handoff_draft(
         let lines = read_bounded_head_tail(jsonl_path).unwrap_or_default();
         let inspected = inspect_jsonl_lines(&lines, home, &mut ctx);
         let first_user = inspected.first_user;
+        let latest_user = inspected.latest_user;
         let last_progress = inspected.last_progress;
         let touched_files = inspected.touched_files;
         let rate_limited = inspected.effective_rl;
 
-        let goal = scrub_single_line(&first_user, &ctx, 220);
+        let goal = scrub_single_line(&first_user, &ctx, 400);
+        let latest_request = if !latest_user.is_empty() && latest_user != first_user {
+            let clean = scrub_single_line(&latest_user, &ctx, 600);
+            (!clean.is_empty() && clean != goal).then_some(clean)
+        } else {
+            None
+        };
+        let prior_progress: Vec<String> = inspected
+            .prior_progress
+            .iter()
+            .filter_map(|step| {
+                let clean = scrub_single_line(step, &ctx, 500);
+                (!clean.is_empty()).then_some(clean)
+            })
+            .collect();
         let progress = scrub_single_line(&last_progress, &ctx, 1200);
         let mut clean_touched_files = Vec::with_capacity(touched_files.len());
         for tf in &touched_files {
@@ -1848,6 +1894,8 @@ pub(crate) fn capture_handoff_draft(
             } else {
                 goal
             },
+            latest_request,
+            prior_progress,
             last_progress: if progress.is_empty() {
                 "No assistant summary captured".into()
             } else {
@@ -2164,6 +2212,12 @@ pub(crate) fn commit_handoff_draft(
         for sess in &draft.sessions {
             md.push_str(&format!("### {}\n", sess.label));
             md.push_str(&format!("- Goal: {}\n", sess.goal));
+            if let Some(latest_req) = sess.latest_request.as_deref() {
+                md.push_str(&format!("- LatestRequest: {latest_req}\n"));
+            }
+            for (idx, step) in sess.prior_progress.iter().enumerate() {
+                md.push_str(&format!("- PriorStep{}: {step}\n", idx + 1));
+            }
             md.push_str(&format!("- LastProgress: {}\n", sess.last_progress));
             if !sess.touched_files.is_empty() {
                 md.push_str(&format!(
@@ -2221,7 +2275,13 @@ pub(crate) fn commit_handoff_draft(
     );
     if let Some(primary) = draft.sessions.first() {
         if !primary.goal.is_empty() && primary.goal != "Active workspace session" {
-            copy_prompt.push_str(&format!("\n\nGoal: {}", truncate_chars(&primary.goal, 220)));
+            copy_prompt.push_str(&format!("\n\nGoal: {}", truncate_chars(&primary.goal, 400)));
+        }
+        if let Some(latest_req) = primary.latest_request.as_deref() {
+            copy_prompt.push_str(&format!(
+                "\nLatest request: {}",
+                truncate_chars(latest_req, 400)
+            ));
         }
         if !primary.last_progress.is_empty()
             && primary.last_progress != "No assistant summary captured"
@@ -3291,6 +3351,51 @@ mod tests {
                 neutralized.copy_prompt
             );
         }
+    }
+
+    #[test]
+    fn session_brief_captures_latest_request_prior_progress_and_skips_isolation_records() {
+        let fx = TempHandoffFixture::new("rich-brief");
+        let lines = [
+            json!({"type": "isolation-latch", "organizationUuid": "org-iso-secret", "message": {"role": "user", "content": "MUST_SKIP_ISO"}}),
+            json!({"type": "history-suppression", "accountUuid": "acc-iso-secret", "message": {"role": "assistant", "content": "MUST_SKIP_HIST"}}),
+            json!({"type": "user", "message": {"role": "user", "content": "Initial objective: refactor solver core"}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 1 complete: audited solver matrix"}]}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 2 complete: updated boundary assembly"}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": "<task-notification><status>completed</status></task-notification>"}}),
+            json!({"type": "user", "message": {"role": "user", "content": "Follow-up request: also verify Neumann tolerance"}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 3 complete: Neumann tolerance verified"}]}}),
+        ];
+        let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+        fx.write(
+            ".claude/projects/demo/22222222-3333-4444-8555-666666666666.jsonl",
+            body.as_bytes(),
+        );
+        let draft =
+            capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default()).expect("draft");
+        assert_eq!(draft.sessions.len(), 1);
+        let s = &draft.sessions[0];
+        assert_eq!(s.goal, "Initial objective: refactor solver core");
+        assert_eq!(
+            s.latest_request.as_deref(),
+            Some("Follow-up request: also verify Neumann tolerance")
+        );
+        assert_eq!(
+            s.prior_progress,
+            vec![
+                "Step 1 complete: audited solver matrix".to_string(),
+                "Step 2 complete: updated boundary assembly".to_string(),
+            ]
+        );
+        assert_eq!(s.last_progress, "Step 3 complete: Neumann tolerance verified");
+        let (md_path, _) = commit_handoff_draft(&fx.app_data, &draft).unwrap();
+        let md = fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("- LatestRequest: Follow-up request: also verify Neumann tolerance"));
+        assert!(md.contains("- PriorStep1: Step 1 complete: audited solver matrix"));
+        assert!(md.contains("- PriorStep2: Step 2 complete: updated boundary assembly"));
+        assert!(!md.contains("MUST_SKIP_ISO"));
+        assert!(!md.contains("MUST_SKIP_HIST"));
+        assert!(!md.contains("org-iso-secret"));
     }
 }
 

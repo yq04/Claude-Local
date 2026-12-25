@@ -1,5 +1,5 @@
 // [INPUT]: Claude 白名单、所选文件夹发现、配置变换、原子写入、官方原生 CLI 版本路径及 macOS/Linux/Windows 白名单路径边界。
-// [OUTPUT]: 全机/文件夹元数据扫描、文件残留专用快照与选择清理、实时 Claude 进程角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop）与子 Shell 检测、后台守护进程优雅挂起（`daemon stop --any` 保活脱离 Shell 并落盘 `adopt.json`）、进程停止与退出后工作区文件句柄释放等待；支持排他写锁（enter）、并发只读配额门（enter_quota）与按账号分片并发的伴生浏览器打开门（enter_browser_account），身份写入显式提升代次。
+// [OUTPUT]: 全机/文件夹元数据扫描、文件残留专用快照与选择清理、实时 Claude 进程角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop，含 `parent_pid` 追踪）与子 Shell 检测、后台守护进程优雅挂起（`daemon stop --any` 保活脱离 Shell 并落盘 `adopt.json`）、排除活跃子代理槽位及其 4 跳子孙进程的进程停止（`stop_processes_in`）与退出后工作区文件句柄释放等待；支持排他写锁（enter）、并发只读配额门（enter_quota）与按账号分片并发的伴生浏览器打开门（enter_browser_account），身份写入显式提升代次。
 // [POS]: 白名单与进程共用边界；身份由 identities 编排，残留入口仅允许文件操作且不访问钥匙串。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use crate::native;
@@ -591,6 +591,9 @@ pub struct ClaudeProcess {
     pub created: u64,
     #[cfg(windows)]
     #[serde(skip)]
+    pub parent_pid: i32,
+    #[cfg(windows)]
+    #[serde(skip)]
     pub role: ClaudeProcessRole,
     #[cfg(windows)]
     #[serde(skip)]
@@ -1045,21 +1048,7 @@ pub(crate) fn stop_processes() -> Result<usize, String> {
 }
 pub(crate) fn stop_processes_in(app_data_dir: Option<&Path>) -> Result<usize, String> {
     let filter_main = |all: Vec<ClaudeProcess>| -> Vec<ClaudeProcess> {
-        let Some(app_dir) = app_data_dir else {
-            return all;
-        };
-        let slot_pids: std::collections::HashSet<i32> =
-            crate::identities::orchestrator::slot_pids_by_record(app_dir, &all)
-                .into_values()
-                .flatten()
-                .collect();
-        if slot_pids.is_empty() {
-            all
-        } else {
-            all.into_iter()
-                .filter(|p| !slot_pids.contains(&p.pid))
-                .collect()
-        }
+        identity::filter_non_slot_processes(app_data_dir, all)
     };
     let mut targets = std::collections::HashSet::new();
     let initial_bg: Vec<i32> = filter_main(processes()?)

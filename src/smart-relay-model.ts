@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Local identity records, passive/online quota snapshots (including Reset Card grants), current timestamp, browser localStorage, and native orchestrator view (`cli_default_proxy`, handoff checkpoints).
- * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock, finite and soon-expiring Reset Card priority, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
+ * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock & healthy manual-switch preservation guard (`shouldPreserveOutgoingOnManualSwitch`), finite and soon-expiring Reset Card priority, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
  * [POS]: Pure frontend multi-account rotation & smart relay model; default OFF, never terminates running claude.exe or bypasses vault isolation.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -1141,15 +1141,76 @@ export function noteRelayAccountRateLimited(
   return updateSmartRelayConfig({cooldownUntilSec});
 }
 
+export function shouldPreserveOutgoingOnManualSwitch(
+  currentCandidate: RelayCandidate | null | undefined,
+  targetId: string,
+  relayEval: Pick<RelayEvaluation, 'relayTriggerKind' | 'recommended'>,
+  config: Pick<SmartRelayConfig, 'spentThresholdPct'> & Partial<Pick<SmartRelayConfig, 'cooldownUntilSec'>>,
+  nowSec?: number,
+  outgoingAccountId?: string | null,
+): boolean {
+  const hasAuthoritativeCooldown =
+    typeof nowSec === 'number' && Number.isFinite(nowSec) && config.cooldownUntilSec !== undefined;
+  const candidateInCooldown = hasAuthoritativeCooldown
+    ? Boolean(
+        (currentCandidate &&
+          isAccountInCooldown(config as SmartRelayConfig, currentCandidate.id, nowSec)) ||
+          (outgoingAccountId &&
+            isAccountInCooldown(config as SmartRelayConfig, outgoingAccountId, nowSec)),
+      )
+    : Boolean(currentCandidate?.inCooldown);
+  if (candidateInCooldown) {
+    return false;
+  }
+  if (
+    relayEval.relayTriggerKind === 'preferred_recovered' &&
+    relayEval.recommended?.id === targetId
+  ) {
+    return true;
+  }
+  if (!currentCandidate) return false;
+  if (currentCandidate.reasonKey === 'relay.reason.authExpired') {
+    return false;
+  }
+  const awaitingThreshold = Math.min(config.spentThresholdPct, 98);
+  const awaitingReset = currentCandidate.known7d
+    ? currentCandidate.manualResetsRemaining > 0 && currentCandidate.used7d >= awaitingThreshold
+    : currentCandidate.awaitingManualReset;
+  if (awaitingReset) {
+    return false;
+  }
+  const known5hSpent =
+    currentCandidate.known5h &&
+    !currentCandidate.no5hLimit &&
+    currentCandidate.used5h >= config.spentThresholdPct;
+  const known7dSpent =
+    currentCandidate.known7d &&
+    currentCandidate.used7d >= config.spentThresholdPct;
+  if (known5hSpent || known7dSpent) {
+    return false;
+  }
+  if (
+    currentCandidate.known5h &&
+    currentCandidate.known7d &&
+    (currentCandidate.effectiveRem <= 0 || currentCandidate.rem7d <= 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function noteRelayAccountSwitch(
   fromAccountId: string | null,
   toAccountId: string,
   fromReset5hSec?: number | null,
+  options?: {preserveOutgoing?: boolean; nowSec?: number},
 ): SmartRelayConfig {
+  const preserveOutgoing = Boolean(options?.preserveOutgoing);
+  const distinctOutgoing = Boolean(fromAccountId && fromAccountId !== toAccountId);
   const nextTick = Math.max(0, ...Object.values(currentRelayConfig.rotationTick)) + 1;
   const rotationTick = {...currentRelayConfig.rotationTick, [toAccountId]: nextTick};
   const sunkOrder = {...currentRelayConfig.sunkOrder};
-  if (fromAccountId && currentRelayConfig.rateLimitMode === 'sink_to_end') {
+  if (!preserveOutgoing && distinctOutgoing && fromAccountId && currentRelayConfig.rateLimitMode === 'sink_to_end') {
     const nextSink = Math.max(0, ...Object.values(sunkOrder)) + 1;
     sunkOrder[fromAccountId] = nextSink;
   }
@@ -1159,9 +1220,14 @@ export function noteRelayAccountSwitch(
     noReturnAccountId = null;
     noReturnUntilSec = 0;
   }
-  if (fromAccountId && typeof fromReset5hSec === 'number' && Number.isFinite(fromReset5hSec) && fromReset5hSec > 0) {
+  const hasFutureReset =
+    typeof fromReset5hSec === 'number' &&
+    Number.isFinite(fromReset5hSec) &&
+    fromReset5hSec > 0 &&
+    (typeof options?.nowSec !== 'number' || !Number.isFinite(options.nowSec) || fromReset5hSec > options.nowSec);
+  if (!preserveOutgoing && distinctOutgoing && fromAccountId && hasFutureReset) {
     noReturnAccountId = fromAccountId;
-    noReturnUntilSec = Math.floor(fromReset5hSec);
+    noReturnUntilSec = Math.floor(fromReset5hSec as number);
   }
   return updateSmartRelayConfig({rotationTick, sunkOrder, noReturnAccountId, noReturnUntilSec});
 }

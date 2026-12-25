@@ -9,3 +9,4 @@ IdentityActionDialogs.tsx: 受控渲染 7 类身份操作确认与编辑弹窗�
 [PROTOCOL]: 变更子模块边界、弹窗宽度或焦点引用时更新此文件与 ../CLAUDE.md
 
 Track A Smart Relay：CLI 表单增加同出口活动身份数选择，范围 1–5，默认 1，复用 108px 标签网格与 26px 按钮。额度预览对齐原生 reset_harvest 的有限期、72 小时临期及后续排序层级，并沿用 current_spent 与 awaiting_manual_reset 的区分。覆盖见 src/smart-relay-model.test.ts。
+2.47（`SmartRelayModal.tsx` 防回切锁定可视化与解除对齐）：解除冷却统一调用 `clearAccountCooldown(acc.id, true)` 对齐原生 `clear_cooldown_in`，对处于 `noReturnAccountId` 锁定期的账号展示 `relay.noReturnBadge` 胶囊与 `relay.clearNoReturn` 一键解锁按钮，并移除 `installCliWrappers` 冗余三元表达式。

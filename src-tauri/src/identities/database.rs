@@ -1,5 +1,5 @@
 // [INPUT]: rusqlite/内嵌 SQLite、私有保险库目录和脱敏身份元数据与本机加盐的账号索引。
-// [OUTPUT]: 默认联动/显式关闭保留、首身份预留编号与 32-hex 初始 `browser.active`（禁止新建回退 `'legacy'`）、保留策略、当前身份、`pending_device_id` 事务管理、进程内 `DB_PROTECTED` ACL 缓存、SQLite v3 浏览器绑定、切换前目录快照与无残留回滚撤销（abort_pending / finish_transient_recovery）及身份移除事务；已初始化 v3 库的无写锁快速打开与首开/迁移的进程内串行化。
+// [OUTPUT]: 默认联动/显式关闭保留、首身份预留编号与 32-hex 初始 `browser.active`（禁止新建回退 `'legacy'`）、保留策略、当前身份、`pending_device_id` 事务管理、进程内 `DB_PROTECTED` ACL 缓存、SQLite v3 浏览器绑定与只读投影（`read_browser_slot_owners_readonly` / `read_risk_audit_vault_readonly`）、切换前目录快照与无残留回滚撤销（abort_pending / finish_transient_recovery）及身份移除事务；已初始化 v3 库的无写锁快速打开与首开/迁移的进程内串行化。
 // [POS]: 保险库的索引事务；短期 Mutex 保护打开边界，v3 已就绪时跳过写事务与重复 DDL，未初始化或旧版本时以 IMMEDIATE 事务保护跨连接版本迁移与默认状态，凭据和会话正文仅进入加密归档。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -668,4 +668,157 @@ impl Database {
         }
         Ok(())
     }
+    pub fn all_browser_bindings(&self) -> Result<std::collections::HashMap<String, String>, String> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT identity, slot FROM browser_bindings")
+            .map_err(error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(error)?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, slot) = row.map_err(error)?;
+            out.insert(id, slot);
+        }
+        Ok(out)
+    }
+}
+
+/// Read-only projection of `browser_bindings` mapping `browser_slot -> identity_id`.
+/// Never acquires a SQLite write lock or mutates the vault.
+pub(crate) fn read_browser_slot_owners_readonly(
+    vault: &Path,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let db_path = vault.join("identities.sqlite");
+    let Ok(meta) = std::fs::symlink_metadata(&db_path) else {
+        return out;
+    };
+    if crate::cleaner::linked(&meta)
+        || !meta.is_file()
+        || super::private::safe(&db_path).is_err()
+    {
+        return out;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    let Ok(mut stmt) = conn.prepare("SELECT identity, slot FROM browser_bindings") else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        out.insert(row.1, row.0);
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SavedIdentityAuditRef {
+    pub id: String,
+    pub quota_identity: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RiskAuditVaultSnapshot {
+    pub slot_owners: std::collections::HashMap<String, String>,
+    pub saved_identities: Vec<SavedIdentityAuditRef>,
+    pub active_id: Option<String>,
+    pub proxy_baseline_raw: Option<String>,
+}
+
+/// Single-connection read-only vault snapshot for panoramic risk audit:
+/// projects `browser_bindings`, saved non-empty identities (`empty = 0`) with summary
+/// `quota_identity`/`email`, `state.active`, and `state.proxy_baseline` without acquiring write locks.
+pub(crate) fn read_risk_audit_vault_readonly(vault: &Path) -> RiskAuditVaultSnapshot {
+    let mut out = RiskAuditVaultSnapshot::default();
+    let db_path = vault.join("identities.sqlite");
+    let Ok(meta) = std::fs::symlink_metadata(&db_path) else {
+        return out;
+    };
+    if crate::cleaner::linked(&meta)
+        || !meta.is_file()
+        || super::private::safe(&db_path).is_err()
+    {
+        return out;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    if let Ok(mut stmt) = conn.prepare("SELECT identity, slot FROM browser_bindings") {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                out.slot_owners.insert(row.1, row.0);
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT i.id, s.summary FROM identities i \
+         LEFT JOIN identity_summaries s ON i.id = s.id \
+         WHERE i.empty = 0 ORDER BY i.id ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) {
+            for (id, summary_json) in rows.flatten() {
+                if !super::valid_id(&id) {
+                    continue;
+                }
+                let mut quota_identity = None;
+                let mut email = None;
+                if let Some(raw) = summary_json {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        quota_identity = val
+                            .get("quota_identity")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        email = val
+                            .get("email")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
+                out.saved_identities.push(SavedIdentityAuditRef {
+                    id,
+                    quota_identity,
+                    email,
+                });
+            }
+        }
+    }
+    out.active_id = conn
+        .query_row("SELECT value FROM state WHERE key = 'active'", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| super::valid_id(s));
+    out.proxy_baseline_raw = conn
+        .query_row(
+            "SELECT value FROM state WHERE key = 'proxy_baseline'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    out
 }

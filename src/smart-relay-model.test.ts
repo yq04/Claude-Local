@@ -53,6 +53,7 @@ import {
   sanitizeRelayCliModel,
   sanitizeSmartRelayConfig,
   setAccountCooldown,
+  shouldPreserveOutgoingOnManualSwitch,
   subscribeSmartRelayConfig,
   summarizeRelayPool,
   syncNativeSmartRelayConfigIfLive,
@@ -2145,4 +2146,276 @@ test('syncNativeSmartRelayConfigIfLive before noteRelayAccountSwitch preserves b
     else (globalThis as {window?: unknown}).window = prevWin;
     resetSmartRelayConfig();
   }
+});
+
+test('noteRelayAccountSwitch with preserveOutgoing skips sunkOrder and noReturnAccountId for preferred_recovered returns', () => {
+  resetSmartRelayConfig();
+  updateSmartRelayConfig({rateLimitMode: 'sink_to_end'});
+  // Preferred return away from healthy backup B back to preferred A must NOT sink or lock B.
+  const afterReturn = noteRelayAccountSwitch('acc-backup', 'acc-pref', NOW + 18000, {preserveOutgoing: true});
+  expect(afterReturn.noReturnAccountId).toBeNull();
+  expect(afterReturn.noReturnUntilSec).toBe(0);
+  expect(afterReturn.sunkOrder['acc-backup']).toBeUndefined();
+  expect(afterReturn.rotationTick['acc-pref']).toBe(1);
+
+  // Regular threshold/rate-limit switch without preserveOutgoing still locks and sinks outgoing account.
+  const afterSpent = noteRelayAccountSwitch('acc-pref', 'acc-backup', NOW + 3600, {nowSec: NOW});
+  expect(afterSpent.noReturnAccountId).toBe('acc-pref');
+  expect(afterSpent.noReturnUntilSec).toBe(NOW + 3600);
+  expect(afterSpent.sunkOrder['acc-pref']).toBeGreaterThan(0);
+
+  // Same-account switch must NEVER self-sink or self-lock noReturnAccountId.
+  const afterSelf = noteRelayAccountSwitch('acc-backup', 'acc-backup', NOW + 7200, {nowSec: NOW});
+  expect(afterSelf.sunkOrder['acc-backup']).toBeUndefined();
+  expect(afterSelf.noReturnAccountId).toBe('acc-pref');
+
+  // Expired fromReset5hSec (<= nowSec) must NOT clobber an active lock with a dead past timestamp.
+  const afterPastReset = noteRelayAccountSwitch('acc-backup', 'acc-third', NOW - 60, {nowSec: NOW});
+  expect(afterPastReset.noReturnAccountId).toBe('acc-pref');
+  expect(afterPastReset.noReturnUntilSec).toBe(NOW + 3600);
+  resetSmartRelayConfig();
+});
+
+test('shouldPreserveOutgoingOnManualSwitch preserves healthy outgoing accounts and locks exhausted/awaiting-reset/cooldown/expired ones', () => {
+  resetSmartRelayConfig();
+  const baseConfig = {
+    ...defaultSmartRelayConfig,
+    enabled: true,
+    spentThresholdPct: 98 as const,
+    rateLimitMode: 'sink_to_end' as const,
+  };
+  updateSmartRelayConfig(baseConfig);
+
+  const evalHealthy = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 25,
+          quota_5h_reset_at: NOW + 7200,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 35,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+      {
+        id: 'acc-b',
+        name: 'Acct B',
+        isCurrent: false,
+        listIndex: 1,
+        summary: {
+          quota_5h_used: 10,
+          quota_5h_reset_at: NOW + 7200,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 15,
+          quota_7d_reset_at: NOW + 86400 * 5,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+    ],
+    baseConfig,
+    NOW,
+  );
+  expect(shouldPreserveOutgoingOnManualSwitch(evalHealthy.currentCandidate, 'acc-b', evalHealthy, baseConfig)).toBe(true);
+  const afterHealthyManual = noteRelayAccountSwitch('acc-a', 'acc-b', NOW + 7200, {
+    preserveOutgoing: shouldPreserveOutgoingOnManualSwitch(evalHealthy.currentCandidate, 'acc-b', evalHealthy, baseConfig),
+    nowSec: NOW,
+  });
+  expect(afterHealthyManual.noReturnAccountId).toBeNull();
+  expect(afterHealthyManual.sunkOrder['acc-a']).toBeUndefined();
+
+  // Tier 1 low-reserve (92% < 98% spentThresholdPct) is still healthy -> preserved.
+  const evalLow = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 92,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 40,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+    ],
+    baseConfig,
+    NOW,
+  );
+  expect(evalLow.currentCandidate?.tier).toBe(1);
+  expect(shouldPreserveOutgoingOnManualSwitch(evalLow.currentCandidate, 'acc-b', evalLow, baseConfig)).toBe(true);
+
+  // Tier 2 spent (98% >= 98%) -> MUST NOT preserve (locks & sinks).
+  const evalSpent = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 98,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 40,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+    ],
+    baseConfig,
+    NOW,
+  );
+  expect(shouldPreserveOutgoingOnManualSwitch(evalSpent.currentCandidate, 'acc-b', evalSpent, baseConfig)).toBe(false);
+
+  // awaitingManualReset (7d=98% with reset card, even when spentThresholdPct=100) -> MUST NOT preserve.
+  const cfg100 = {...baseConfig, spentThresholdPct: 100 as const};
+  const evalAwait = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 15,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 98,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+          manual_resets_remaining: 1,
+        },
+      },
+    ],
+    cfg100,
+    NOW,
+  );
+  expect(evalAwait.currentCandidate?.awaitingManualReset).toBe(true);
+  expect(shouldPreserveOutgoingOnManualSwitch(evalAwait.currentCandidate, 'acc-b', evalAwait, cfg100)).toBe(false);
+
+  // inCooldown (even with low 5h/7d usage) -> MUST NOT preserve.
+  const cfgCool = {...baseConfig, cooldownUntilSec: {'acc-a': NOW + 900}};
+  const evalCool = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 10,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 10,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+    ],
+    cfgCool,
+    NOW,
+  );
+  expect(evalCool.currentCandidate?.inCooldown).toBe(true);
+  expect(shouldPreserveOutgoingOnManualSwitch(evalCool.currentCandidate, 'acc-b', evalCool, cfgCool)).toBe(false);
+
+  // Partial unknown quota: healthy 5h (15%) with unknown 7d -> preserved; spent 5h (98%) with unknown 7d -> locked.
+  const evalUnknownHealthy5h = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 15,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+        },
+      },
+    ],
+    baseConfig,
+    NOW,
+  );
+  expect(shouldPreserveOutgoingOnManualSwitch(evalUnknownHealthy5h.currentCandidate, 'acc-b', evalUnknownHealthy5h, baseConfig)).toBe(true);
+
+  const evalUnknownSpent5h = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 98,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+        },
+      },
+    ],
+    baseConfig,
+    NOW,
+  );
+  expect(shouldPreserveOutgoingOnManualSwitch(evalUnknownSpent5h.currentCandidate, 'acc-b', evalUnknownSpent5h, baseConfig)).toBe(false);
+
+  // Manually switching back to an already-locked account still clears noReturnAccountId even with preserveOutgoing=true.
+  noteRelayAccountSwitch('acc-b', 'acc-a', NOW + 3600, {preserveOutgoing: false, nowSec: NOW});
+  expect(getSmartRelayConfig().noReturnAccountId).toBe('acc-b');
+  const clearedBack = noteRelayAccountSwitch('acc-a', 'acc-b', NOW + 7200, {preserveOutgoing: true, nowSec: NOW});
+  expect(clearedBack.noReturnAccountId).toBeNull();
+  expect(clearedBack.noReturnUntilSec).toBe(0);
+
+  // Stale React relayEval (tier=0, inCooldown=false) MUST yield preserveOutgoing=false once freshly synced disk
+  // config carries an active CLI-written cooldown on the outgoing account (even if stale trigger was preferred_recovered!).
+  const freshDiskCooldownCfg = {...baseConfig, cooldownUntilSec: {'acc-a': NOW + 900}};
+  expect(
+    shouldPreserveOutgoingOnManualSwitch(
+      evalHealthy.currentCandidate,
+      'acc-b',
+      {relayTriggerKind: 'preferred_recovered', recommended: evalHealthy.candidates.find(c => c.id === 'acc-b') ?? null},
+      freshDiskCooldownCfg,
+      NOW,
+      'acc-a',
+    ),
+  ).toBe(false);
+
+  // Stale React relayEval (used5h=92, tier=1 under old 98%) MUST NOT preserve when fresh disk threshold lowered to 90%.
+  const loweredThreshCfg = {...baseConfig, spentThresholdPct: 90 as const};
+  expect(
+    shouldPreserveOutgoingOnManualSwitch(evalLow.currentCandidate, 'acc-b', evalLow, loweredThreshCfg, NOW, 'acc-a'),
+  ).toBe(false);
+
+  // Conversely, stale React relayEval (used5h=92, tier=2 under old 90%) preserves once fresh disk threshold raised to 98%.
+  const evalSpentAt90 = evaluateSmartRelay(
+    [
+      {
+        id: 'acc-a',
+        name: 'Acct A',
+        isCurrent: true,
+        listIndex: 0,
+        summary: {
+          quota_5h_used: 92,
+          quota_5h_reset_at: NOW + 3600,
+          quota_5h_source: 'server_anchor',
+          quota_7d_used: 40,
+          quota_7d_reset_at: NOW + 86400 * 3,
+          quota_7d_source: 'server_anchor',
+        },
+      },
+    ],
+    loweredThreshCfg,
+    NOW,
+  );
+  expect(evalSpentAt90.currentCandidate?.tier).toBe(2);
+  expect(
+    shouldPreserveOutgoingOnManualSwitch(evalSpentAt90.currentCandidate, 'acc-b', evalSpentAt90, baseConfig, NOW, 'acc-a'),
+  ).toBe(true);
+  resetSmartRelayConfig();
 });

@@ -88,6 +88,7 @@ import {
   flushNativeSmartRelaySync,
   formatRelayCliModelEffortArgs,
   getRelayLaunchDirs,
+  getSmartRelayConfig,
   isAccountInCooldown,
   isSlotBrowserProxyAligned,
   noteRelayAccountRateLimited,
@@ -95,6 +96,7 @@ import {
   recordRelayLaunchDir,
   removeRelayLaunchDir,
   resolveEffectiveSlotCliProxy,
+  shouldPreserveOutgoingOnManualSwitch,
   summarizeRelayPool,
   syncNativeSmartRelayConfigIfLive,
   updateSmartRelayConfig,
@@ -1833,11 +1835,25 @@ export function IdentityPanel({
         recover: target === 'recovery',
         onProgress,
       });
-      // Hydrate backend-written smart_relay_v1.json (e.g. warming promotion inherited slotProxies & updated cli_default_proxy)
-      // BEFORE calling noteRelayAccountSwitch, so frontend never clobbers disk slotProxies with a stale snapshot.
+      // Hydrate backend-written smart_relay_v1.json (e.g. warming promotion inherited slotProxies,
+      // CLI-recorded 429 cooldowns & updated cli_default_proxy) BEFORE evaluating preserveOutgoing
+      // and calling noteRelayAccountSwitch, so frontend never clobbers disk state or misses fresh CLI cooldowns.
       await syncNativeSmartRelayConfigIfLive();
       if (typeof target === 'object') {
-        noteRelayAccountSwitch(previousActiveId, target.id, previousReset5hSec);
+        const nowSecAfterSwitch = Math.floor(Date.now() / 1000);
+        const latestRelayConfig = getSmartRelayConfig();
+        const preserveOutgoing = shouldPreserveOutgoingOnManualSwitch(
+          relayEval.currentCandidate,
+          target.id,
+          relayEval,
+          latestRelayConfig,
+          nowSecAfterSwitch,
+          previousActiveId,
+        );
+        noteRelayAccountSwitch(previousActiveId, target.id, previousReset5hSec, {
+          preserveOutgoing,
+          nowSec: nowSecAfterSwitch,
+        });
       }
       if (
         !warmingPromotion &&

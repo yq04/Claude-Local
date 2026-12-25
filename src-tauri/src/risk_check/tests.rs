@@ -1343,3 +1343,570 @@ sub-rules:
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn exit_cluster_warnings_distinguishes_same_vs_cross_account_owners_and_omits_owner_keys_in_json() {
+        let make_exit = |ip: &str| crate::browser::network::Exit {
+            ip: ip.into(),
+            country: "US".into(),
+            city: "San Jose".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+
+        // 1. Cross-account collision on the SAME loopback port (Account A bound browser + Account B relay) MUST fire same_ip!
+        let mut cross_same_port = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:slot11".into(), "relay#2:acct22".into()],
+            "browser+relay".into(),
+            Some(7899),
+            make_exit("203.0.114.10"),
+        );
+        cross_same_port.owner_keys = vec!["acct:acct11".into(), "acct:acct22".into()];
+        let warnings_cross = probe::exit_cluster_warnings(&[cross_same_port.clone()]);
+        assert_eq!(warnings_cross.len(), 1);
+        assert_eq!(warnings_cross[0].kind, "same_ip");
+        assert_eq!(warnings_cross[0].value, "203.0.114.10");
+
+        // Verify owner_keys is #[serde(skip)] and never leaks internal account IDs in IPC JSON.
+        let json_audit = serde_json::to_string(&cross_same_port).unwrap();
+        assert!(!json_audit.contains("owner_keys"));
+        assert!(!json_audit.contains("acct:acct11"));
+
+        // 2. Same-account bound browser + relay on the SAME port (or two ports hitting same IP) MUST NOT fire false alarm!
+        let mut same_owner_same_port = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:slot11".into(), "relay#1:acct11".into()],
+            "browser+relay".into(),
+            Some(7899),
+            make_exit("203.0.114.11"),
+        );
+        same_owner_same_port.owner_keys = vec!["acct:acct11".into()];
+        assert!(probe::exit_cluster_warnings(&[same_owner_same_port]).is_empty());
+
+        let mut same_owner_port_a = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:slot11".into()],
+            "browser".into(),
+            Some(7899),
+            make_exit("203.0.114.12"),
+        );
+        same_owner_port_a.owner_keys = vec!["acct:acct11".into()];
+        let mut same_owner_port_b = probe::build_slot_purity_audit_from_exit(
+            vec!["relay#1:acct11".into()],
+            "relay".into(),
+            Some(7901),
+            make_exit("203.0.114.12"),
+        );
+        same_owner_port_b.owner_keys = vec!["acct:acct11".into()];
+        assert!(probe::exit_cluster_warnings(&[same_owner_port_a, same_owner_port_b]).is_empty());
+
+        // 3. Single-account unbound legacy browser + 1 relay on the same port MUST NOT false-alarm.
+        let mut unbound_legacy_plus_relay = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:legacy".into(), "relay#1:acct11".into()],
+            "browser+relay".into(),
+            Some(7899),
+            make_exit("203.0.114.13"),
+        );
+        unbound_legacy_plus_relay.owner_keys = vec!["acct:acct11".into()];
+        assert!(probe::exit_cluster_warnings(&[unbound_legacy_plus_relay]).is_empty());
+
+        // 4. Two distinct accounts in the same /24 subnet MUST emit same_subnet24, while same owner across /24 does NOT.
+        let mut sub_a = probe::build_slot_purity_audit_from_exit(
+            vec!["relay#1:acct11".into()],
+            "relay".into(),
+            Some(7899),
+            make_exit("198.51.101.10"),
+        );
+        sub_a.owner_keys = vec!["acct:acct11".into()];
+        let mut sub_b = probe::build_slot_purity_audit_from_exit(
+            vec!["relay#2:acct22".into()],
+            "relay".into(),
+            Some(7901),
+            make_exit("198.51.101.20"),
+        );
+        sub_b.owner_keys = vec!["acct:acct22".into()];
+        let sub_warnings = probe::exit_cluster_warnings(&[sub_a.clone(), sub_b]);
+        assert!(sub_warnings.iter().any(|w| w.kind == "same_subnet24"));
+
+        let mut sub_a2 = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:slot11".into()],
+            "browser".into(),
+            Some(7902),
+            make_exit("198.51.101.30"),
+        );
+        sub_a2.owner_keys = vec!["acct:acct11".into()];
+        assert!(probe::exit_cluster_warnings(&[sub_a, sub_a2]).is_empty());
+
+        // 5. Mixed attributed + unattributed row (unbound legacy browser + acct11 relay on .10)
+        //    combined with acct11's bound browser on .20 (same /24) MUST fire same_subnet24!
+        let mut mixed_port = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#1:legacy".into(), "relay#1:acct11".into()],
+            "browser+relay".into(),
+            Some(7899),
+            make_exit("198.51.102.10"),
+        );
+        mixed_port.owner_keys = vec!["acct:acct11".into()];
+        mixed_port.has_unattributed = true;
+        let mut bound_browser_sub = probe::build_slot_purity_audit_from_exit(
+            vec!["browser#2:slot11".into()],
+            "browser".into(),
+            Some(7901),
+            make_exit("198.51.102.20"),
+        );
+        bound_browser_sub.owner_keys = vec!["acct:acct11".into()];
+        let mixed_sub_warnings = probe::exit_cluster_warnings(&[mixed_port, bound_browser_sub]);
+        assert!(
+            mixed_sub_warnings.iter().any(|w| w.kind == "same_subnet24"),
+            "mixed unattributed + bound browser in same /24 must warn: {mixed_sub_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn collect_slot_audit_targets_flags_warming_card_same_port_collision_and_attributes_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "claude-local-risk-audit-targets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault = base.join("identity-vault");
+        let browser_root = base.join("browser");
+        let rec_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let warming_slot = "22222222222222222222222222222222";
+
+        // Case A: no contexts/ dir yet, legacy browser IS bound to rec_a in SQLite.
+        let mut legacy_cfg = crate::browser::config::Config::default();
+        legacy_cfg.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&browser_root, &legacy_cfg).unwrap();
+        let db = crate::identities::database::Database::open(&vault).unwrap();
+        drop(db);
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![
+                rec_a,
+                "Acct A",
+                "a.baga",
+                1i64,
+                1i64,
+                serde_json::to_string(&crate::identities::Policy::default()).unwrap(),
+                0i64,
+                "u-a",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![rec_a, "legacy", 1u32],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut relay_cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+        relay_cfg
+            .slot_proxies
+            .insert(rec_a.into(), "http://127.0.0.1:7899".into());
+        crate::identities::orchestrator::save_config(&base, &relay_cfg).unwrap();
+
+        let virtual_home = base.join("home");
+        std::fs::create_dir_all(&virtual_home).unwrap();
+        let targets_no_ctx = collect_slot_audit_targets_in(&base, Some(&virtual_home));
+        let legacy_target = targets_no_ctx
+            .iter()
+            .find(|t| t.source == "browser")
+            .expect("legacy target missing");
+        assert_eq!(
+            legacy_target.owner_key.as_deref(),
+            Some("acct:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Case B: contexts/<warming_slot> exists (NOT in browser_bindings!) on SAME port :7899 as rec_a's relay.
+        let warming_scope = browser_root.join("contexts").join(warming_slot);
+        let mut warming_cfg = crate::browser::config::Config::default();
+        warming_cfg.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&warming_scope, &warming_cfg).unwrap();
+
+        let targets_with_warming = collect_slot_audit_targets_in(&base, Some(&virtual_home));
+        let grouped = probe::group_slot_probes(targets_with_warming);
+        let group_7899 = grouped.values().next().expect("expected grouped :7899");
+        assert!(group_7899.owners.contains(&format!("acct:{rec_a}")));
+        assert!(
+            group_7899.owners.contains(&format!("browser:{warming_slot}")),
+            "unbound isolated warming slot must carry distinct browser:<slot> owner: {:?}",
+            group_7899.owners
+        );
+        let make_exit = crate::browser::network::Exit {
+            ip: "203.0.114.99".into(),
+            country: "US".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        let mut audit = probe::build_slot_purity_audit_from_exit(
+            group_7899.labels.iter().cloned().collect(),
+            "browser+relay".into(),
+            Some(7899),
+            make_exit,
+        );
+        audit.owner_keys = group_7899.owners.iter().cloned().collect();
+        audit.has_unattributed = group_7899.has_unattributed;
+        let warnings = probe::exit_cluster_warnings(&[audit.clone()]);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "warming card sharing port :7899 with saved account relay MUST fire same_ip"
+        );
+        assert_eq!(warnings[0].kind, "same_ip");
+        let json_audit = serde_json::to_string(&audit).unwrap();
+        assert!(!json_audit.contains("has_unattributed"));
+        assert!(!json_audit.contains("owner_keys"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_slot_audit_targets_inherits_global_baseline_and_catches_cross_account_collisions() {
+        let base = std::env::temp_dir().join(format!(
+            "claude-local-risk-audit-global-baseline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault = base.join("identity-vault");
+        let browser_root = base.join("browser");
+        let home = base.join("virtual-home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+        )
+        .unwrap();
+
+        let rec_a = "11111111111111111111111111111111";
+        let rec_b = "22222222222222222222222222222222";
+        let slot_a = "33333333333333333333333333333333";
+        let warming_slot = "44444444444444444444444444444444";
+        let db = crate::identities::database::Database::open(&vault).unwrap();
+        drop(db);
+        let policy_json = serde_json::to_string(&crate::identities::Policy::default()).unwrap();
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![rec_a, "Acct A", "a.baga", 1i64, 1i64, &policy_json, 0i64, "u-a"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![rec_a, slot_a, 1u32],
+        )
+        .unwrap();
+        drop(conn);
+
+        let make_exit = |ip: &str| crate::browser::network::Exit {
+            ip: ip.into(),
+            country: "US".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        let audit_from_group = |group: &probe::ProxyProbeGroup, port: u16, ip: &str| {
+            let mut audit = probe::build_slot_purity_audit_from_exit(
+                group.labels.iter().cloned().collect(),
+                group.sources.iter().cloned().collect::<Vec<_>>().join("+"),
+                Some(port),
+                make_exit(ip),
+            );
+            audit.owner_keys = group.owners.iter().cloned().collect();
+            audit.has_unattributed = group.has_unattributed;
+            audit
+        };
+
+        // 1. Single saved account inheriting global :7899 + its OWN bound browser on :7899 -> ZERO false alarm!
+        let mut cfg_slot_a = crate::browser::config::Config::default();
+        cfg_slot_a.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&browser_root.join("contexts").join(slot_a), &cfg_slot_a)
+            .unwrap();
+        let targets_single = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_single.iter().filter(|t| t.source == "relay").count(), 1);
+        let grp_single = probe::group_slot_probes(targets_single);
+        assert_eq!(grp_single.len(), 1);
+        let audit_single = audit_from_group(grp_single.values().next().unwrap(), 7899, "203.0.114.21");
+        assert!(
+            probe::exit_cluster_warnings(&[audit_single]).is_empty(),
+            "single account global-baseline relay + own bound browser on :7899 must NOT false-alarm"
+        );
+
+        // 1b. Single saved account inheriting global :7899 + unbound legacy browser on :7899 -> ZERO false alarm!
+        let _ = std::fs::remove_dir_all(browser_root.join("contexts"));
+        let mut legacy_cfg = crate::browser::config::Config::default();
+        legacy_cfg.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&browser_root, &legacy_cfg).unwrap();
+        let targets_legacy = collect_slot_audit_targets_in(&base, Some(&home));
+        let grp_legacy = probe::group_slot_probes(targets_legacy);
+        assert_eq!(grp_legacy.len(), 1);
+        let audit_legacy = audit_from_group(grp_legacy.values().next().unwrap(), 7899, "203.0.114.22");
+        assert!(
+            probe::exit_cluster_warnings(&[audit_legacy]).is_empty(),
+            "single account global-baseline relay + unbound legacy browser on :7899 must NOT false-alarm"
+        );
+
+        // 2. Two saved non-excluded accounts inheriting global :7899 (no slot_proxies) -> MUST fire same_ip!
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![rec_b, "Acct B", "b.baga", 2i64, 1i64, &policy_json, 0i64, "u-b"],
+        )
+        .unwrap();
+        drop(conn);
+        let targets_two = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_two.iter().filter(|t| t.source == "relay").count(), 2);
+        let grp_two = probe::group_slot_probes(targets_two);
+        let audit_two = audit_from_group(grp_two.values().next().unwrap(), 7899, "203.0.114.23");
+        let w_two = probe::exit_cluster_warnings(&[audit_two]);
+        assert_eq!(w_two.len(), 1);
+        assert_eq!(w_two[0].kind, "same_ip");
+
+        // 3. Excluding rec_b omits rec_b from global baseline inheritance -> back to 1 relay target, zero false alarm!
+        let mut relay_cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+        relay_cfg.excluded_account_ids.push(rec_b.into());
+        crate::identities::orchestrator::save_config(&base, &relay_cfg).unwrap();
+        let targets_excl = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_excl.iter().filter(|t| t.source == "relay").count(), 1);
+        let grp_excl = probe::group_slot_probes(targets_excl);
+        let audit_excl = audit_from_group(grp_excl.values().next().unwrap(), 7899, "203.0.114.24");
+        assert!(probe::exit_cluster_warnings(&[audit_excl]).is_empty());
+
+        // 4. SQLite `proxy_baseline` overrides live `~/.claude/settings.json`:
+        //    - When baseline is `:7905` and warming card is also on `:7905` -> MUST catch same_ip!
+        let _ = std::fs::remove_file(browser_root.join("config.json"));
+        let mut warming_cfg = crate::browser::config::Config::default();
+        warming_cfg.proxy = "socks5://127.0.0.1:7905".into();
+        crate::browser::config::save(&browser_root.join("contexts").join(warming_slot), &warming_cfg)
+            .unwrap();
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO state(key,value) VALUES('proxy_baseline', ?1)",
+            rusqlite::params![serde_json::json!({
+                "settings_env": {"HTTP_PROXY": "http://127.0.0.1:7905"},
+                "settings_local_env": null,
+                "applied_slot_id": rec_b,
+                "applied_proxy": "http://127.0.0.1:7899"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let targets_baseline_warm = collect_slot_audit_targets_in(&base, Some(&home));
+        let grp_bw = probe::group_slot_probes(targets_baseline_warm);
+        assert_eq!(grp_bw.len(), 1);
+        let g_bw = grp_bw.values().next().unwrap();
+        assert!(g_bw.owners.contains(&format!("acct:{rec_a}")));
+        assert!(g_bw.owners.contains(&format!("browser:{warming_slot}")));
+        let audit_bw = audit_from_group(g_bw, 7905, "203.0.114.25");
+        let w_bw = probe::exit_cluster_warnings(&[audit_bw]);
+        assert_eq!(w_bw.len(), 1);
+        assert_eq!(w_bw[0].kind, "same_ip");
+
+        // 5. Direct `proxy_baseline` (settings_env=null) prevents rec_b (non-excluded, no slot_proxies)
+        //    from falsely inheriting rec_a's active `:7899` written in live `~/.claude/settings.json`!
+        let mut relay_cfg2 = crate::identities::orchestrator::SmartRelayConfig::default();
+        relay_cfg2
+            .slot_proxies
+            .insert(rec_a.into(), "http://127.0.0.1:7899".into());
+        crate::identities::orchestrator::save_config(&base, &relay_cfg2).unwrap();
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO state(key,value) VALUES('proxy_baseline', ?1)",
+            rusqlite::params![serde_json::json!({
+                "settings_env": null,
+                "settings_local_env": null,
+                "applied_slot_id": rec_a,
+                "applied_proxy": "http://127.0.0.1:7899"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let targets_direct_base = collect_slot_audit_targets_in(&base, Some(&home));
+        let relay_only: Vec<_> = targets_direct_base
+            .iter()
+            .filter(|t| t.source == "relay")
+            .collect();
+        assert_eq!(relay_only.len(), 1);
+        assert_eq!(relay_only[0].owner_key.as_deref(), Some("acct:11111111111111111111111111111111"));
+
+        // 6. Sanity check Rust shared NO_PROXY domain list remains exactly 30 unique lowercase entries.
+        let unique_no_proxy: std::collections::BTreeSet<&str> =
+            crate::identities::store::PROTECTED_NO_PROXY_DOMAINS
+                .iter()
+                .copied()
+                .collect();
+        assert_eq!(crate::identities::store::PROTECTED_NO_PROXY_DOMAINS.len(), 30);
+        assert_eq!(unique_no_proxy.len(), 30);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_slot_audit_targets_covers_cross_subnet24_and_unsaved_current_without_false_alarms() {
+        let base = std::env::temp_dir().join(format!(
+            "claude-local-risk-audit-subnet-current-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault = base.join("identity-vault");
+        let browser_root = base.join("browser");
+        let home = base.join("virtual-home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899","HTTPS_PROXY":"http://127.0.0.1:7899"}}"#,
+        )
+        .unwrap();
+
+        let rec_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let slot_a = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let warming_slot = "cccccccccccccccccccccccccccccccc";
+        let db = crate::identities::database::Database::open(&vault).unwrap();
+        drop(db);
+        let policy_json = serde_json::to_string(&crate::identities::Policy::default()).unwrap();
+
+        let make_exit = |ip: &str| crate::browser::network::Exit {
+            ip: ip.into(),
+            country: "US".into(),
+            isp: "Comcast Cable".into(),
+            asn: Some("AS7922".into()),
+            hosting: Some(false),
+            is_residential: Some(true),
+            is_broadcast: Some(false),
+            rir: Some("ARIN".into()),
+            ..Default::default()
+        };
+        let audit_from_group = |group: &probe::ProxyProbeGroup, port: u16, ip: &str| {
+            let mut audit = probe::build_slot_purity_audit_from_exit(
+                group.labels.iter().cloned().collect(),
+                group.sources.iter().cloned().collect::<Vec<_>>().join("+"),
+                Some(port),
+                make_exit(ip),
+            );
+            audit.owner_keys = group.owners.iter().cloned().collect();
+            audit.has_unattributed = group.has_unattributed;
+            audit
+        };
+
+        // 1. Single unsaved "current" account (no saved identities) + unbound legacy browser on :7899 -> ZERO false alarm!
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-cur","emailAddress":"cur@example.invalid","organizationUuid":"org-cur"}}"#,
+        )
+        .unwrap();
+        let mut legacy_cfg = crate::browser::config::Config::default();
+        legacy_cfg.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&browser_root, &legacy_cfg).unwrap();
+        let targets_cur_legacy = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_cur_legacy.iter().filter(|t| t.source == "relay").count(), 1);
+        let grp_cl = probe::group_slot_probes(targets_cur_legacy);
+        assert_eq!(grp_cl.len(), 1);
+        let audit_cl = audit_from_group(grp_cl.values().next().unwrap(), 7899, "198.51.105.10");
+        assert!(
+            probe::exit_cluster_warnings(&[audit_cl]).is_empty(),
+            "single unsaved current + unbound legacy browser on :7899 must NOT false-alarm"
+        );
+
+        // 2. Unsaved "current" on :7899 + saved rec_a (different quota_identity) inheriting global :7899 -> MUST catch same_ip!
+        let live_cur = crate::identities::profile::read(&home);
+        let cur_qi = live_cur.quota_identity.expect("expected live quota_identity");
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![rec_a, "Acct A", "a.baga", 1i64, 1i64, &policy_json, 0i64, "u-a"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO identity_summaries(id,summary) VALUES(?1,?2)",
+            rusqlite::params![
+                rec_a,
+                serde_json::json!({"email":"other@example.invalid","quota_identity":"f".repeat(64)}).to_string()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let targets_cur_vs_saved = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_cur_vs_saved.iter().filter(|t| t.source == "relay").count(), 2);
+        let grp_cs = probe::group_slot_probes(targets_cur_vs_saved);
+        let audit_cs = audit_from_group(grp_cs.values().next().unwrap(), 7899, "198.51.105.11");
+        let w_cs = probe::exit_cluster_warnings(&[audit_cs]);
+        assert_eq!(w_cs.len(), 1);
+        assert_eq!(w_cs[0].kind, "same_ip");
+
+        // 3. Once rec_a's summary matches live .claude.json's quota_identity, "current" is NOT duplicated -> ZERO false alarm!
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE identity_summaries SET summary = ?2 WHERE id = ?1",
+            rusqlite::params![
+                rec_a,
+                serde_json::json!({"email":"cur@example.invalid","quota_identity":cur_qi}).to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![rec_a, slot_a, 1u32],
+        )
+        .unwrap();
+        drop(conn);
+        let _ = std::fs::remove_file(browser_root.join("config.json"));
+        let mut cfg_slot_a = crate::browser::config::Config::default();
+        cfg_slot_a.proxy = "socks5://127.0.0.1:7901".into();
+        crate::browser::config::save(&browser_root.join("contexts").join(slot_a), &cfg_slot_a)
+            .unwrap();
+        let targets_dedup = collect_slot_audit_targets_in(&base, Some(&home));
+        assert_eq!(targets_dedup.iter().filter(|t| t.source == "relay").count(), 1);
+        // Same owner: global-baseline relay on :7899 (.10) + OWN bound browser on :7901 (.20, same /24) -> ZERO false alarm!
+        let grp_dedup = probe::group_slot_probes(targets_dedup);
+        assert_eq!(grp_dedup.len(), 2);
+        let mut audits_own_sub = Vec::new();
+        for (idx, grp) in grp_dedup.values().enumerate() {
+            let port = if idx == 0 { 7899 } else { 7901 };
+            let ip = if idx == 0 { "198.51.105.10" } else { "198.51.105.20" };
+            audits_own_sub.push(audit_from_group(grp, port, ip));
+        }
+        assert!(
+            probe::exit_cluster_warnings(&audits_own_sub).is_empty(),
+            "single account global relay + own bound browser in same /24 must NOT false-alarm"
+        );
+
+        // 4. Global-baseline saved account on :7899 (.10) + warming card on DIFFERENT port :7902 (.30, same /24) -> MUST fire same_subnet24!
+        let mut warming_cfg = crate::browser::config::Config::default();
+        warming_cfg.proxy = "socks5://127.0.0.1:7902".into();
+        crate::browser::config::save(&browser_root.join("contexts").join(warming_slot), &warming_cfg)
+            .unwrap();
+        let targets_sub_warm = collect_slot_audit_targets_in(&base, Some(&home));
+        let grp_sw = probe::group_slot_probes(targets_sub_warm);
+        assert_eq!(grp_sw.len(), 3);
+        let audits_sw: Vec<_> = grp_sw
+            .values()
+            .enumerate()
+            .map(|(i, grp)| {
+                let port = [7899u16, 7901, 7902][i];
+                let ip = ["198.51.105.10", "198.51.105.20", "198.51.105.30"][i];
+                audit_from_group(grp, port, ip)
+            })
+            .collect();
+        let w_sw = probe::exit_cluster_warnings(&audits_sw);
+        assert!(
+            w_sw.iter().any(|w| w.kind == "same_subnet24" && w.value == "198.51.105.0/24"),
+            "global-baseline relay + warming card in same /24 on distinct ports MUST fire same_subnet24: {w_sw:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }

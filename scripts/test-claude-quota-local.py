@@ -2100,6 +2100,568 @@ class LocalQuotaTests(unittest.TestCase):
             _, hud_100 = run_hud(100, {"schema": 1, "spentThresholdPct": 95, "affinityMode": "session"})
             self.assertIn("🔄 /exit 切[Peer-B]", hud_100)
 
+    def test_statusline_aligns_subscription_expiry_and_manual_resets_calibration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home, appdata = root / "home", root / "appdata"
+            app = appdata / "ai.local.claude-local"
+            vault = app / "identity-vault"
+            home.mkdir()
+            vault.mkdir(parents=True)
+
+            # Pin a deterministic UTC timestamp (2026-06-15 18:00:00 UTC) so YYYY-MM-DD EOD grace is exact
+            now = int(datetime(2026, 6, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+            now_dt = datetime.fromtimestamp(now, timezone.utc)
+
+            acc_cur = {"accountUuid": "uuid-cur", "emailAddress": "cur@example.invalid"}
+            acc_web_exp = {"accountUuid": "uuid-wexp", "emailAddress": "wexp@example.invalid"}
+            acc_web_ren = {"accountUuid": "uuid-wren", "emailAddress": "wren@example.invalid"}
+            acc_man_exp = {"accountUuid": "uuid-mexp", "emailAddress": "mexp@example.invalid"}
+            acc_man_rst = {"accountUuid": "uuid-mrst", "emailAddress": "mrst@example.invalid"}
+            acc_man_clr = {"accountUuid": "uuid-mclr", "emailAddress": "mclr@example.invalid"}
+            acc_eod_ok = {"accountUuid": "uuid-eod", "emailAddress": "eod@example.invalid"}
+
+            qi_cur = quota.quota_identity(acc_cur)
+            qi_web_exp = quota.quota_identity(acc_web_exp)
+            qi_web_ren = quota.quota_identity(acc_web_ren)
+            qi_man_exp = quota.quota_identity(acc_man_exp)
+            qi_man_rst = quota.quota_identity(acc_man_rst)
+            qi_man_clr = quota.quota_identity(acc_man_clr)
+            qi_eod_ok = quota.quota_identity(acc_eod_ok)
+
+            id_cur = "10000000000000000000000000000001"
+            id_web_exp = "10000000000000000000000000000002"
+            id_web_ren = "10000000000000000000000000000003"
+            id_man_exp = "10000000000000000000000000000004"
+            id_man_rst = "10000000000000000000000000000005"
+            id_man_clr = "10000000000000000000000000000006"
+            id_eod_ok = "10000000000000000000000000000007"
+
+            (home / ".claude.json").write_text(json.dumps({"oauthAccount": acc_cur}), encoding="utf-8")
+
+            conn = sqlite3.connect(str(vault / "identities.sqlite"))
+            conn.executescript(
+                "CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, empty INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE identity_summaries(id TEXT PRIMARY KEY, summary TEXT NOT NULL);"
+            )
+            conn.execute("INSERT INTO state(key, value) VALUES('active', ?)", (id_cur,))
+            for rid, rname, email_s, qi in (
+                (id_cur, "Cur-Acct", "cur@example.invalid", qi_cur),
+                (id_web_exp, "WebExpired", "wexp@example.invalid", qi_web_exp),
+                (id_web_ren, "WebAutoRenew", "wren@example.invalid", qi_web_ren),
+                (id_man_exp, "ManualExpired", "mexp@example.invalid", qi_man_exp),
+                (id_man_rst, "ManualResetCard", "mrst@example.invalid", qi_man_rst),
+                (id_man_clr, "ManualClearedReset", "mclr@example.invalid", qi_man_clr),
+                (id_eod_ok, "ManualEodGraceOk", "eod@example.invalid", qi_eod_ok),
+            ):
+                conn.execute("INSERT INTO identities(id, name, empty) VALUES(?, ?, 0)", (rid, rname))
+                conn.execute(
+                    "INSERT INTO identity_summaries(id, summary) VALUES(?, ?)",
+                    (rid, json.dumps({"email": email_s, "quota_identity": qi, "plan": "Pro"})),
+                )
+            conn.commit()
+            conn.close()
+
+            # quota_web_metadata.json:
+            # - WebExpired: access_until in the past -> MUST be expired
+            # - WebAutoRenew: next_renewal in the past -> MUST NOT be expired
+            # - ManualExpired: next_renewal observed at t=1000, overridden by manual expiry at t=2000 -> MUST be expired
+            # - ManualResetCard: browser saw 0 resets at t=1000, overridden by manual remaining=2 at t=2000 -> awaiting_manual_reset
+            # - ManualClearedReset: browser saw 2 resets at t=1000, overridden by manual remaining=0 at t=2000 -> NOT awaiting_manual_reset
+            (vault / "quota_web_metadata.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "accounts": {
+                        qi_web_exp: {
+                            "billing_date_kind": "access_until",
+                            "billing_date": now - 3600,
+                            "billing_observed_at_ms": (now - 7200) * 1000,
+                        },
+                        qi_web_ren: {
+                            "billing_date_kind": "next_renewal",
+                            "billing_date": now - 3600,
+                            "billing_observed_at_ms": (now - 7200) * 1000,
+                        },
+                        qi_man_exp: {
+                            "billing_date_kind": "next_renewal",
+                            "billing_date": now + 86400 * 20,
+                            "billing_observed_at_ms": 1000,
+                        },
+                        qi_man_rst: {
+                            "manual_resets_remaining": 0,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": 1000,
+                        },
+                        qi_man_clr: {
+                            "manual_resets_remaining": 2,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": 1000,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            # manual_subscriptions.json:
+            # - ManualExpired: expiry_ymd=2026-06-13 (+EOD grace = 2026-06-14 07:59:59 UTC < now 2026-06-15 18:00 UTC) -> expired!
+            # - ManualEodGraceOk: expiry_ymd=2026-06-15 (noon UTC + 19h59m59s = 2026-06-16 07:59:59 UTC > now) -> NOT expired!
+            # - ManualResetCard: resets_by_record remaining=2 at t=2000 (> browser t=1000) -> awaiting_manual_reset!
+            # - ManualClearedReset: resets_by_identity remaining=0 at t=2000 (> browser t=1000) -> NOT awaiting_manual_reset!
+            (vault / "manual_subscriptions.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "by_identity": {
+                        qi_man_exp: {
+                            "expiry_ymd": "2026-06-13",
+                            "expiry_epoch_sec": int(datetime(2026, 6, 13, 12, 0, 0, tzinfo=timezone.utc).timestamp()),
+                            "updated_at_ms": 2000,
+                        },
+                    },
+                    "by_record": {
+                        id_eod_ok: {
+                            "expiry_ymd": "2026-06-15",
+                            "expiry_epoch_sec": int(datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp()),
+                            "updated_at_ms": 2000,
+                        },
+                    },
+                    "resets_by_identity": {
+                        qi_man_clr: {"remaining": 0, "updated_at_ms": 2000},
+                    },
+                    "resets_by_record": {
+                        id_man_rst: {"remaining": 2, "updated_at_ms": 2000},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            recs = quota._read_saved_identity_records(str(vault), now)
+            self.assertTrue(recs[id_web_exp]["subscription_expired"])
+            self.assertFalse(recs[id_web_ren]["subscription_expired"])
+            self.assertTrue(recs[id_man_exp]["subscription_expired"])
+            self.assertFalse(recs[id_eod_ok]["subscription_expired"])
+            self.assertEqual(recs[id_man_rst]["manual_resets_remaining"], 2)
+            self.assertEqual(recs[id_man_clr]["manual_resets_remaining"], 0)
+
+            # Verify newer browser observation overrides older manual reset calibration (0 beats old 2)
+            (vault / "quota_web_metadata.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "accounts": {
+                        qi_man_rst: {
+                            "manual_resets_remaining": 0,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": 5000,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            recs_newer_browser = quota._read_saved_identity_records(str(vault), now)
+            self.assertEqual(recs_newer_browser[id_man_rst]["manual_resets_remaining"], 0)
+
+            # Restore full metadata for end-to-end handle_statusline recommendation test
+            (vault / "quota_web_metadata.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "accounts": {
+                        qi_web_exp: {
+                            "billing_date_kind": "access_until",
+                            "billing_date": now - 3600,
+                            "billing_observed_at_ms": (now - 7200) * 1000,
+                        },
+                        qi_web_ren: {
+                            "billing_date_kind": "next_renewal",
+                            "billing_date": now - 3600,
+                            "billing_observed_at_ms": (now - 7200) * 1000,
+                        },
+                        qi_man_exp: {
+                            "billing_date_kind": "next_renewal",
+                            "billing_date": now + 86400 * 20,
+                            "billing_observed_at_ms": 1000,
+                        },
+                        qi_man_rst: {
+                            "manual_resets_remaining": 0,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": 1000,
+                        },
+                        qi_man_clr: {
+                            "manual_resets_remaining": 2,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": 1000,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            def mk_peer(uuid_s: str, email_s: str, qi: str, u5: int, u7: int, r7_delta: int) -> dict:
+                return {
+                    "account_uuid": uuid_s,
+                    "quota_identity": qi,
+                    "quota_source": "server_anchor",
+                    "quota_5h_source": "server_anchor",
+                    "quota_7d_source": "server_anchor",
+                    "quota_observed_at_ms": now * 1000,
+                    "auth_status": "valid",
+                    "quota_5h_used": u5,
+                    "quota_5h_reset_at": now + 3600,
+                    "quota_7d_used": u7,
+                    "quota_7d_reset_at": now + r7_delta,
+                    "server_anchor": {"accountUuid": uuid_s, "fetchedAtMs": now * 1000},
+                }
+
+            # Give expired & awaiting-reset peers MUCH better apparent quota/sooner 7d so they WOULD win if unfiltered!
+            (app / "quota_ledger.json").write_text(
+                json.dumps({
+                    "accounts": {
+                        "wexp@example.invalid": mk_peer("uuid-wexp", "wexp@example.invalid", qi_web_exp, 0, 1, 7200),
+                        "mexp@example.invalid": mk_peer("uuid-mexp", "mexp@example.invalid", qi_man_exp, 0, 2, 7200),
+                        "mrst@example.invalid": mk_peer("uuid-mrst", "mrst@example.invalid", qi_man_rst, 0, 96, 7200),
+                        "wren@example.invalid": mk_peer("uuid-wren", "wren@example.invalid", qi_web_ren, 10, 20, 86400),
+                        "eod@example.invalid": mk_peer("uuid-eod", "eod@example.invalid", qi_eod_ok, 10, 30, 172800),
+                        "mclr@example.invalid": mk_peer("uuid-mclr", "mclr@example.invalid", qi_man_clr, 10, 96, 259200),
+                    }
+                }),
+                encoding="utf-8",
+            )
+            # Threshold=95 so ManualResetCard (u7=96, manual remaining=2) triggers awaiting_manual_reset,
+            # WebExpired (access_until past) and ManualExpired (manual expiry past) are excluded,
+            # and WebAutoRenew (next_renewal past, NOT expired, soonest valid 7d) wins!
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "enabled": True,
+                    "spentThresholdPct": 95,
+                    "autoContinueOnRelay": False,
+                }),
+                encoding="utf-8",
+            )
+            class _FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now_dt if tz is not None else now_dt.replace(tzinfo=None)
+
+            payload_spent = {
+                "model": {"display_name": "Opus 5.6"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 99, "resets_at": now + 3600},
+                    "seven_day": {"used_percentage": 40, "resets_at": now + 86400},
+                },
+            }
+            env = {"USERPROFILE": str(home), "APPDATA": str(appdata), "CLAUDE_LOCAL_RELAY_ACTIVE": "1"}
+            buf = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDatetime), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_spent))), \
+                    contextlib.redirect_stdout(buf):
+                quota.handle_statusline()
+            hud = buf.getvalue().strip()
+            self.assertIn("🔄 /exit 切[WebAutoRenew]", hud)
+            self.assertNotIn("切[WebExpired]", hud)
+            self.assertNotIn("切[ManualExpired]", hud)
+            self.assertNotIn("切[ManualResetCard]", hud)
+
+            # Now exclude WebAutoRenew and ManualEodGraceOk so ManualResetCard (u7=98, manual resets=2) vs ManualClearedReset (u7=97, manual resets=0):
+            # ManualResetCard must be skipped as awaiting_manual_reset, while ManualClearedReset (cleared to 0 resets) is eligible!
+            ledger_obj = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))
+            ledger_obj["accounts"]["mrst@example.invalid"]["quota_7d_used"] = 98
+            ledger_obj["accounts"]["mclr@example.invalid"]["quota_7d_used"] = 97
+            (app / "quota_ledger.json").write_text(json.dumps(ledger_obj), encoding="utf-8")
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "enabled": True,
+                    "spentThresholdPct": 98,
+                    "excludedAccountIds": [id_web_ren, id_eod_ok],
+                }),
+                encoding="utf-8",
+            )
+            buf2 = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDatetime), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_spent))), \
+                    contextlib.redirect_stdout(buf2):
+                quota.handle_statusline()
+            self.assertIn("🔄 /exit 切[ManualClearedReset]", buf2.getvalue().strip())
+
+            # Also verify current account becoming awaiting_manual_reset (manual resets=1, u7=98, spentThresholdPct=100) triggers relay hint!
+            (vault / "manual_subscriptions.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "resets_by_identity": {
+                        qi_cur: {"remaining": 1, "updated_at_ms": 3000},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "enabled": True,
+                    "spentThresholdPct": 100,
+                    "excludedAccountIds": [id_web_exp, id_man_exp, id_man_rst, id_man_clr, id_eod_ok],
+                }),
+                encoding="utf-8",
+            )
+            payload_cur_await = {
+                "model": {"display_name": "Opus 5.6"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 20, "resets_at": now + 3600},
+                    "seven_day": {"used_percentage": 98, "resets_at": now + 86400},
+                },
+            }
+            buf3 = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDatetime), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_cur_await))), \
+                    contextlib.redirect_stdout(buf3):
+                quota.handle_statusline()
+            self.assertIn("🔄 /exit 切[WebAutoRenew]", buf3.getvalue().strip())
+
+    def test_statusline_edge_cases_unsaved_current_stale_summary_auth_refresh_and_manual_plan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home, appdata = root / "home", root / "appdata"
+            app = appdata / "ai.local.claude-local"
+            vault = app / "identity-vault"
+            (home / ".claude").mkdir(parents=True)
+            vault.mkdir(parents=True)
+
+            now = int(datetime(2026, 6, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+            now_dt = datetime.fromtimestamp(now, timezone.utc)
+
+            class _FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now_dt if tz is not None else now_dt.replace(tzinfo=None)
+
+            # Unsaved "current" account shares email with a saved org-A account, but has a distinct org-B quota_identity!
+            acc_cur_unsaved = {
+                "accountUuid": "uuid-shared",
+                "organizationUuid": "org-b",
+                "emailAddress": "shared@example.invalid",
+            }
+            acc_saved_org_a = {
+                "accountUuid": "uuid-shared",
+                "organizationUuid": "org-a",
+                "emailAddress": "shared@example.invalid",
+            }
+            acc_refreshable = {"accountUuid": "uuid-ref", "emailAddress": "ref@example.invalid"}
+            acc_dead_auth = {"accountUuid": "uuid-dead", "emailAddress": "dead@example.invalid"}
+            acc_stale_sum = {"accountUuid": "uuid-stale", "emailAddress": "stale@example.invalid"}
+            acc_mixed_grants = {"accountUuid": "uuid-mix", "emailAddress": "mix@example.invalid"}
+
+            qi_cur = quota.quota_identity(acc_cur_unsaved)
+            qi_org_a = quota.quota_identity(acc_saved_org_a)
+            qi_ref = quota.quota_identity(acc_refreshable)
+            qi_dead = quota.quota_identity(acc_dead_auth)
+            qi_stale = quota.quota_identity(acc_stale_sum)
+            qi_mix = quota.quota_identity(acc_mixed_grants)
+
+            id_org_a = "20000000000000000000000000000001"
+            id_ref = "20000000000000000000000000000002"
+            id_dead = "20000000000000000000000000000003"
+            id_stale = "20000000000000000000000000000004"
+            id_mix = "20000000000000000000000000000005"
+
+            (home / ".claude.json").write_text(json.dumps({"oauthAccount": acc_cur_unsaved}), encoding="utf-8")
+            # Live credentials report Ultra, while manual_subscriptions will test canonical vs bogus manual_plan!
+            (home / ".claude" / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"subscriptionType": "ultra", "rateLimitTier": "ultra"}}),
+                encoding="utf-8",
+            )
+
+            conn = sqlite3.connect(str(vault / "identities.sqlite"))
+            conn.executescript(
+                "CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, empty INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE identity_summaries(id TEXT PRIMARY KEY, summary TEXT NOT NULL);"
+            )
+            for rid, rname, sdata in (
+                (id_org_a, "SavedOrgA", {"email": "shared@example.invalid", "quota_identity": qi_org_a, "plan": "Pro"}),
+                # Refreshable expired saved account: quota_ledger only stores auth_status="expired" (no auth_has_refresh),
+                # while identity_summaries carries auth_has_refresh=True!
+                (id_ref, "RefreshablePeer", {"email": "ref@example.invalid", "quota_identity": qi_ref, "plan": "Pro", "auth_status": "expired", "auth_has_refresh": True}),
+                # Dead expired saved account without refresh token
+                (id_dead, "DeadAuthPeer", {"email": "dead@example.invalid", "quota_identity": qi_dead, "plan": "Pro", "auth_status": "expired", "auth_has_refresh": False}),
+                # Stale identity_summaries still holds manual_resets_remaining=2, while quota_web_metadata.json cleared it!
+                (id_stale, "StaleSummaryPeer", {"email": "stale@example.invalid", "quota_identity": qi_stale, "plan": "Pro", "manual_resets_remaining": 2, "manual_resets_observed_at_ms": 9000}),
+                # Mixed expired + future grants in quota_web_metadata.json
+                (id_mix, "MixedGrantsPeer", {"email": "mix@example.invalid", "quota_identity": qi_mix, "plan": "Pro"}),
+            ):
+                conn.execute("INSERT INTO identities(id, name, empty) VALUES(?, ?, 0)", (rid, rname))
+                conn.execute("INSERT INTO identity_summaries(id, summary) VALUES(?, ?)", (rid, json.dumps(sdata)))
+            conn.commit()
+            conn.close()
+
+            (vault / "quota_web_metadata.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "accounts": {
+                        # Unsaved current (org-B): access_until expired!
+                        qi_cur: {
+                            "billing_date_kind": "access_until",
+                            "billing_date": now - 600,
+                            "billing_observed_at_ms": (now - 1200) * 1000,
+                        },
+                        # StaleSummaryPeer: valid_until is invalid (<=0) -> browser resets cleared to 0, must NOT leak stale sobj=2!
+                        qi_stale: {
+                            "manual_resets_remaining": 2,
+                            "manual_resets_valid_until": 0,
+                            "manual_resets_observed_at_ms": (now - 100) * 1000,
+                        },
+                        # MixedGrantsPeer: 2 expired + 1 future slice -> active count trims to 1 (>0)
+                        qi_mix: {
+                            "manual_resets_remaining": 3,
+                            "manual_resets_valid_until": now + 3600,
+                            "manual_resets_observed_at_ms": (now - 1000) * 1000,
+                            "manual_resets_grants": [
+                                {"resets_left": 2, "ends_at": now - 60},
+                                {"resets_left": 1, "ends_at": now + 7200},
+                            ],
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            # Also test reversed updated_at_ms between by_identity (t=1000) and by_record (t=3000): by_record MUST win!
+            # And bogus/auto manual_plan MUST be rejected!
+            (vault / "manual_subscriptions.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "resets_by_identity": {
+                        qi_stale: {"remaining": 3, "updated_at_ms": 1000},
+                    },
+                    "resets_by_record": {
+                        id_stale: {"remaining": 0, "updated_at_ms": 3000},
+                    },
+                    "plan_by_identity": {
+                        qi_org_a: {"manual_plan": "auto", "updated_at_ms": 2000},
+                        qi_ref: {"manual_plan": "NotARealPlan", "updated_at_ms": 2000},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            recs = quota._read_saved_identity_records(str(vault), now)
+            # StaleSummaryPeer: web metadata cleared invalid reset, newer resets_by_record=0 beats older resets_by_identity=3
+            self.assertEqual(recs[id_stale]["manual_resets_remaining"], 0)
+            # MixedGrantsPeer: 2 expired + 1 future -> trims to 1
+            self.assertEqual(recs[id_mix]["manual_resets_remaining"], 1)
+            # Invalid/auto manual_plan rejected, keeping original "Pro"
+            self.assertEqual(recs[id_org_a]["plan"], "Pro")
+            self.assertEqual(recs[id_ref]["plan"], "Pro")
+            # Auth metadata projected from identity_summaries
+            self.assertTrue(recs[id_ref]["auth_has_refresh"])
+            self.assertFalse(recs[id_dead]["auth_has_refresh"])
+
+            def mk_peer(uuid_s: str, qi: str, u5: int, u7: int, r7_delta: int, auth_st: str = "valid") -> dict:
+                return {
+                    "account_uuid": uuid_s,
+                    "quota_identity": qi,
+                    "quota_source": "server_anchor",
+                    "quota_5h_source": "server_anchor",
+                    "quota_7d_source": "server_anchor",
+                    "quota_observed_at_ms": now * 1000,
+                    "auth_status": auth_st,
+                    "quota_5h_used": u5,
+                    "quota_5h_reset_at": now + 3600,
+                    "quota_7d_used": u7,
+                    "quota_7d_reset_at": now + r7_delta,
+                    "server_anchor": {"accountUuid": uuid_s, "fetchedAtMs": now * 1000},
+                }
+
+            # DeadAuthPeer has best apparent quota (u5=0, u7=1) -> MUST be excluded!
+            # RefreshablePeer has auth_status="expired" in ledger (no auth_has_refresh in ledger!),
+            # but auth_has_refresh=True in identity_summaries -> MUST remain eligible and WIN!
+            (app / "quota_ledger.json").write_text(
+                json.dumps({
+                    "accounts": {
+                        "dead@example.invalid": mk_peer("uuid-dead", qi_dead, 0, 1, 7200, auth_st="expired"),
+                        "ref@example.invalid": mk_peer("uuid-ref", qi_ref, 5, 10, 14400, auth_st="expired"),
+                        "stale@example.invalid": mk_peer("uuid-stale", qi_stale, 10, 96, 86400, auth_st="valid"),
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({"schema": 1, "enabled": True, "spentThresholdPct": 98}),
+                encoding="utf-8",
+            )
+            # Current is unsaved org-B with healthy 5h=10% / 7d=10%, YET access_until expired -> MUST trigger relay_due!
+            # Also must NOT display SavedOrgA's name (different org under same email)!
+            payload_healthy_cur = {
+                "model": {"display_name": "Opus 5.6"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 10, "resets_at": now + 3600},
+                    "seven_day": {"used_percentage": 10, "resets_at": now + 86400},
+                },
+            }
+            env = {"USERPROFILE": str(home), "APPDATA": str(appdata), "CLAUDE_LOCAL_RELAY_ACTIVE": "1"}
+            buf = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDatetime), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_healthy_cur))), \
+                    contextlib.redirect_stdout(buf):
+                quota.handle_statusline()
+            hud = buf.getvalue().strip()
+            self.assertNotIn("🔗 SavedOrgA", hud)
+            self.assertIn("🔄 /exit 切[RefreshablePeer]", hud)
+            self.assertNotIn("切[DeadAuthPeer]", hud)
+
+            # Verify valid manual_plan="Pro" overrides live Ultra credentials to disable 5h ∞ on managed slot!
+            slot_id = "20000000000000000000000000000099"
+            slot_dir = app / "cli-slots" / slot_id
+            slot_dir.mkdir(parents=True)
+            acc_slot = {"accountUuid": "uuid-slot-u", "emailAddress": "slotu@example.invalid"}
+            qi_slot = quota.quota_identity(acc_slot)
+            (slot_dir / ".claude.json").write_text(json.dumps({"oauthAccount": acc_slot}), encoding="utf-8")
+            (slot_dir / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"subscriptionType": "ultra"}}),
+                encoding="utf-8",
+            )
+            (vault / "manual_subscriptions.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "plan_by_identity": {
+                        qi_slot: {"manual_plan": "Pro", "updated_at_ms": 5000},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (app / "quota_ledger.json").write_text(
+                json.dumps({
+                    "accounts": {
+                        "slotu@example.invalid": {
+                            "account_uuid": "uuid-slot-u",
+                            "quota_identity": qi_slot,
+                            "plan": "Ultra",
+                            "quota_no_5h_limit": True,
+                            "quota_7d_used": 20,
+                            "quota_7d_reset_at": now + 86400,
+                            "quota_7d_source": "server_anchor",
+                            "quota_7d_observed_at_ms": now * 1000,
+                            "server_anchor": {"accountUuid": "uuid-slot-u", "fetchedAtMs": now * 1000, "no_five_hour": True},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            slot_buf = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDatetime), \
+                    patch.dict(os.environ, {"USERPROFILE": str(home), "APPDATA": str(appdata), "CLAUDE_CONFIG_DIR": str(slot_dir)}, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps({"model": {"display_name": "Sonnet 5.6"}, "rate_limits": {"seven_day": {"used_percentage": 20, "resets_at": now + 86400}}}))), \
+                    contextlib.redirect_stdout(slot_buf):
+                quota.handle_statusline()
+            self.assertNotIn("5h ∞", slot_buf.getvalue())
+            self.assertIn("5h --", slot_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

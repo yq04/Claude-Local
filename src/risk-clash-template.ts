@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Mihomo TCP/本地端口、槽位策略组与可选备注和双跳选项。
- * [OUTPUT]: 桌面防泄露模板及 2–12 槽位的只读监听、规则与双跳合并 YAML，以及端口/策略组校验结果。
- * [POS]: 网络配置与风控页共享的纯模板模块，不读取配置或写入系统。
+ * [OUTPUT]: 单一真源 Claude/KYC/反欺诈域名（含 `DESKTOP_SUPPORT_DOMAINS`）、官方 AS399358 CIDR 与 NO_PROXY 保护清单（桌面/移动/CLI 审计与 AI 提示词共用）、桌面防泄露模板及 2–12 槽位的只读监听、规则与双跳合并 YAML，以及端口/策略组校验结果。
+ * [POS]: 网络配置与风控页共享的纯模板与规则单一真源模块，不读取配置或写入系统。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 export const DEFAULT_DEDICATED_LISTENER_PORT = 7899;
@@ -10,7 +10,7 @@ export function isValidBridgePort(port: number): boolean {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
 }
 
-const DESKTOP_CLAUDE_DOMAINS = [
+export const ANTHROPIC_CORE_DOMAINS = [
   'claude.ai',
   'a-cdn.claude.ai',
   'claude.com',
@@ -42,7 +42,12 @@ const DESKTOP_CLAUDE_DOMAINS = [
   'claude.com.cdn.cloudflare.net',
 ] as const;
 
-const DESKTOP_SERVICE_DOMAINS = [
+export const PROTECTED_NO_PROXY_DOMAINS = [
+  ...ANTHROPIC_CORE_DOMAINS,
+  'datadoghq.com',
+] as const;
+
+export const ANTHROPIC_SERVICE_DOMAINS = [
   'http-intake.logs.us5.datadoghq.com',
   'us5.datadoghq.com',
   'datadoghq.com',
@@ -78,6 +83,7 @@ const DESKTOP_SERVICE_DOMAINS = [
   'hexagon-cdn.com',
   'hexagon-analytics.com',
   'sentry.io',
+  'segment.io',
   'intercom.io',
   'intercomcdn.com',
   'intercomassets.com',
@@ -91,7 +97,7 @@ const DESKTOP_SERVICE_DOMAINS = [
   'beyondwickedmapping.org',
 ] as const;
 
-const DESKTOP_SUPPORT_DOMAINS = [
+export const DESKTOP_SUPPORT_DOMAINS = [
   'openai.com',
   'chatgpt.com',
   'oaistatic.com',
@@ -106,21 +112,21 @@ const DESKTOP_SUPPORT_DOMAINS = [
 ] as const;
 
 const MULTI_PORT_CLASH_DOMAINS = [
-  ...DESKTOP_CLAUDE_DOMAINS,
-  ...DESKTOP_SERVICE_DOMAINS,
+  ...ANTHROPIC_CORE_DOMAINS,
+  ...ANTHROPIC_SERVICE_DOMAINS,
   ...DESKTOP_SUPPORT_DOMAINS,
 ] as const;
 
 // Exact Web/App Push token endpoints: safe to route to residential exit in single-slot or soft-fallback mode,
 // intentionally excluded from `REJECT-DROP` in multi-port `tunFailClosed` mode to avoid breaking non-Claude Chrome FCM push.
-const DESKTOP_PUSH_EXACT_DOMAINS = [
+export const ANTHROPIC_PUSH_EXACT_DOMAINS = [
   'fcmtoken.googleapis.com',
   'firebaseinstallations.googleapis.com',
 ] as const;
 
 // Official Anthropic-owned IPv4 blocks (AS399358 Inbound/Outbound; excludes shared GCP 34.8.0.0/16).
 // Always emitted AFTER domain rules with `,no-resolve` so Mihomo never triggers premature DNS resolution.
-const ANTHROPIC_OFFICIAL_IPV4_CIDRS = [
+export const ANTHROPIC_OFFICIAL_IPV4_CIDRS = [
   '160.79.104.0/21',
   '153.61.208.0/20',
   '153.61.224.0/22',
@@ -220,10 +226,10 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  # 3. Claude / Anthropic 全矩阵 29 域名 + Datadog 日志/RUM 遥测 + Persona/Yoti KYC + Stripe / PayPal 支付 + Sift/Hexagon 风控探针同源家宽',
       '  # （若 Mihomo 已启用 GeoSite 库，亦可额外取消下一行注释启用 GEOSITE,anthropic 兜底）',
       '  # - GEOSITE,anthropic,<你的静态家宽节点名称>',
-      ...DESKTOP_CLAUDE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
+      ...ANTHROPIC_CORE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
       '  - DOMAIN-KEYWORD,datadoghq,<你的静态家宽节点名称>',
-      ...DESKTOP_SERVICE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
-      ...DESKTOP_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},<你的静态家宽节点名称>`),
+      ...ANTHROPIC_SERVICE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
+      ...ANTHROPIC_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},<你的静态家宽节点名称>`),
       ...ANTHROPIC_OFFICIAL_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},<你的静态家宽节点名称>,no-resolve`),
       '  # 4. Claude Code 协同调用 Codex / OpenAI 时的同源出口防割裂',
       ...DESKTOP_SUPPORT_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
@@ -389,7 +395,7 @@ export function buildMultiPortClashYaml(opts?: {
     '  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
     `  - DOMAIN-KEYWORD,datadoghq,${tunTarget}`,
     ...MULTI_PORT_CLASH_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},${tunTarget}`),
-    ...(tunFailClosed ? [] : DESKTOP_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},${tunTarget}`)),
+    ...(tunFailClosed ? [] : ANTHROPIC_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},${tunTarget}`)),
     ...ANTHROPIC_OFFICIAL_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},${tunTarget},no-resolve`),
   ];
 

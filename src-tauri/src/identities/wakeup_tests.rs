@@ -641,6 +641,7 @@ fn candidate_route_projection_never_scans_browsers_and_dispatch_scans_once() {
     assert_eq!(scans.get(), 0);
     // Dispatch-time cap check performs exactly one browser snapshot.
     let idle = RouteView {
+        active_id: "current",
         cli_running: false,
         current_proxy: None,
         busy_slots: vec![],
@@ -648,6 +649,7 @@ fn candidate_route_projection_never_scans_browsers_and_dispatch_scans_once() {
     assert!(!exit_capped(&ctx, &idle, "http://slot.invalid:8080", &mut scan));
     assert_eq!(scans.get(), 1);
     let busy = RouteView {
+        active_id: "current",
         cli_running: true,
         current_proxy: None,
         busy_slots: vec![("slot-b", None)],
@@ -740,6 +742,174 @@ fn proxy_context_load_in_uses_proxy_baseline_instead_of_active_slot_override() {
         ),
         ("http://127.0.0.1:7899".to_string(), false)
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exit_cap_deduplicates_owner_and_ignores_candidate_own_bound_browser() {
+    let dir = std::env::temp_dir().join(format!(
+        "claude-local-wakeup-owner-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let app = dir.join("app");
+    let vault = app.join("identity-vault");
+    let browser_root = app.join("browser");
+    let slot_a = "11111111111111111111111111111111";
+    let rec_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let rec_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let scope_a = browser_root.join("contexts").join(slot_a);
+    let profile_a = scope_a.join("profile");
+    std::fs::create_dir_all(&profile_a).unwrap();
+    let mut browser_cfg = crate::browser::config::Config::default();
+    browser_cfg.proxy = "http://127.0.0.1:7899".into();
+    crate::browser::config::save(&scope_a, &browser_cfg).unwrap();
+
+    let db = crate::identities::database::Database::open(&vault).unwrap();
+    db.connection
+        .execute(
+            "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![
+                rec_a,
+                "Acct A",
+                "a.baga",
+                1i64,
+                1i64,
+                serde_json::to_string(&crate::identities::Policy::default()).unwrap(),
+                0i64,
+                "u-a",
+            ],
+        )
+        .unwrap();
+    db.connection
+        .execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![rec_a, slot_a, 1u32],
+        )
+        .unwrap();
+    drop(db);
+
+    let mut relay_cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+    relay_cfg.max_same_exit_concurrency = 1;
+    relay_cfg.slot_proxies.insert(rec_a.into(), "http://127.0.0.1:7899".into());
+    relay_cfg.slot_proxies.insert(rec_b.into(), "http://127.0.0.1:7899".into());
+    crate::identities::orchestrator::save_config(&app, &relay_cfg).unwrap();
+
+    let ctx = ProxyContext::load_in(Some(app.clone()), None);
+    let view = RouteView {
+        active_id: rec_a,
+        cli_running: false,
+        current_proxy: None,
+        busy_slots: vec![],
+    };
+    let mut scan = |_root: &Path| vec![(slot_a.to_string(), profile_a.clone())];
+
+    // Candidate rec_a owns slot_a -> its own bound browser MUST NOT self-block its 5h wakeup.
+    assert!(!exit_capped_for_candidate(
+        &ctx,
+        &view,
+        Some(rec_a),
+        "http://127.0.0.1:7899",
+        &mut scan,
+    ));
+    // Candidate rec_b does NOT own slot_a -> blocked by rec_a's running browser on :7899.
+    assert!(exit_capped_for_candidate(
+        &ctx,
+        &view,
+        Some(rec_b),
+        "http://127.0.0.1:7899",
+        &mut scan,
+    ));
+
+    // When rec_a's CLI AND rec_a's bound browser are BOTH active on :7899, they count as 1 identity (not 2).
+    let mut relay_cfg2 = relay_cfg.clone();
+    relay_cfg2.max_same_exit_concurrency = 2;
+    crate::identities::orchestrator::save_config(&app, &relay_cfg2).unwrap();
+    let ctx2 = ProxyContext::load_in(Some(app.clone()), None);
+    let view_cli = RouteView {
+        active_id: rec_a,
+        cli_running: true,
+        current_proxy: Some("http://127.0.0.1:7899"),
+        busy_slots: vec![],
+    };
+    assert!(!exit_capped_for_candidate(
+        &ctx2,
+        &view_cli,
+        Some(rec_b),
+        "http://127.0.0.1:7899",
+        &mut scan,
+    ));
+
+    // Empty/whitespace current_proxy or busy_slots summary_proxy MUST fall back to claude_dir_proxy.
+    let mut ctx_blank = ProxyContext {
+        app_data_dir: None,
+        relay_cfg: crate::identities::orchestrator::SmartRelayConfig::default(),
+        claude_dir_proxy: Some("http://127.0.0.1:7899".into()),
+    };
+    ctx_blank.relay_cfg.max_same_exit_concurrency = 1;
+    let view_blank_cli = RouteView {
+        active_id: rec_a,
+        cli_running: true,
+        current_proxy: Some("   "),
+        busy_slots: vec![],
+    };
+    let mut no_browsers = |_root: &Path| Vec::new();
+    assert!(
+        exit_capped_for_candidate(
+            &ctx_blank,
+            &view_blank_cli,
+            Some(rec_b),
+            "http://127.0.0.1:7899",
+            &mut no_browsers,
+        ),
+        "blank current_proxy must fall back to claude_dir_proxy :7899 and cap other candidate"
+    );
+    let view_blank_slot = RouteView {
+        active_id: rec_a,
+        cli_running: false,
+        current_proxy: None,
+        busy_slots: vec![(rec_a, Some(""))],
+    };
+    assert!(
+        exit_capped_for_candidate(
+            &ctx_blank,
+            &view_blank_slot,
+            Some(rec_b),
+            "http://127.0.0.1:7899",
+            &mut no_browsers,
+        ),
+        "empty busy_slots summary_proxy must fall back to claude_dir_proxy :7899 and cap other candidate"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_limit_wakeup_propagates_sunk_order_in_sink_to_end_mode() {
+    let dir = std::env::temp_dir().join(format!(
+        "claude-local-wakeup-sink-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let rec_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let now_sec = 1_760_000_000u64;
+
+    let mut cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+    cfg.rate_limit_mode = "sink_to_end".into();
+    cfg.sunk_order.insert(rec_a.into(), 1);
+    cfg.sunk_order.insert(rec_b.into(), 2);
+    crate::identities::orchestrator::save_config(&dir, &cfg).unwrap();
+
+    propagate_rate_limit_cooldown_in(&dir, rec_a, Some((now_sec + 300) * 1000), now_sec * 1000)
+        .unwrap();
+    let after = crate::identities::orchestrator::load_config(&dir);
+    assert_eq!(after.sunk_order.get(rec_b).copied(), Some(2));
+    assert_eq!(after.sunk_order.get(rec_a).copied(), Some(3));
+    assert_eq!(after.cooldown_until_sec.get(rec_a).copied(), Some(now_sec + 300));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

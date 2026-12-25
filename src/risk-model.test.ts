@@ -5,8 +5,19 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import {expect, test} from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {translate} from './i18n';
 import {encodeQrMatrix, renderQrSvgPath} from './qrcode-svg';
+import {
+  ANTHROPIC_CORE_DOMAINS,
+  ANTHROPIC_OFFICIAL_IPV4_CIDRS,
+  ANTHROPIC_PUSH_EXACT_DOMAINS,
+  ANTHROPIC_SERVICE_DOMAINS,
+  DESKTOP_SUPPORT_DOMAINS,
+  PROTECTED_NO_PROXY_DOMAINS,
+} from './risk-clash-template';
 import {
   areCliAndBrowserProxiesAligned,
   auditClaudeCliSecurityBoundary,
@@ -42,7 +53,7 @@ import {
   type LocalRiskSnapshot,
 } from './risk-model';
 import {createWarmingDraft, editWarmingDraft, warmingStageSopKey} from './warming-model';
-import {buildAiProxyPrompt} from './vps';
+import {buildAiProxyPrompt, collectImportedLocalPorts} from './vps';
 
 test('RFC1918 validator strictly accepts private LAN hosts and rejects WAN, loopback, WSL network base and Fake-IP', () => {
   expect(isValidRfc1918Ipv4('192.168.1.25')).toBe(true);
@@ -1565,4 +1576,137 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
       }).proxy_env_complete,
     ).toBe(false);
   }
+});
+
+test('desktop and mobile anti-leak rules share single source of truth including segment.io and AS399358 CIDRs', () => {
+  const desktop = buildDesktopMihomoAntiLeakYaml(7899).configText;
+  const multi = buildMultiPortClashYaml({count: 2, startPort: 7899}).yaml;
+  const shadowrocket = buildShadowrocketUniversalAntiLeakConf().configText;
+  for (const snippet of [desktop, multi, shadowrocket]) {
+    expect(snippet).toContain('segment.io');
+    expect(snippet).toContain('segment.com');
+    expect(snippet).toContain('160.79.104.0/21');
+    expect(snippet).toContain('153.61.208.0/20');
+    expect(snippet).toContain('153.61.224.0/22');
+  }
+
+  // Both bilingual AI proxy prompts and Desktop DNS fix prompts must stay 1:1 with the single source of truth.
+  const prompts = [
+    buildAiProxyPrompt('zh'),
+    buildAiProxyPrompt('en'),
+    buildDesktopDnsFixPrompt({locale: 'zh', dedicatedPort: 7899}),
+    buildDesktopDnsFixPrompt({locale: 'en', dedicatedPort: 7899}),
+  ];
+  const allSingleSourceDomains = [
+    ...ANTHROPIC_CORE_DOMAINS,
+    ...ANTHROPIC_SERVICE_DOMAINS,
+    ...ANTHROPIC_PUSH_EXACT_DOMAINS,
+    ...DESKTOP_SUPPORT_DOMAINS,
+  ];
+  for (const prompt of prompts) {
+    for (const domain of allSingleSourceDomains) {
+      expect(prompt).toContain(domain);
+    }
+    for (const cidr of ANTHROPIC_OFFICIAL_IPV4_CIDRS) {
+      expect(prompt).toContain(cidr);
+    }
+  }
+});
+
+test('collectImportedLocalPorts imports unbound SmartRelay slotProxies alongside bound browsers and warming cards', () => {
+  const identities = {
+    records: [
+      {id: 'rec-browser-only', name: 'Browser Only', saved_at: 1, bytes: 1, policy: {} as never},
+      {id: 'rec-relay-only', name: 'Relay Only', saved_at: 2, bytes: 1, policy: {} as never},
+      {id: 'rec-both-same', name: 'Both Same', saved_at: 3, bytes: 1, policy: {} as never},
+      {id: 'rec-both-diff', name: 'Both Diff', saved_at: 4, bytes: 1, policy: {} as never},
+      {id: 'rec-remote', name: 'Remote Proxy', saved_at: 5, bytes: 1, policy: {} as never},
+    ],
+    browser: {
+      enabled: true,
+      bound_ids: ['rec-browser-only', 'rec-both-same', 'rec-both-diff'],
+    },
+    slot_browser_proxies: {
+      'rec-browser-only': {proxy: 'socks5://127.0.0.1:7899', running: false},
+      // Stale unbound entry for rec-relay-only must NOT leak through when not in bound_ids
+      'rec-relay-only': {proxy: 'socks5://127.0.0.1:7999', running: false},
+      'rec-both-same': {proxy: 'socks5://127.0.0.1:7902', running: false},
+      'rec-both-diff': {proxy: 'socks5://localhost:7903', running: false},
+    },
+    warming_cards: [
+      {id: 'warm-1', name: 'Warm 1', note: 'US-West', proxy_local_port: 7905} as never,
+    ],
+  };
+  const relayConfig = {
+    slotProxies: {
+      'rec-relay-only': 'http://127.0.0.1:7901',
+      'rec-both-same': 'http://127.0.0.1:7902',
+      'rec-both-diff': 'http://[::1]:7904',
+      'rec-remote': 'http://198.51.100.10:8080',
+    },
+  };
+
+  const rows = collectImportedLocalPorts(identities, relayConfig, false);
+  expect(rows).toEqual([
+    {port: '7899', note: 'Browser Only'},
+    {port: '7901', note: 'Relay Only'},
+    {port: '7902', note: 'Both Same'},
+    {port: '7903', note: 'Both Diff'},
+    {port: '7904', note: 'Both Diff'},
+    {port: '7905', note: 'US-West'},
+  ]);
+
+  const masked = collectImportedLocalPorts(identities, relayConfig, true);
+  expect(masked.map(r => r.port)).toEqual(['7899', '7901', '7902', '7903', '7904', '7905']);
+  expect(masked.every(r => r.note === '')).toBe(true);
+
+  // Deduplicates overlapping notes on the same port across bound browser + unbound slotProxies + warming card,
+  // ignores non-loopback/privileged/invalid ports, and works gracefully when relayConfig is null.
+  const deduped = collectImportedLocalPorts(
+    {
+      records: [
+        {id: 'a', name: 'Alpha', saved_at: 1, bytes: 1, policy: {} as never},
+        {id: 'b', name: 'Beta', saved_at: 2, bytes: 1, policy: {} as never},
+      ],
+      browser: {enabled: true, bound_ids: ['a']},
+      slot_browser_proxies: {a: {proxy: 'socks5://127.0.0.1:7899', running: false}},
+      warming_cards: [
+        {id: 'w1', name: 'WarmA', note: '', proxy_local_port: 7899} as never,
+        {id: 'w2', name: 'InvalidLow', note: '', proxy_local_port: 80} as never,
+      ],
+    },
+    {slotProxies: {b: 'http://127.0.0.1:7899'}},
+    false,
+  );
+  expect(deduped).toEqual([{port: '7899', note: 'Alpha / Beta / WarmA'}]);
+
+  const noRelay = collectImportedLocalPorts(identities, null, false);
+  expect(noRelay.map(r => r.port)).toEqual(['7899', '7902', '7903', '7905']);
+});
+
+test('cross-end 30-domain NO_PROXY protection list stays 1:1 identical across TS, Rust store.rs, and PowerShell claude-relay.ps1', () => {
+  const fromModule = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const repoRoot = fs.existsSync(path.join(fromModule, 'src-tauri/src/identities/store.rs'))
+    ? fromModule
+    : process.cwd();
+  const rustStoreSrc = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/identities/store.rs'), 'utf8');
+  const psRelaySrc = fs.readFileSync(path.join(repoRoot, 'scripts/claude-relay.ps1'), 'utf8');
+
+  const rustMatch = rustStoreSrc.match(/pub\(crate\)\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
+  expect(rustMatch).not.toBeNull();
+  const rustDomains = [...rustMatch![1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+
+  const psMatch = psRelaySrc.match(/\$script:RelayProtectedNoProxyDomains\s*=\s*@\(([\s\S]*?)\)/);
+  expect(psMatch).not.toBeNull();
+  const psDomains = [...psMatch![1].matchAll(/'([^']+)'/g)].map(m => m[1]);
+
+  const tsDomains = [...PROTECTED_NO_PROXY_DOMAINS];
+  expect(tsDomains.length).toBe(30);
+  expect(rustDomains.length).toBe(30);
+  expect(psDomains.length).toBe(30);
+  expect(new Set(tsDomains).size).toBe(30);
+  expect(new Set(rustDomains).size).toBe(30);
+  expect(new Set(psDomains).size).toBe(30);
+  expect([...rustDomains].sort()).toEqual([...tsDomains].sort());
+  expect([...psDomains].sort()).toEqual([...tsDomains].sort());
 });

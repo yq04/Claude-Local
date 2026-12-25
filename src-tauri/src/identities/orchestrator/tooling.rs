@@ -1,5 +1,5 @@
 // [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务及可选交接 cwd/session_id 与启动工作目录。
-// [OUTPUT]: 原生 relay_switch 切号（含防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、3000ms / 150ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
+// [OUTPUT]: 原生 relay_switch 切号（单次池评估去重、防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、3000ms / 150ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁且 `preferred_recovered` 切回保留健康出站备号与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
 // [POS]: orchestrator CLI 工具与主配置切号执行层；所有写盘经 private 边界并严格校验符号链接。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -230,7 +230,7 @@ pub(crate) fn relay_switch_scoped_in(
 
     let mut cfg = load_config(app_data_dir);
 
-    let pre_eval = match evaluate_pool(
+    let eval = match evaluate_pool(
         app_data_dir,
         vault,
         home,
@@ -266,12 +266,11 @@ pub(crate) fn relay_switch_scoped_in(
     let mut effective_from = from_record_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(pre_eval.active.as_str())
+        .unwrap_or(eval.active.as_str())
         .to_string();
 
     let outgoing_r5 = if valid_id(&effective_from) {
-        pre_eval
-            .accounts
+        eval.accounts
             .iter()
             .find(|a| a.id == effective_from)
             .and_then(|a| a.quota_5h_reset_at)
@@ -295,39 +294,6 @@ pub(crate) fn relay_switch_scoped_in(
     };
 
     let pending_rate_limit_penalty = rate_limited == Some(true) && valid_id(&effective_from);
-
-    let eval = match evaluate_pool(
-        app_data_dir,
-        vault,
-        home,
-        now_sec,
-        procs,
-        threshold_override,
-        strategy_override,
-    ) {
-        Ok(ev) => ev,
-        Err(e) => {
-            return RelaySwitchResult {
-                schema: 1,
-                ok: false,
-                switched: false,
-                from_record_id: Some(effective_from),
-                from_name: Some(pre_eval.active_name),
-                target_id: None,
-                target_name: None,
-                target_effective_rem: None,
-                reason: Some(e.clone()),
-                error: Some(e),
-                soonest_reset_ts: None,
-                soonest_reset_eta_sec: None,
-                soonest_reset_name: None,
-                awaiting_reset_accounts: pre_eval.awaiting_reset_accounts,
-                reset_card_accounts: pre_eval.reset_card_accounts,
-                handoff_md_path: None,
-                handoff_json_path: None,
-            }
-        }
-    };
 
     if eval.recovery.is_some() {
         return RelaySwitchResult {
@@ -530,6 +496,10 @@ pub(crate) fn relay_switch_scoped_in(
         }
     }
 
+    let is_preferred_return = rate_limited != Some(true)
+        && eval.relay_trigger_kind.as_deref() == Some("preferred_recovered")
+        && eval.preferred_return_target.as_deref() == Some(target_id.as_str());
+
     let next_tick = cfg
         .rotation_tick
         .values()
@@ -555,6 +525,7 @@ pub(crate) fn relay_switch_scoped_in(
     } else if cfg.rate_limit_mode == "sink_to_end"
         && valid_id(&effective_from)
         && rate_limited != Some(true)
+        && !is_preferred_return
     {
         let next_sink = cfg
             .sunk_order
@@ -569,7 +540,7 @@ pub(crate) fn relay_switch_scoped_in(
         cfg.no_return_account_id = None;
         cfg.no_return_until_sec = 0;
     }
-    if valid_id(&effective_from) && effective_from != target_id {
+    if valid_id(&effective_from) && effective_from != target_id && !is_preferred_return {
         if let Some(r5) = outgoing_r5 {
             cfg.no_return_account_id = Some(effective_from.clone());
             cfg.no_return_until_sec = r5;
@@ -582,9 +553,7 @@ pub(crate) fn relay_switch_scoped_in(
 
     let reason = if rate_limited == Some(true) {
         "rate_limited"
-    } else if eval.relay_trigger_kind.as_deref() == Some("preferred_recovered")
-        && eval.preferred_return_target.as_deref() == Some(target_id.as_str())
-    {
+    } else if is_preferred_return {
         "preferred_recovered"
     } else {
         "threshold_reached"

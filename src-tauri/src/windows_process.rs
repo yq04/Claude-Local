@@ -1,5 +1,5 @@
 // [INPUT]: Win32 Toolhelp/进程句柄、当前用户 SID、精确 CLI 入口与独立浏览器资料路径。
-// [OUTPUT]: Claude 进程零侵入识别与角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop；栈缓冲优先路径查询、仅在存在 Claude 候选时构建父子进程树、PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE + NtQueryInformationProcess(ProcessCommandLineInformation = 60) 零 VM_READ + (pid, created) 缓存 + 交互式 CLI 存活子 Shell 树采样）、node/bun 与带 (pid, created_100ns) 进程级缓存及单快照批量托管资料探活（running_chrome_profiles）的浏览器参数识别、创建时间/所有权复核后的同步等待结束（1500ms 句柄排空）、5 重校验受限浏览器进程树强杀兜底（terminate_browser_profile_tree），及以文件句柄标识匹配关闭与只读可见窗口采样。
+// [OUTPUT]: Claude 进程零侵入识别与角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop；含 `--ant-search-server`/`--ripgrep` 辅助进程归类为 BackgroundWorker 与 `parent_pid` 采集、栈缓冲优先路径查询、仅在存在 Claude 候选时构建父子进程树、PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE + NtQueryInformationProcess(ProcessCommandLineInformation = 60) 零 VM_READ + (pid, created) 缓存 + 交互式 CLI 存活子 Shell 树采样）、node/bun 与带 (pid, created_100ns) 进程级缓存及单快照批量托管资料探活（running_chrome_profiles）的浏览器参数识别、创建时间/所有权复核后的同步等待结束（1500ms 句柄排空）、5 重校验受限浏览器进程树强杀兜底（terminate_browser_profile_tree），及以文件句柄标识匹配关闭与只读可见窗口采样。
 // [POS]: Windows 进程边界；原生二进制与受管浏览器免 PROCESS_VM_READ/ReadProcessMemory；参数仅用于角色分类与 node/bun/chrome 判定，原始命令行不返回 UI。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{current_sid, input, process_sid, response};
@@ -465,6 +465,10 @@ fn classify_cli_role(cli_args: &[String]) -> (ClaudeProcessRole, bool) {
             || s.starts_with("--bg-spare=")
             || s == "--daemon-worker"
             || s.starts_with("--daemon-worker=")
+            || s == "--ant-search-server"
+            || s.starts_with("--ant-search-server=")
+            || s == "--ripgrep"
+            || s.starts_with("--ripgrep=")
         {
             return (ClaudeProcessRole::BackgroundWorker, false);
         }
@@ -728,11 +732,13 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
         } else {
             Vec::new()
         };
+        let parent_pid = ppid_by_pid.get(&pid).copied().unwrap_or(0) as i32;
         found.push(ClaudeProcess {
             pid: pid as i32,
             name: kind.into(),
             executable,
             created,
+            parent_pid,
             role,
             child_shells,
         });
@@ -1808,6 +1814,7 @@ mod tests {
             name: "Claude Code".into(),
             executable: reopened.image().unwrap_or_default(),
             created: reopened.created().unwrap_or(0),
+            parent_pid: 0,
             role: ClaudeProcessRole::InteractiveCli,
             child_shells: Vec::new(),
         };
@@ -1838,6 +1845,14 @@ mod tests {
         );
         assert_eq!(
             classify_cli_role(&["--daemon-worker".into()]),
+            (ClaudeProcessRole::BackgroundWorker, false)
+        );
+        assert_eq!(
+            classify_cli_role(&["--ant-search-server".into()]),
+            (ClaudeProcessRole::BackgroundWorker, false)
+        );
+        assert_eq!(
+            classify_cli_role(&["--ripgrep".into(), "--files".into()]),
             (ClaudeProcessRole::BackgroundWorker, false)
         );
         assert!(ClaudeProcessRole::BackgroundWorker.is_background());

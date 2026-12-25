@@ -175,6 +175,7 @@ pub(super) struct EvaluatedPool {
     pub background_only: bool,
     pub child_shells: Vec<String>,
     pub recovery: Option<String>,
+    pub global_default_proxy: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,18 +270,6 @@ pub(super) fn resolve_slot_proxy_with_fallback(
     Ok(global_default_proxy
         .map(str::to_string)
         .or_else(|| summary.proxy.as_deref().and_then(normalize_proxy_to_http)))
-}
-
-pub(super) fn resolve_slot_proxy(
-    id: &str,
-    summary: &profile::Summary,
-    config: &SmartRelayConfig,
-    vault: &Path,
-    home: &Path,
-    proxy_override: Option<&str>,
-) -> Result<Option<String>, String> {
-    let fallback = crate::identities::effective_global_proxy(vault, home);
-    resolve_slot_proxy_with_fallback(id, summary, config, fallback.as_deref(), proxy_override)
 }
 
 fn hydrate_summaries(
@@ -475,7 +464,8 @@ fn compute_account_and_meta(
     let sub_expired = summary
         .subscription_expires_at
         .is_some_and(|exp| exp <= now_sec)
-        && summary.web.billing_date_kind.as_deref() != Some("next_renewal");
+        && (summary.web.billing_date_kind.as_deref() != Some("next_renewal")
+            || summary.web.subscription_date_source.as_deref() == Some("manual"));
     let unavailable = auth_bad || sub_expired || !(known_5h && known_7d);
 
     let used_5h_val = if no_5h_limit {
@@ -1215,7 +1205,8 @@ fn evaluate_pool_with_context(
         let cur_sub_expired = current
             .subscription_expires_at
             .is_some_and(|exp| exp <= now_sec)
-            && current.web.billing_date_kind.as_deref() != Some("next_renewal");
+            && (current.web.billing_date_kind.as_deref() != Some("next_renewal")
+                || current.web.subscription_date_source.as_deref() == Some("manual"));
         let cur_in_cooldown = config
             .cooldown_until_sec
             .get("current")
@@ -1279,6 +1270,7 @@ fn evaluate_pool_with_context(
             background_only,
             child_shells,
             recovery,
+            global_default_proxy,
         },
         metas,
         PoolContext {
@@ -1336,7 +1328,7 @@ pub(crate) fn orchestrator_state_with_overrides_in(
             && m.len() <= SMART_RELAY_MAX_BYTES as u64
             && private::safe(&cfg_path).is_ok()
     });
-    let cli_default_proxy = crate::identities::effective_global_proxy(vault, home);
+    let cli_default_proxy = eval.global_default_proxy;
     Ok(OrchestratorStateView {
         schema: 1,
         ok: true,

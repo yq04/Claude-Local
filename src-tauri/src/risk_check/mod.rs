@@ -1,5 +1,5 @@
 // [INPUT]: 当前绑定浏览器快照、本机网卡、当前用户已知代理内核的只读配置投影、Claude CLI 只读遥测/MCP 安全边界与手动触发的三路 trace。
-// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + sub-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由并校验 `198.18.0.0/15,REJECT`）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS 布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/项目级代理冲突（`project_proxy_conflicts`）/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 远端 DNS 解析器防 CN/HK/JP 泄露 + 多槽位出口批量验纯 `slot_audits` + 多源纯净度识别）的跨域出口结果。
+// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + sub-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由并校验 `198.18.0.0/15,REJECT`）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS 布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/项目级代理冲突（`project_proxy_conflicts`）/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 远端 DNS 解析器防 CN/HK/JP 泄露 + 覆盖显式 `slot_proxies`/全局基线继承非排除接力账号/绑定与养号浏览器的多槽位出口批量验纯 `slot_audits` + 多源纯净度识别）的跨域出口结果。
 // [POS]: 风控验证原生只读边界门面；保持 `crate::risk_check::*` 公开类型/函数与 `#[tauri::command]` 宏路径不变，绝不读取或输出任何代理密码、节点域名、订阅地址或账号凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 ../CLAUDE.md 与 ./CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -191,6 +191,14 @@ pub struct SlotExitPurityAudit {
     pub purity_risk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Internal logical account owners (`acct:<record_id>` or `browser:<slot>`) used strictly
+    /// in-memory for exact cross-account same-IP cluster detection; never serialized across IPC.
+    #[serde(skip)]
+    pub(crate) owner_keys: Vec<String>,
+    /// True when at least one grouped target (e.g. unbound `legacy` browser) had no owner attribution.
+    /// Prevents mixed attributed + unattributed groups from falsely suppressing `/24` or multi-port alerts.
+    #[serde(skip)]
+    pub(crate) has_unattributed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,31 +267,135 @@ pub async fn risk_inspect_local_env(app: tauri::AppHandle) -> Result<LocalRiskSn
     .map_err(|_| "风控环境读取被中断。".to_string())?
 }
 
-fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<(String, String, String)> {
+fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<probe::SlotProbeTarget> {
     use tauri::Manager;
     let Ok(app_data_dir) = app.path().app_data_dir() else {
         return Vec::new();
     };
-    let mut targets: Vec<(String, String, String)> = Vec::new();
-    let relay_cfg = crate::identities::orchestrator::load_config(&app_data_dir);
-    let mut relay_entries: Vec<(String, String)> = relay_cfg.slot_proxies.into_iter().collect();
-    relay_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (idx, (id, raw_proxy)) in relay_entries.into_iter().filter(|(_, proxy)| !proxy.trim().is_empty()).enumerate() {
+    let home = crate::cleaner::identity::root().ok();
+    collect_slot_audit_targets_in(&app_data_dir, home.as_deref())
+}
+
+pub(crate) fn collect_slot_audit_targets_in(
+    app_data_dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Vec<probe::SlotProbeTarget> {
+    let vault = app_data_dir.join("identity-vault");
+    let vault_snap = crate::identities::database::read_risk_audit_vault_readonly(&vault);
+    let slot_owners = vault_snap.slot_owners;
+    let mut targets: Vec<probe::SlotProbeTarget> = Vec::new();
+    let relay_cfg = crate::identities::orchestrator::load_config(app_data_dir);
+    let excluded_ids: std::collections::HashSet<String> =
+        relay_cfg.excluded_account_ids.into_iter().collect();
+    let mut relay_map: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for (id, raw_proxy) in relay_cfg.slot_proxies {
         let trimmed = raw_proxy.trim();
+        if !trimmed.is_empty() {
+            relay_map.insert(id, trimmed.to_string());
+        }
+    }
+    // Include saved non-excluded relay accounts that inherit the global CLI proxy baseline
+    // (`proxy_baseline` snapshot in SQLite, falling back to `~/.claude/settings(.local).json`),
+    // so multi-account or relay-vs-warming-card collisions on the shared global port are never missed.
+    let global_baseline_proxy = match vault_snap
+        .proxy_baseline_raw
+        .as_deref()
+        .and_then(crate::identities::store::parse_proxy_baseline_http)
+    {
+        Some(baseline) => baseline,
+        None => home.and_then(|h| {
+            crate::identities::orchestrator::config::read_claude_dir_http_proxy(&h.join(".claude"))
+        }),
+    };
+    if let Some(baseline) = global_baseline_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for saved in &vault_snap.saved_identities {
+            if excluded_ids.contains(&saved.id) || relay_map.contains_key(&saved.id) {
+                continue;
+            }
+            relay_map.insert(saved.id.clone(), baseline.to_string());
+        }
+    }
+    let mut relay_idx = 0usize;
+    for (id, proxy) in relay_map {
+        relay_idx += 1;
         let short: String = id.chars().take(6).collect();
-        targets.push((
-            format!("relay#{}:{short}", idx + 1),
-            "relay".to_string(),
-            trimmed.to_string(),
-        ));
+        targets.push(probe::SlotProbeTarget {
+            label: format!("relay#{relay_idx}:{short}"),
+            source: "relay".to_string(),
+            proxy,
+            owner_key: Some(format!("acct:{id}")),
+        });
+    }
+    // Also include an unsaved live `"current"` CLI account (present in `home/.claude.json`
+    // and distinct from all saved identities) when not excluded, so collisions between
+    // unsaved `"current"` and saved accounts / warming cards are caught too.
+    if let Some(h) = home {
+        if !excluded_ids.contains("current") {
+            let live = crate::identities::profile::read(h);
+            if live.present {
+                let live_matches_saved = vault_snap.saved_identities.iter().any(|saved| {
+                    match (live.quota_identity.as_deref(), saved.quota_identity.as_deref()) {
+                        (Some(lqi), Some(sqi)) => lqi == sqi,
+                        _ => match (live.email.as_deref(), saved.email.as_deref()) {
+                            (Some(le), Some(se)) => le.eq_ignore_ascii_case(se),
+                            _ => false,
+                        },
+                    }
+                }) || vault_snap.active_id.as_deref().is_some_and(|aid| {
+                    vault_snap.saved_identities.iter().any(|s| {
+                        s.id == aid && s.quota_identity.is_none() && s.email.is_none()
+                    })
+                });
+                if !live_matches_saved {
+                    let live_proxy = crate::identities::orchestrator::config::read_claude_dir_http_proxy(
+                        &h.join(".claude"),
+                    )
+                    .or_else(|| global_baseline_proxy.clone());
+                    if let Some(proxy) = live_proxy
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        relay_idx += 1;
+                        targets.push(probe::SlotProbeTarget {
+                            label: format!("relay#{relay_idx}:cur"),
+                            source: "relay".to_string(),
+                            proxy: proxy.to_string(),
+                            owner_key: Some("acct:current".to_string()),
+                        });
+                    }
+                }
+            }
+        }
     }
     let browser_root = app_data_dir.join("browser");
     let Ok(entries) = std::fs::read_dir(browser_root.join("contexts")) else {
-        targets.extend(crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
-            .into_iter().map(|(label, proxy)| (label, "browser".to_string(), proxy)));
+        targets.extend(
+            crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
+                .into_iter()
+                .map(|(label, proxy)| {
+                    let owner_key = if label == "browser:legacy" {
+                        slot_owners.get("legacy").map(|id| format!("acct:{id}"))
+                    } else {
+                        None
+                    };
+                    probe::SlotProbeTarget {
+                        owner_key,
+                        label,
+                        source: "browser".to_string(),
+                        proxy,
+                    }
+                }),
+        );
         return targets;
     };
-    let mut slots: Vec<_> = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+    let mut slots: Vec<_> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|slot| crate::identities::browser_link::valid_slot(slot) && slot != "legacy")
         .collect();
     slots.push("legacy".to_string());
@@ -295,7 +407,20 @@ fn collect_slot_audit_targets(app: &tauri::AppHandle) -> Vec<(String, String, St
         if let Ok(config) = crate::browser::config::load(&scope) {
             if !config.proxy.trim().is_empty() {
                 let short: String = slot.chars().take(6).collect();
-                targets.push((format!("browser#{}:{short}", index + 1), "browser".into(), config.proxy));
+                // Bound slots map to `acct:<id>`. Unbound isolated `contexts/<slot>` entries
+                // (e.g. warming cards) belong to a distinct logical account (`browser:<slot>`) so
+                // sharing a port/IP with an existing saved account's CLI relay MUST trigger `same_ip`.
+                // Only unbound `"legacy"` stays `None` to avoid single-account legacy false alarms.
+                let owner_key = slot_owners
+                    .get(&slot)
+                    .map(|id| format!("acct:{id}"))
+                    .or_else(|| (slot != "legacy").then(|| format!("browser:{slot}")));
+                targets.push(probe::SlotProbeTarget {
+                    label: format!("browser#{}:{short}", index + 1),
+                    source: "browser".into(),
+                    proxy: config.proxy,
+                    owner_key,
+                });
             }
         }
     }

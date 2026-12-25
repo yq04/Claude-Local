@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# [INPUT]: Passive UTF-8 statusLine data (default ~/.claude, CLAUDE_LOCAL_RELAY_ACTIVE/THRESHOLD env, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
-# [OUTPUT]: Serialized atomic quota summaries with validated observed percentages, Free/Pro/Max/Ultra downgrade-safe plan resolution, Ultra five_hour=null (cleared on numeric 5h or Free/Pro downgrade), model-scoped weekly pools, speed/Mythos pricing, trusted-reset inference, SmartRelay statusLine hints, and original observations.
+# [INPUT]: Passive UTF-8 statusLine data (default ~/.claude, CLAUDE_LOCAL_RELAY_ACTIVE/THRESHOLD env, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, quota_web_metadata.json, manual_subscriptions.json, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
+# [OUTPUT]: Serialized atomic quota summaries with validated observed percentages, Free/Pro/Max/Ultra downgrade-safe plan resolution, Ultra five_hour=null (cleared on numeric 5h or Free/Pro downgrade), model-scoped weekly pools, speed/Mythos pricing, trusted-reset inference, SmartRelay statusLine hints aligned with subscription expiry (non-next_renewal / manual EOD grace) & manual reset-card calibration, and original observations.
 # [POS]: Sole quota-ledger writer; standalone legacy rules mirror Rust without polling or editing Claude configuration.
 # [PROTOCOL]: Update scripts/CLAUDE.md when changing window evidence or persistence behavior.
 """
@@ -1696,48 +1696,360 @@ def _active_reset_cards_a1(meta: dict, now_sec: int) -> int:
     return raw_rem
 
 
-def _read_saved_identity_records(vault_dir: str, now_sec: int | None = None) -> dict[str, dict]:
-    """Read saved identity id/name/email/reset-card metadata keyed by record id."""
-    if now_sec is None:
-        now_sec = int(datetime.now(timezone.utc).timestamp())
-    records_by_id: dict[str, dict] = {}
-    web_resets_by_qident: dict[str, int] = {}
-    manual_plan_by_qident: dict[str, str] = {}
-    manual_plan_by_record: dict[str, str] = {}
+_FINGERPRINT_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MANUAL_EXPIRY_EOD_GRACE_SEC = 20 * 3600 - 1
+_MAX_MANUAL_RESETS = 100
+_MAX_U32 = 0xFFFFFFFF
+_MAX_VALID_EPOCH_SEC = 253402300799
+_MAX_WEB_META_BYTES = 1024 * 1024
+_MAX_MANUAL_SUB_BYTES = 256 * 1024
+_CANONICAL_MANUAL_PLANS = {
+    p.lower(): p
+    for p in ("Free", "Pro", "Max", "Max 5x", "Max 20x", "Ultra", "Team", "Enterprise")
+}
+_WEB_PLAN_TIERS = frozenset(("Ultra", "Team", "Enterprise"))
+
+
+def _apply_web_plan_tier(plan: str | None, web_plan_tier: str | None) -> str | None:
+    """Match Rust profile::apply_web_plan_tier."""
+    clean_plan = plan.strip() if isinstance(plan, str) and plan.strip() else None
+    if web_plan_tier == "Ultra":
+        if clean_plan is None or clean_plan not in ("Free", "Pro", "Team", "Enterprise"):
+            return "Ultra"
+    elif web_plan_tier in ("Team", "Enterprise"):
+        if clean_plan is None or clean_plan == "Pro / Max":
+            return web_plan_tier
+    return clean_plan
+
+
+def _read_bounded_safe_json(path_str: str, max_bytes: int) -> dict | None:
+    """Read a small regular non-symlink/non-reparse JSON object within max_bytes."""
+    p = Path(path_str)
+    try:
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        if getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR:
+            return None
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def _valid_pos_int(value, *, max_val: int | None = None) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    if max_val is not None and value > max_val:
+        return None
+    return value
+
+
+def _valid_nonneg_int(value, *, max_val: int | None = None) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    if max_val is not None and value > max_val:
+        return None
+    return value
+
+
+def _ymd_to_utc_noon_sec(raw: str) -> int | None:
+    """Match Rust subscription.rs::parse_ymd + ymd_to_utc_noon_sec (2020..=2100)."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if len(trimmed) != 10 or not trimmed.isascii() or trimmed[4] != "-" or trimmed[7] != "-":
+        return None
+    try:
+        year = int(trimmed[0:4])
+        month = int(trimmed[5:7])
+        day = int(trimmed[8:10])
+    except ValueError:
+        return None
+    if not (2020 <= year <= 2100) or not (1 <= month <= 12):
+        return None
+    try:
+        dt = datetime(year, month, day, 12, 0, 0, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return int(dt.timestamp())
+
+
+def _lookup_newer_manual_entry(
+    by_qi: dict[str, dict],
+    by_rec: dict[str, dict],
+    qid: str,
+    sid: str,
+) -> dict | None:
+    """Match Rust subscription.rs lookup_* precedence: newer updated_at_ms wins (tie -> by_identity)."""
+    a = by_qi.get(qid) if qid else None
+    b = by_rec.get(sid) if sid else None
+    if a is not None and b is not None:
+        return a if a["updated_at_ms"] >= b["updated_at_ms"] else b
+    return a if a is not None else b
+
+
+def _load_web_and_manual_stores(vault_dir: str, now_sec: int) -> dict:
+    """Read and validate quota_web_metadata.json and manual_subscriptions.json once."""
+    now_ms = now_sec * 1000
+    max_obs_ms = now_ms + 300_000
+    web_billing_by_qident: dict[str, dict] = {}
+    web_resets_by_qident: dict[str, dict] = {}
+    web_plan_tier_by_qident: dict[str, str] = {}
+    manual_sub_by_qident: dict[str, dict] = {}
+    manual_sub_by_record: dict[str, dict] = {}
+    manual_plan_by_qident: dict[str, dict] = {}
+    manual_plan_by_record: dict[str, dict] = {}
+    manual_resets_by_qident: dict[str, dict] = {}
+    manual_resets_by_record: dict[str, dict] = {}
+    has_web_meta_file = False
+
     web_meta_path = os.path.join(vault_dir, "quota_web_metadata.json")
-    if os.path.isfile(web_meta_path):
-        try:
-            with open(web_meta_path, "r", encoding="utf-8") as wf:
-                wobj = json.load(wf)
-            if isinstance(wobj, dict) and isinstance(wobj.get("accounts"), dict):
-                for qid, meta in wobj["accounts"].items():
-                    if isinstance(meta, dict):
-                        rem = _active_reset_cards_a1(meta, now_sec)
-                        if rem > 0:
-                            web_resets_by_qident[str(qid)] = rem
-        except Exception:
-            pass
+    wobj = _read_bounded_safe_json(web_meta_path, _MAX_WEB_META_BYTES)
+    if (
+        isinstance(wobj, dict)
+        and wobj.get("version") == 1
+        and isinstance(wobj.get("accounts"), dict)
+    ):
+        has_web_meta_file = True
+        for raw_qid, meta in wobj["accounts"].items():
+            qid = str(raw_qid)
+            if not _FINGERPRINT_64_RE.fullmatch(qid) or not isinstance(meta, dict):
+                continue
+            tier = meta.get("plan_tier")
+            if isinstance(tier, str) and tier in _WEB_PLAN_TIERS:
+                web_plan_tier_by_qident[qid] = tier
+            raw_b_ms = (
+                meta.get("billing_observed_at_ms")
+                if meta.get("billing_observed_at_ms") is not None
+                else meta.get("metadata_observed_at_ms")
+            )
+            billing_ms = _valid_pos_int(raw_b_ms, max_val=max_obs_ms)
+            b_kind = meta.get("billing_date_kind")
+            b_date = _valid_pos_int(meta.get("billing_date"), max_val=_MAX_VALID_EPOCH_SEC)
+            if (
+                billing_ms is not None
+                and b_kind in ("next_renewal", "access_until")
+                and b_date is not None
+            ):
+                web_billing_by_qident[qid] = {
+                    "billing_date": b_date,
+                    "billing_date_kind": b_kind,
+                    "billing_observed_at_ms": billing_ms,
+                }
+
+            raw_r_ms = (
+                meta.get("manual_resets_observed_at_ms")
+                if meta.get("manual_resets_observed_at_ms") is not None
+                else meta.get("metadata_observed_at_ms")
+            )
+            reset_ms = _valid_pos_int(raw_r_ms, max_val=max_obs_ms)
+            raw_rem = _valid_nonneg_int(meta.get("manual_resets_remaining"), max_val=_MAX_U32)
+            valid_until = _valid_pos_int(
+                meta.get("manual_resets_valid_until"),
+                max_val=now_sec + 24 * 3600 + 300,
+            )
+            if reset_ms is not None and raw_rem is not None and valid_until is not None:
+                observed_sec = reset_ms // 1000
+                sanitized_grants = None
+                raw_grants = meta.get("manual_resets_grants")
+                if raw_rem > 0 and isinstance(raw_grants, list) and 1 <= len(raw_grants) <= 100:
+                    g_sum = 0
+                    g_ok = True
+                    g_clean = []
+                    for g in raw_grants:
+                        if not isinstance(g, dict):
+                            g_ok = False
+                            break
+                        left = _valid_pos_int(g.get("resets_left"), max_val=_MAX_U32)
+                        if left is None:
+                            g_ok = False
+                            break
+                        ends_raw = g.get("ends_at")
+                        if ends_raw is None:
+                            ends_clean = None
+                        else:
+                            ends_clean = _valid_pos_int(ends_raw, max_val=_MAX_VALID_EPOCH_SEC)
+                            if ends_clean is None or ends_clean <= observed_sec:
+                                g_ok = False
+                                break
+                        g_sum += left
+                        g_clean.append({"resets_left": left, "ends_at": ends_clean})
+                    if g_ok and g_sum == raw_rem:
+                        sanitized_grants = g_clean
+                rem = _active_reset_cards_a1(
+                    {
+                        "manual_resets_remaining": raw_rem,
+                        "manual_resets_grants": sanitized_grants,
+                    },
+                    now_sec,
+                )
+                web_resets_by_qident[qid] = {"remaining": rem, "observed_at_ms": reset_ms}
 
     manual_sub_path = os.path.join(vault_dir, "manual_subscriptions.json")
-    if os.path.isfile(manual_sub_path):
-        try:
-            with open(manual_sub_path, "r", encoding="utf-8") as mf:
-                mobj = json.load(mf)
-            if isinstance(mobj, dict):
-                p_by_id = mobj.get("plan_by_identity")
-                if isinstance(p_by_id, dict):
-                    for qid, p_entry in p_by_id.items():
-                        mp = p_entry.get("manual_plan") if isinstance(p_entry, dict) else None
-                        if isinstance(mp, str) and mp.strip():
-                            manual_plan_by_qident[str(qid)] = mp.strip()
-                p_by_rec = mobj.get("plan_by_record")
-                if isinstance(p_by_rec, dict):
-                    for rid, p_entry in p_by_rec.items():
-                        mp = p_entry.get("manual_plan") if isinstance(p_entry, dict) else None
-                        if isinstance(mp, str) and mp.strip():
-                            manual_plan_by_record[str(rid)] = mp.strip()
-        except Exception:
-            pass
+    mobj = _read_bounded_safe_json(manual_sub_path, _MAX_MANUAL_SUB_BYTES)
+    if isinstance(mobj, dict) and mobj.get("version") == 1:
+        def _parse_sub_map(raw_map, key_re, dest: dict[str, dict]) -> None:
+            if not isinstance(raw_map, dict):
+                return
+            for k, entry in raw_map.items():
+                ks = str(k)
+                if not key_re.fullmatch(ks) or not isinstance(entry, dict):
+                    continue
+                upd_ms = _valid_pos_int(entry.get("updated_at_ms"))
+                exp_sec = _ymd_to_utc_noon_sec(entry.get("expiry_ymd"))
+                if upd_ms is None or exp_sec is None:
+                    continue
+                rech = entry.get("recharge_ymd")
+                if isinstance(rech, str) and rech.strip() and _ymd_to_utc_noon_sec(rech) is None:
+                    continue
+                dest[ks] = {"expiry_epoch_sec": exp_sec, "updated_at_ms": upd_ms}
+
+        def _parse_plan_map(raw_map, key_re, dest: dict[str, dict]) -> None:
+            if not isinstance(raw_map, dict):
+                return
+            for k, entry in raw_map.items():
+                ks = str(k)
+                if not key_re.fullmatch(ks) or not isinstance(entry, dict):
+                    continue
+                upd_ms = _valid_pos_int(entry.get("updated_at_ms"))
+                mp = entry.get("manual_plan")
+                if upd_ms is not None and isinstance(mp, str):
+                    canonical = _CANONICAL_MANUAL_PLANS.get(mp.strip().lower())
+                    if canonical is not None:
+                        dest[ks] = {"manual_plan": canonical, "updated_at_ms": upd_ms}
+
+        def _parse_resets_map(raw_map, key_re, dest: dict[str, dict]) -> None:
+            if not isinstance(raw_map, dict):
+                return
+            for k, entry in raw_map.items():
+                ks = str(k)
+                if not key_re.fullmatch(ks) or not isinstance(entry, dict):
+                    continue
+                upd_ms = _valid_pos_int(entry.get("updated_at_ms"))
+                rem = _valid_nonneg_int(entry.get("remaining"), max_val=_MAX_MANUAL_RESETS)
+                if upd_ms is None or rem is None:
+                    continue
+                if rem > 0:
+                    exp_ymd = entry.get("expiry_ymd")
+                    if isinstance(exp_ymd, str) and exp_ymd.strip() and _ymd_to_utc_noon_sec(exp_ymd) is None:
+                        continue
+                dest[ks] = {"remaining": rem, "updated_at_ms": upd_ms}
+
+        _parse_sub_map(mobj.get("by_identity"), _FINGERPRINT_64_RE, manual_sub_by_qident)
+        _parse_sub_map(mobj.get("by_record"), _SLOT_ID_RE, manual_sub_by_record)
+        _parse_plan_map(mobj.get("plan_by_identity"), _FINGERPRINT_64_RE, manual_plan_by_qident)
+        _parse_plan_map(mobj.get("plan_by_record"), _SLOT_ID_RE, manual_plan_by_record)
+        _parse_resets_map(mobj.get("resets_by_identity"), _FINGERPRINT_64_RE, manual_resets_by_qident)
+        _parse_resets_map(mobj.get("resets_by_record"), _SLOT_ID_RE, manual_resets_by_record)
+
+    return {
+        "max_obs_ms": max_obs_ms,
+        "has_web_meta_file": has_web_meta_file,
+        "web_billing_by_qident": web_billing_by_qident,
+        "web_resets_by_qident": web_resets_by_qident,
+        "web_plan_tier_by_qident": web_plan_tier_by_qident,
+        "manual_sub_by_qident": manual_sub_by_qident,
+        "manual_sub_by_record": manual_sub_by_record,
+        "manual_plan_by_qident": manual_plan_by_qident,
+        "manual_plan_by_record": manual_plan_by_record,
+        "manual_resets_by_qident": manual_resets_by_qident,
+        "manual_resets_by_record": manual_resets_by_record,
+    }
+
+
+def _resolve_web_and_manual_for_account(
+    stores: dict,
+    qid: str,
+    sid: str,
+    sobj: dict | None,
+    now_sec: int,
+) -> dict:
+    """Resolve effective reset cards, subscription expiry, and plan overrides for one account."""
+    max_obs_ms = stores["max_obs_ms"]
+    web_resets = stores["web_resets_by_qident"].get(qid) if qid else None
+    if stores["has_web_meta_file"]:
+        # Match Rust online.rs::apply_parsed_metadata: cached summary reset fields are not
+        # authoritative once quota_web_metadata.json exists.
+        if web_resets is not None:
+            resets_rem = web_resets["remaining"]
+            browser_resets_ms = web_resets["observed_at_ms"]
+        else:
+            resets_rem = 0
+            browser_resets_ms = None
+    elif isinstance(sobj, dict):
+        resets_rem = _active_reset_cards_a1(sobj, now_sec)
+        raw_sobj_r_ms = (
+            sobj.get("manual_resets_observed_at_ms")
+            if sobj.get("manual_resets_observed_at_ms") is not None
+            else sobj.get("metadata_observed_at_ms")
+        )
+        browser_resets_ms = (
+            _valid_pos_int(raw_sobj_r_ms, max_val=max_obs_ms)
+            if sobj.get("manual_resets_remaining") is not None
+            else None
+        )
+    else:
+        resets_rem = 0
+        browser_resets_ms = None
+
+    manual_resets = _lookup_newer_manual_entry(
+        stores["manual_resets_by_qident"], stores["manual_resets_by_record"], qid, sid
+    )
+    if manual_resets is not None and (
+        browser_resets_ms is None or manual_resets["updated_at_ms"] >= browser_resets_ms
+    ):
+        resets_rem = manual_resets["remaining"]
+
+    web_billing = stores["web_billing_by_qident"].get(qid) if qid else None
+    browser_billing_ms = web_billing["billing_observed_at_ms"] if web_billing else None
+    manual_sub = _lookup_newer_manual_entry(
+        stores["manual_sub_by_qident"], stores["manual_sub_by_record"], qid, sid
+    )
+    if manual_sub is not None and (
+        browser_billing_ms is None or manual_sub["updated_at_ms"] >= browser_billing_ms
+    ):
+        sub_expires_at = manual_sub["expiry_epoch_sec"] + _MANUAL_EXPIRY_EOD_GRACE_SEC
+        sub_expired = sub_expires_at <= now_sec
+    elif web_billing is not None:
+        if web_billing["billing_date_kind"] == "next_renewal":
+            sub_expires_at = None
+            sub_expired = False
+        else:
+            sub_expires_at = web_billing["billing_date"]
+            sub_expired = sub_expires_at <= now_sec
+    else:
+        sub_expires_at = None
+        sub_expired = False
+
+    web_plan_tier = stores["web_plan_tier_by_qident"].get(qid) if qid else None
+    manual_plan_entry = _lookup_newer_manual_entry(
+        stores["manual_plan_by_qident"], stores["manual_plan_by_record"], qid, sid
+    )
+    manual_plan = manual_plan_entry["manual_plan"] if manual_plan_entry is not None else None
+
+    return {
+        "manual_resets_remaining": resets_rem,
+        "subscription_expires_at": sub_expires_at,
+        "subscription_expired": sub_expired,
+        "manual_plan": manual_plan,
+        "web_plan_tier": web_plan_tier,
+    }
+
+
+def _read_saved_identity_records(
+    vault_dir: str,
+    now_sec: int | None = None,
+    *,
+    _stores: dict | None = None,
+) -> dict[str, dict]:
+    """Read saved identity id/name/email/plan/auth/reset-card/subscription-expiry metadata keyed by record id."""
+    if now_sec is None:
+        now_sec = int(datetime.now(timezone.utc).timestamp())
+    stores = _stores if _stores is not None else _load_web_and_manual_stores(vault_dir, now_sec)
+    records_by_id: dict[str, dict] = {}
 
     db_path = os.path.join(vault_dir, "identities.sqlite")
     if os.path.isfile(db_path):
@@ -1756,32 +2068,45 @@ def _read_saved_identity_records(vault_dir: str, now_sec: int | None = None) -> 
                 semail = ""
                 splan = ""
                 qid = ""
-                resets_rem = 0
                 rested_5h = False
+                auth_status = None
+                auth_has_refresh = None
+                sobj = None
                 try:
-                    sobj = json.loads(sjson)
-                    if isinstance(sobj, dict):
+                    parsed = json.loads(sjson)
+                    if isinstance(parsed, dict):
+                        sobj = parsed
                         semail = (sobj.get("email") or "").strip().lower()
                         splan = str(sobj.get("plan") or "").strip()
-                        resets_rem = _active_reset_cards_a1(sobj, now_sec)
                         qid = str(sobj.get("quota_identity") or "")
                         rested_5h = bool(sobj.get("quota_5h_rested"))
-                        if qid and qid in web_resets_by_qident:
-                            resets_rem = web_resets_by_qident[qid]
+                        raw_as = sobj.get("auth_status")
+                        if isinstance(raw_as, str) and raw_as.strip():
+                            auth_status = raw_as.strip()
+                        if isinstance(sobj.get("auth_has_refresh"), bool):
+                            auth_has_refresh = sobj["auth_has_refresh"]
                 except Exception:
-                    pass
-                if qid and qid in manual_plan_by_qident:
-                    splan = manual_plan_by_qident[qid]
-                elif sid in manual_plan_by_record:
-                    splan = manual_plan_by_record[sid]
+                    sobj = None
+
+                resolved = _resolve_web_and_manual_for_account(stores, qid, sid, sobj, now_sec)
+                eff_plan = _apply_web_plan_tier(splan, resolved["web_plan_tier"]) or ""
+                if resolved["manual_plan"] is not None:
+                    eff_plan = resolved["manual_plan"]
+
                 records_by_id[sid] = {
                     "id": sid,
                     "name": sname,
                     "email": semail,
-                    "plan": splan,
+                    "plan": eff_plan,
+                    "manual_plan": resolved["manual_plan"],
+                    "web_plan_tier": resolved["web_plan_tier"],
                     "quota_identity": qid,
                     "quota_5h_rested": rested_5h,
-                    "manual_resets_remaining": resets_rem,
+                    "auth_status": auth_status,
+                    "auth_has_refresh": auth_has_refresh,
+                    "manual_resets_remaining": resolved["manual_resets_remaining"],
+                    "subscription_expires_at": resolved["subscription_expires_at"],
+                    "subscription_expired": resolved["subscription_expired"],
                 }
         except Exception:
             pass
@@ -2228,14 +2553,10 @@ def handle_statusline() -> None:
     }
     effort_label = effort_map.get(str(effort_raw).strip().lower(), str(effort_raw).strip())
 
-    saved_records_by_id = _read_saved_identity_records(vault_dir, now_sec)
+    wm_stores = _load_web_and_manual_stores(vault_dir, now_sec)
+    saved_records_by_id = _read_saved_identity_records(vault_dir, now_sec, _stores=wm_stores)
     saved_name_by_id = {
         sid: rec["name"] for sid, rec in saved_records_by_id.items() if rec.get("name")
-    }
-    saved_name_by_email = {
-        rec["email"]: rec["name"]
-        for rec in saved_records_by_id.values()
-        if rec.get("email") and rec.get("name")
     }
     saved_rec_by_email = {
         rec["email"]: rec for rec in saved_records_by_id.values() if rec.get("email")
@@ -2249,11 +2570,31 @@ def handle_statusline() -> None:
         if rec.get("quota_identity") and rec.get("name")
     }
 
+    def _match_saved_record(qi: str | None, email_lower: str) -> dict:
+        if qi and qi in saved_rec_by_qident:
+            return saved_rec_by_qident[qi]
+        if email_lower:
+            email_cand = saved_rec_by_email.get(email_lower)
+            if email_cand and (
+                not email_cand.get("quota_identity")
+                or not qi
+                or email_cand.get("quota_identity") == qi
+            ):
+                return email_cand
+        return {}
+
+    curr_saved_rec = _match_saved_record(disk_qi, email.lower())
+
     if is_managed_slot:
+        slot_saved_rec = (
+            saved_records_by_id.get(slot_id or "")
+            or curr_saved_rec
+            or {}
+        )
         slot_label = (
             saved_name_by_id.get(slot_id or "")
             or (saved_name_by_qident.get(disk_qi) if disk_qi else None)
-            or saved_name_by_email.get(email.lower())
+            or slot_saved_rec.get("name")
             or acct_name
         )
         m_part = model_name
@@ -2267,12 +2608,22 @@ def handle_statusline() -> None:
         if ctx_pct is not None:
             m_part += f" (Ctx {int(round(float(ctx_pct)))}%)"
         slot_parts = [f"⚡ Slot·{slot_label}", m_part]
-        slot_plan = (
+        slot_wm = (
+            slot_saved_rec
+            if slot_saved_rec
+            else _resolve_web_and_manual_for_account(
+                wm_stores, disk_qi or "", slot_id or "", None, now_sec
+            )
+        )
+        slot_base_plan = (
             resolved_status_plan
-            or saved_records_by_id.get(slot_id or "", {}).get("plan")
-            or (saved_rec_by_qident.get(disk_qi, {}).get("plan") if disk_qi else None)
-            or saved_rec_by_email.get(email.lower(), {}).get("plan")
+            or slot_saved_rec.get("plan")
             or account_entry.get("plan")
+        )
+        slot_plan = (
+            slot_wm.get("manual_plan")
+            or _apply_web_plan_tier(slot_base_plan, slot_wm.get("web_plan_tier"))
+            or slot_base_plan
         )
         no_5h_limit = bool(
             not _plan_disallows_no_5h(slot_plan)
@@ -2300,17 +2651,25 @@ def handle_statusline() -> None:
     if ctx_pct is not None:
         m_part += f" (Ctx {int(round(float(ctx_pct)))}%)"
     relay_active = os.environ.get("CLAUDE_LOCAL_RELAY_ACTIVE") == "1"
-    active_card_name = (
-        (saved_name_by_qident.get(disk_qi) if disk_qi else None)
-        or (saved_name_by_email.get(email.lower()) if email else None)
-    )
+    active_card_name = curr_saved_rec.get("name") or None
     parts = [f"🔗 {active_card_name}", m_part] if (relay_active and active_card_name) else [m_part]
 
-    curr_plan = (
+    curr_wm = (
+        curr_saved_rec
+        if curr_saved_rec
+        else _resolve_web_and_manual_for_account(
+            wm_stores, disk_qi or "", "", None, now_sec
+        )
+    )
+    curr_base_plan = (
         resolved_status_plan
-        or (saved_rec_by_qident.get(disk_qi, {}).get("plan") if disk_qi else None)
-        or saved_rec_by_email.get(email.lower(), {}).get("plan")
+        or curr_saved_rec.get("plan")
         or account_entry.get("plan")
+    )
+    curr_plan = (
+        curr_wm.get("manual_plan")
+        or _apply_web_plan_tier(curr_base_plan, curr_wm.get("web_plan_tier"))
+        or curr_base_plan
     )
     curr_no_5h = bool(
         not _plan_disallows_no_5h(curr_plan)
@@ -2373,20 +2732,26 @@ def handle_statusline() -> None:
         if dedup_key in seen_peer_keys:
             continue
 
-        rec_meta = (saved_rec_by_qident.get(le_qi) if le_qi else None) or {}
-        if not rec_meta:
-            email_cand = saved_rec_by_email.get(k_base_email) or {}
-            if email_cand and (not email_cand.get("quota_identity") or not le_qi or email_cand.get("quota_identity") == le_qi):
-                rec_meta = email_cand
+        rec_meta = _match_saved_record(le_qi, k_base_email)
         if saved_records_by_id and not rec_meta:
             continue
         seen_peer_keys.add(dedup_key)
 
         rec_id = str(rec_meta.get("id") or le.get("id") or "").strip()
+        peer_wm = (
+            rec_meta
+            if rec_meta
+            else _resolve_web_and_manual_for_account(wm_stores, le_qi or "", rec_id, None, now_sec)
+        )
         p_name = rec_meta.get("name") or le.get("display_name") or k_base_email.split("@")[0]
         p_u5, p_r5, p_s5, _ = entry_window_state(le, "5h", "five_hour")
         p_u7, p_r7, p_s7, _ = entry_window_state(le, "7d", "seven_day")
-        p_plan = rec_meta.get("plan") or le.get("plan")
+        p_base_plan = rec_meta.get("plan") or le.get("plan")
+        p_plan = (
+            peer_wm.get("manual_plan")
+            or _apply_web_plan_tier(p_base_plan, peer_wm.get("web_plan_tier"))
+            or p_base_plan
+        )
         p_no_5h = bool(
             not _plan_disallows_no_5h(p_plan)
             and (le.get("quota_no_5h_limit") is True or le_anchor.get("no_five_hour") is True)
@@ -2413,11 +2778,28 @@ def handle_statusline() -> None:
         p_eff = min(p_rem5, p_rem7)
 
         resets_rem = (
-            int(rec_meta["manual_resets_remaining"])
-            if "manual_resets_remaining" in rec_meta
+            int(peer_wm["manual_resets_remaining"])
+            if (rec_meta or wm_stores["has_web_meta_file"] or peer_wm.get("manual_resets_remaining"))
             else _active_reset_cards_a1(le, now_sec)
         )
-        awaiting_manual_reset = resets_rem > 0 and p_u7_i >= min(cfg_spent_thresh, 98)
+        eff_auth_status = le.get("auth_status") or rec_meta.get("auth_status")
+        eff_auth_has_refresh = (
+            le.get("auth_has_refresh")
+            if le.get("auth_has_refresh") is not None
+            else rec_meta.get("auth_has_refresh")
+        )
+        is_auth_bad = (
+            eff_auth_status == "missing"
+            or rec_meta.get("auth_status") == "missing"
+            or (eff_auth_status == "expired" and eff_auth_has_refresh is not True)
+        )
+        is_sub_expired = bool(peer_wm.get("subscription_expired"))
+        awaiting_manual_reset = (
+            not is_auth_bad
+            and not is_sub_expired
+            and resets_rem > 0
+            and p_u7_i >= min(cfg_spent_thresh, 98)
+        )
         is_excluded = (rec_id and rec_id in excluded_ids) or (k_base_email in excluded_ids)
         in_cooldown = (rec_id and rec_id in cooldown_ids) or (k_base_email in cooldown_ids)
         is_spent = p_u7_i >= cfg_spent_thresh or (not p_no_5h and not p_rested_5h and p_u5_i >= cfg_spent_thresh)
@@ -2433,7 +2815,8 @@ def handle_statusline() -> None:
         )
 
         if (
-            le.get("auth_status") != "expired"
+            not is_auth_bad
+            and not is_sub_expired
             and p_eff > 0
             and not is_excluded
             and not in_cooldown
@@ -2478,10 +2861,20 @@ def handle_statusline() -> None:
         relay_thresh = max(1, min(100, relay_thresh))
         if affinity_mode == "session":
             relay_thresh = 100 if relay_thresh >= 95 else max(95, relay_thresh)
+        curr_sub_expired = bool(curr_wm.get("subscription_expired"))
+        curr_resets_rem = int(curr_wm.get("manual_resets_remaining") or 0)
+        curr_awaiting_reset = bool(
+            not curr_sub_expired
+            and curr_resets_rem > 0
+            and used7 is not None
+            and used7 >= min(cfg_spent_thresh, 98)
+        )
         relay_due = affinity_mode != "manual" and (
             (used5 is not None and used5 >= relay_thresh)
             or (used7 is not None and used7 >= relay_thresh)
             or (curr_eff is not None and curr_eff <= 0)
+            or curr_awaiting_reset
+            or curr_sub_expired
         )
         if relay_due and best_peer is not None:
             bp_name = best_peer[6]

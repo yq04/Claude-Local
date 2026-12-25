@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Smart Relay pool evaluation, slot/browser proxy alignment, CLI launcher/wrapper controls, and parent relay/browser/verification callbacks.
- * [OUTPUT]: Controlled `SmartRelayModal` dialog (`identity-relay-dialog`, width 720) with pool summary, account rows, one-click bulk browser-proxy lock, per-slot proxy editors with bidirectional CLI<->browser alignment and active-account safe apply-to-CLI control, routing strategy controls, and CLI handoff/toolchain controls with per-exit concurrency.
+ * [OUTPUT]: Controlled `SmartRelayModal` dialog (`identity-relay-dialog`, width 720) with pool summary, account rows (including cooldown/no-return lock badges & one-click unlock via `clearAccountCooldown(id, true)`), one-click bulk browser-proxy lock, per-slot proxy editors with bidirectional CLI<->browser alignment and active-account safe apply-to-CLI control, routing strategy controls, and CLI handoff/toolchain controls with per-exit concurrency.
  * [POS]: Submodule of `src/identities.tsx`; preserves single-axis layout, `.identity-relay-banner-actions`, `.identity-relay-awaiting-pill`, and `{open ? (...) : null}` lazy mount.
  * [PROTOCOL]: Update this header and `src/identities/CLAUDE.md` when changing Smart Relay modal props or DOM structure.
  */
@@ -394,10 +394,9 @@ export function SmartRelayModal({
     setCliWrappersBusy(true);
     setCliWrappersFeedback(null);
     try {
-      const res = await invoke<{agent_path?: string | null} | null>('identities_install_cli_wrappers');
+      await invoke<{agent_path?: string | null} | null>('identities_install_cli_wrappers');
       if (mountedRef.current) {
-        const msgKey = res && typeof res === 'object' && res.agent_path ? 'relay.deployCliAndAgentOk' : 'relay.deployCliAndAgentOk';
-        setCliWrappersFeedback({text: tRef.current(msgKey)});
+        setCliWrappersFeedback({text: tRef.current('relay.deployCliAndAgentOk')});
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -715,6 +714,11 @@ export function SmartRelayModal({
                     acc.earliestResetGrantEndsAt && acc.earliestResetGrantEndsAt > nowSec
                       ? formatCompactEta(acc.earliestResetGrantEndsAt, nowSec)
                       : '';
+                  const isNoReturnLocked =
+                    !acc.isCurrent &&
+                    !acc.inCooldown &&
+                    smartRelay.noReturnAccountId === acc.id &&
+                    smartRelay.noReturnUntilSec > nowSec;
                   return (
                     <div
                       className={`identity-relay-account-row${isExcluded ? ' is-excluded' : ''}${acc.isCurrent ? ' is-current' : ''}`}
@@ -789,9 +793,19 @@ export function SmartRelayModal({
                             <button
                               type="button"
                               className="identity-relay-set-preferred"
-                              onClick={() => clearAccountCooldown(acc.id)}
+                              onClick={() => clearAccountCooldown(acc.id, true)}
                             >
                               {t('relay.clearCooldown')}
+                            </button>
+                          )}
+                          {isNoReturnLocked && (
+                            <button
+                              type="button"
+                              className="identity-relay-set-preferred"
+                              data-relay-clear-noreturn={acc.id}
+                              onClick={() => clearAccountCooldown(acc.id, true)}
+                            >
+                              {t('relay.clearNoReturn')}
                             </button>
                           )}
                           <button
@@ -883,6 +897,7 @@ export function SmartRelayModal({
                         {(acc.manualResetsRemaining > 0 ||
                           acc.awaitingManualReset ||
                           acc.inCooldown ||
+                          isNoReturnLocked ||
                           (acc.known5h && !acc.no5hLimit && Math.abs(acc.pace5hDeltaPct) >= 10)) && (
                           <div className="identity-relay-bars-badges">
                             {acc.manualResetsRemaining > 0 && (
@@ -900,6 +915,11 @@ export function SmartRelayModal({
                             )}
                             {acc.inCooldown && (
                               <span className="identity-relay-cooling-pill">{t('relay.coolingBadge')}</span>
+                            )}
+                            {isNoReturnLocked && (
+                              <span className="identity-relay-cooling-pill" data-relay-noreturn-badge={acc.id}>
+                                {t('relay.noReturnBadge')}
+                              </span>
                             )}
                             {acc.known5h && !acc.no5hLimit && Math.abs(acc.pace5hDeltaPct) >= 10 && (
                               <span className={`identity-relay-pace-pill${acc.pace5hDeltaPct >= 10 ? ' is-ahead' : ' is-safe'}`}>

@@ -1,5 +1,5 @@
 // [INPUT]: 冻结的显式代理（SOCKS 自动升级 socks5h/socks4a 锁远程 DNS）、多源 HTTPS 地理服务（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io / ipwho.is）、并发多源验纯服务（my.ippure.com / stat.ripe.net RIR+network-info / proxycheck.io / api.ipquery.io）、Cloudflare trace 轻量国家探针与版本化浏览器观测。
-// [OUTPUT]: 多源验纯共识与机房/骨干网/商业租赁/广播段/脏子网/RIR 冲突硬阻断分类（收紧 NTT/Verizon/UUNET/PCCW 白名单并取消单源 hosting==false 静默标绿）、ExitBaseline 规范化结构、多源故障备援与同源限流去重、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测或未获多源住宅确认保持 pending。
+// [OUTPUT]: 多源验纯共识与机房/骨干网/商业租赁/广播段/脏子网/RIR 冲突硬阻断分类（收紧 NTT/Verizon/UUNET/PCCW 白名单并取消单源 hosting==false 静默标绿；生产 `probe()` 接入 15s 回环合流 `PURITY_CACHE`，`probe_fresh()` 供断路器无锁阻塞实时直探并仅在空闲时 `try_lock` 刷新缓存）、ExitBaseline 规范化结构、多源故障备援与同源限流去重、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测或未获多源住宅确认保持 pending。
 // [POS]: 环境核验边界；WebRTC 仅为无 STUN 本地候选观察，不证明 DNS 或公网 STUN 状态。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ pub struct PuritySignals {
     pub sources_responded: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PurityServices<'a> {
     pub classification: Option<&'a str>,
     pub ippure: Option<&'a str>,
@@ -357,7 +357,10 @@ pub fn parse(data: &Value) -> Result<Exit, String> {
     Ok(exit)
 }
 pub async fn probe(proxy: &str) -> Result<Exit, String> {
-    probe_with_purity_services(proxy, &SERVICES, PurityServices::production()).await
+    probe_with_purity_services_mode(proxy, &SERVICES, PurityServices::production(), true).await
+}
+pub(crate) async fn probe_fresh(proxy: &str) -> Result<Exit, String> {
+    probe_with_purity_services_mode(proxy, &SERVICES, PurityServices::production(), false).await
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExitTrace {
@@ -800,6 +803,16 @@ static PURITY_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 pub(crate) async fn probe_purity_for_ip(proxy: &str, ip: &str) -> PuritySignals {
+    probe_purity_for_ip_cached(proxy, ip, None, PurityServices::production(), false).await
+}
+
+async fn probe_purity_for_ip_cached(
+    proxy: &str,
+    ip: &str,
+    shared_client: Option<&reqwest::Client>,
+    services: PurityServices<'_>,
+    bypass_cache: bool,
+) -> PuritySignals {
     const CACHE_TTL: Duration = Duration::from_secs(15);
     let normalized = super::config::normalize_reqwest_proxy(proxy);
     let route = super::config::loopback_proxy_group_key(&normalized).map_or(normalized, |(key, _)| key);
@@ -823,14 +836,46 @@ pub(crate) async fn probe_purity_for_ip(proxy: &str, ip: &str) -> PuritySignals 
             entry
         }
     };
+    if bypass_cache {
+        // Never serialize live security/recovery probes behind an in-flight cached probe's mutex.
+        let owned_client;
+        let client = match shared_client {
+            Some(c) => c,
+            None => {
+                let Ok(c) = build_probe_client(proxy, 4, 7) else {
+                    return PuritySignals::default();
+                };
+                owned_client = c;
+                &owned_client
+            }
+        };
+        let started = std::time::Instant::now();
+        let signals = probe_purity_with_services(client, ip, services).await;
+        if signals.sources_responded > 0 {
+            if let Ok(mut cached) = entry.try_lock() {
+                if cached.as_ref().is_none_or(|(ts, _)| *ts <= started) {
+                    *cached = Some((std::time::Instant::now(), signals.clone()));
+                }
+            }
+        }
+        return signals;
+    }
     let mut cached = entry.lock().await;
     if let Some((_, signals)) = cached.as_ref().filter(|(ts, _)| ts.elapsed() < CACHE_TTL) {
         return signals.clone();
     }
-    let Ok(client) = build_probe_client(proxy, 4, 7) else {
-        return PuritySignals::default();
+    let owned_client;
+    let client = match shared_client {
+        Some(c) => c,
+        None => {
+            let Ok(c) = build_probe_client(proxy, 4, 7) else {
+                return PuritySignals::default();
+            };
+            owned_client = c;
+            &owned_client
+        }
     };
-    let signals = probe_purity_with_services(&client, ip, PurityServices::production()).await;
+    let signals = probe_purity_with_services(client, ip, services).await;
     if signals.sources_responded > 0 {
         *cached = Some((std::time::Instant::now(), signals.clone()));
     }
@@ -841,6 +886,15 @@ pub(crate) async fn probe_with_purity_services(
     proxy: &str,
     services: &[&str],
     purity_services: PurityServices<'_>,
+) -> Result<Exit, String> {
+    probe_with_purity_services_mode(proxy, services, purity_services, false).await
+}
+
+async fn probe_with_purity_services_mode(
+    proxy: &str,
+    services: &[&str],
+    purity_services: PurityServices<'_>,
+    use_purity_cache: bool,
 ) -> Result<Exit, String> {
     let client = build_probe_client(proxy, 5, 8)?;
     let classification_service = purity_services.classification;
@@ -931,7 +985,20 @@ pub(crate) async fn probe_with_purity_services(
                     None
                 };
                 let purity_signals = if has_extra_purity {
-                    Some(probe_purity_with_services(&client, &exit.ip, purity_services).await)
+                    if purity_services == PurityServices::production() {
+                        Some(
+                            probe_purity_for_ip_cached(
+                                proxy,
+                                &exit.ip,
+                                Some(&client),
+                                purity_services,
+                                !use_purity_cache,
+                            )
+                            .await,
+                        )
+                    } else {
+                        Some(probe_purity_with_services(&client, &exit.ip, purity_services).await)
+                    }
                 } else {
                     None
                 };
@@ -2108,4 +2175,195 @@ pub fn checks(
             },
         ),
     ]
+}
+
+#[cfg(test)]
+mod purity_cache_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn purity_cache_coalesces_loopback_schemes_and_bypass_cache_forces_refresh() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"isResidential":true,"isBroadcast":false,"fraudScore":5}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let ippure_url = format!("http://{addr}/ippure");
+        let services = PurityServices {
+            classification: None,
+            ippure: Some(&ippure_url),
+            ripe_rir: None,
+            ripe_netinfo: None,
+            proxycheck: None,
+        };
+        let test_ip = format!("198.51.100.{}", (std::process::id() % 200) + 10);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1st call via http://127.0.0.1:7899 populates cache (1 hit).
+        let s1 = rt.block_on(probe_purity_for_ip_cached(
+            "http://127.0.0.1:7899",
+            &test_ip,
+            Some(&client),
+            services,
+            false,
+        ));
+        assert_eq!(s1.is_residential, Some(true));
+        assert_eq!(s1.sources_responded, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2nd call via socks5://localhost:7899 hits the SAME loopback cache key -> 0 extra upstream requests!
+        let s2 = rt.block_on(probe_purity_for_ip_cached(
+            "socks5://localhost:7899",
+            &test_ip,
+            Some(&client),
+            services,
+            false,
+        ));
+        assert_eq!(s2.is_residential, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3rd call with bypass_cache = true (probe_fresh) MUST re-query upstream (2nd hit).
+        let s3 = rt.block_on(probe_purity_for_ip_cached(
+            "http://127.0.0.1:7899",
+            &test_ip,
+            Some(&client),
+            services,
+            true,
+        ));
+        assert_eq!(s3.is_residential, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn purity_bypass_cache_does_not_block_behind_inflight_cached_probe() {
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+
+        let (slow_accepted_tx, slow_accepted_rx) = std::sync::mpsc::channel::<()>();
+        let (release_slow_tx, release_slow_rx) = std::sync::mpsc::channel::<()>();
+
+        let slow_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = slow_accepted_tx.send(());
+                let _ = release_slow_rx.recv_timeout(Duration::from_secs(5));
+                let body = r#"{"isResidential":false,"isBroadcast":false,"fraudScore":80}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let fast_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = fast_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"isResidential":true,"isBroadcast":false,"fraudScore":3}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let test_ip = format!("198.51.100.{}", ((std::process::id() + 77) % 180) + 10);
+        let slow_url = format!("http://{slow_addr}/ippure");
+        let fast_url = format!("http://{fast_addr}/ippure");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let slow_client = client.clone();
+            let slow_ip = test_ip.clone();
+            let slow_handle = tokio::spawn(async move {
+                let services = PurityServices {
+                    classification: None,
+                    ippure: Some(&slow_url),
+                    ripe_rir: None,
+                    ripe_netinfo: None,
+                    proxycheck: None,
+                };
+                probe_purity_for_ip_cached(
+                    "http://127.0.0.1:7905",
+                    &slow_ip,
+                    Some(&slow_client),
+                    services,
+                    false,
+                )
+                .await
+            });
+
+            // Wait until the slow cached probe holds the per-key mutex while awaiting HTTP response.
+            slow_accepted_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("slow probe never reached server");
+
+            let fast_services = PurityServices {
+                classification: None,
+                ippure: Some(&fast_url),
+                ripe_rir: None,
+                ripe_netinfo: None,
+                proxycheck: None,
+            };
+            // bypass_cache = true MUST complete immediately without blocking behind slow_handle's mutex!
+            let fresh = tokio::time::timeout(
+                Duration::from_secs(2),
+                probe_purity_for_ip_cached(
+                    "socks5://localhost:7905",
+                    &test_ip,
+                    Some(&client),
+                    fast_services,
+                    true,
+                ),
+            )
+            .await
+            .expect("probe_fresh (bypass_cache=true) starved behind in-flight cached probe mutex");
+            assert_eq!(fresh.is_residential, Some(true));
+            assert_eq!(fresh.sources_responded, 1);
+
+            let _ = release_slow_tx.send(());
+            let slow_res = slow_handle.await.unwrap();
+            assert_eq!(slow_res.is_residential, Some(false));
+        });
+
+        slow_server.join().unwrap();
+        fast_server.join().unwrap();
+    }
 }

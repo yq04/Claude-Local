@@ -174,6 +174,8 @@ fn synthetic_proc(pid: i32) -> ClaudeProcess {
         #[cfg(windows)]
         created: 0,
         #[cfg(windows)]
+        parent_pid: 0,
+        #[cfg(windows)]
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         #[cfg(windows)]
         child_shells: Vec::new(),
@@ -746,6 +748,7 @@ fn slot_pids_discovery_and_non_slot_process_isolation() {
         name: "claude.exe".into(),
         executable: String::new(),
         created: (1_800_000_060_000u64 + 11_644_473_600_000u64) * 10_000,
+        parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
     };
@@ -2585,6 +2588,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             name: "Claude Code".into(),
             executable: String::new(),
             created: 1,
+            parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundDaemon,
             child_shells: vec!["cmd.exe".into()],
         };
@@ -2593,6 +2597,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             name: "Claude Code".into(),
             executable: String::new(),
             created: 2,
+            parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
             child_shells: vec!["pwsh.exe".into(), "python.exe".into()],
         };
@@ -2628,6 +2633,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             name: "Claude Code".into(),
             executable: String::new(),
             created: 3,
+            parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundPtyHost,
             child_shells: Vec::new(),
         };
@@ -2636,6 +2642,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             name: "Claude Code".into(),
             executable: String::new(),
             created: 4,
+            parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundWorker,
             child_shells: Vec::new(),
         };
@@ -2789,6 +2796,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         name: "Claude Code".into(),
         executable: String::new(),
         created: 10,
+        parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::BackgroundDaemon,
         child_shells: vec!["pwsh.exe".into()],
     }];
@@ -2805,6 +2813,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         name: "Claude Code".into(),
         executable: String::new(),
         created: 11,
+        parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: vec!["pwsh.exe".into()],
     }];
@@ -2855,6 +2864,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         name: "claude.exe".into(),
         executable: String::new(),
         created: 1,
+        parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
     };
@@ -4234,4 +4244,220 @@ fn slot_settings_deep_merge_preserves_global_deny_and_plan_mode_ignores_skip_pro
     assert!(slot_settings["env"]
         .get("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS")
         .is_none());
+}
+
+#[test]
+fn preferred_recovered_switch_preserves_healthy_outgoing_backup_without_sink_or_no_return() {
+    let fx = TempFixture::new("pref-return-preserve");
+    let now_sec = 1_800_000_000u64;
+    let rec_a = fx.seed_saved_account("Pref A", "u-pr-a", "pr-a@example.invalid", "ta", "ra");
+    let rec_b = fx.seed_saved_account("Backup B", "u-pr-b", "pr-b@example.invalid", "tb", "rb");
+
+    // Currently active on healthy Backup B; Preferred A has recovered (20% < 90% return threshold).
+    {
+        let mut store = Store::open(&fx.vault, &fx.home).unwrap();
+        store
+            .switch(&rec_b.id, "Seed", &Policy::default(), &Reporter::channel(None))
+            .unwrap();
+    }
+    let db = database::Database::open(&fx.vault).unwrap();
+    set_summary_quota(
+        &db,
+        &rec_a.id,
+        Some(20),
+        Some(now_sec + 18000),
+        Some(20),
+        Some(now_sec + 5 * 86400),
+        None,
+    );
+    set_summary_quota(
+        &db,
+        &rec_b.id,
+        Some(30),
+        Some(now_sec + 18000),
+        Some(30),
+        Some(now_sec + 5 * 86400),
+        None,
+    );
+    drop(db);
+
+    let mut cfg = SmartRelayConfig::default();
+    cfg.preferred_account_id = Some(rec_a.id.clone());
+    cfg.return_to_preferred = true;
+    cfg.preferred_return_threshold_pct = 90;
+    cfg.rate_limit_mode = "sink_to_end".into();
+    save_config(&fx.app_data, &cfg).unwrap();
+
+    let st = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
+    assert_eq!(st.relay_trigger_kind.as_deref(), Some("preferred_recovered"));
+    assert_eq!(st.ranked_auto_targets.first().map(String::as_str), Some(rec_a.id.as_str()));
+
+    let sw = relay_switch_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        None,
+        None,
+        Some(false),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(sw.switched, "preferred return switch failed: {:?}", sw.error);
+    assert_eq!(sw.target_id.as_deref(), Some(rec_a.id.as_str()));
+
+    // Outgoing healthy backup B MUST NOT be sunk in sunk_order or locked in no_return_account_id.
+    let cfg_after = load_config(&fx.app_data);
+    assert!(
+        cfg_after.no_return_account_id.is_none(),
+        "preferred_recovered must not lock healthy backup in no_return_account_id: {:?}",
+        cfg_after.no_return_account_id
+    );
+    assert!(
+        !cfg_after.sunk_order.contains_key(&rec_b.id),
+        "preferred_recovered must not sink healthy backup in sunk_order: {:?}",
+        cfg_after.sunk_order
+    );
+
+    // By contrast, a threshold_reached switch away from A MUST still lock A in no_return_account_id and sink A.
+    let db2 = database::Database::open(&fx.vault).unwrap();
+    set_summary_quota(
+        &db2,
+        &rec_a.id,
+        Some(98),
+        Some(now_sec + 3600),
+        Some(40),
+        Some(now_sec + 5 * 86400),
+        None,
+    );
+    set_summary_quota(
+        &db2,
+        &rec_b.id,
+        Some(30),
+        Some(now_sec + 18000),
+        Some(30),
+        Some(now_sec + 5 * 86400),
+        None,
+    );
+    drop(db2);
+    let sw2 = relay_switch_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        None,
+        None,
+        Some(false),
+        None,
+        now_sec + 10,
+        &[],
+    );
+    assert!(sw2.switched, "threshold switch failed: {:?} ({:?})", sw2.error, sw2.reason);
+    assert_eq!(sw2.target_id.as_deref(), Some(rec_b.id.as_str()));
+    let cfg_after2 = load_config(&fx.app_data);
+    assert_eq!(
+        cfg_after2.no_return_account_id.as_deref(),
+        Some(rec_a.id.as_str())
+    );
+    assert!(cfg_after2.sunk_order.get(&rec_a.id).copied().unwrap_or(0) > 0);
+}
+
+#[test]
+fn slot_acquire_exit_concurrency_uses_proxy_baseline_when_live_settings_omit_proxy() {
+    let fx = TempFixture::new("exit-cap-baseline");
+    let now_sec = 1_800_000_000u64;
+    let rec_a = fx.seed_saved_account("Base A", "u-eb-a", "eb-a@example.invalid", "ta", "ra");
+    let rec_b = fx.seed_saved_account("Base B", "u-eb-b", "eb-b@example.invalid", "tb", "rb");
+
+    {
+        let mut store = Store::open(&fx.vault, &fx.home).unwrap();
+        store
+            .switch(&rec_a.id, "Seed", &Policy::default(), &Reporter::channel(None))
+            .unwrap();
+    }
+    // Clear proxy from live ~/.claude/settings.json, leaving ONLY SQLite proxy_baseline = :7899.
+    fs::write(fx.home.join(".claude/settings.json"), br#"{"env":{}}"#).unwrap();
+    let db = database::Database::open(&fx.vault).unwrap();
+    let baseline_json = json!({
+        "settings_env": {"HTTP_PROXY": "http://127.0.0.1:7899", "HTTPS_PROXY": "http://127.0.0.1:7899"},
+        "settings_local_env": null,
+        "applied_slot_id": rec_a.id,
+        "applied_proxy": "http://127.0.0.1:7901"
+    })
+    .to_string();
+    db.set_state("proxy_baseline", &baseline_json).unwrap();
+    drop(db);
+
+    let mut cfg = SmartRelayConfig::default();
+    cfg.max_same_exit_concurrency = 1;
+    save_config(&fx.app_data, &cfg).unwrap();
+
+    // Active main CLI running on rec_a (whose route falls back to proxy_baseline :7899).
+    let active_proc = vec![synthetic_proc(42424)];
+    let res = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        None,
+        Some("http://127.0.0.1:7899"),
+        None,
+        now_sec,
+        &active_proc,
+    );
+    assert!(!res.ok, "expected concurrency cap via proxy_baseline fallback: {res:?}");
+    assert_eq!(res.status, "concurrency_capped");
+    assert_eq!(res.reason.as_deref(), Some("relay.error.slotConcurrencyCapped"));
+}
+
+#[cfg(windows)]
+#[test]
+fn slot_descendant_ant_search_server_excluded_from_non_slot_processes() {
+    let fx = TempFixture::new("slot-rg-child");
+    let rec_id = "0123456789abcdef0123456789abcdef";
+    let slot_dir = fx.app_data.join("cli-slots").join(rec_id);
+    let sess_dir = slot_dir.join("sessions");
+    fs::create_dir_all(&sess_dir).unwrap();
+    fs::write(
+        sess_dir.join("55100.json"),
+        json!({"pid": 55100, "sessionId": "slot-sess", "startedAt": 1_800_000_000_000u64}).to_string(),
+    )
+    .unwrap();
+
+    let slot_main = ClaudeProcess {
+        pid: 55100,
+        name: "Claude Code".into(),
+        executable: String::new(),
+        created: 0,
+        parent_pid: 0,
+        role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
+        child_shells: Vec::new(),
+    };
+    let slot_rg_child = ClaudeProcess {
+        pid: 55101,
+        name: "Claude Code".into(),
+        executable: String::new(),
+        created: 0,
+        parent_pid: 55100,
+        role: crate::cleaner::ClaudeProcessRole::BackgroundWorker,
+        child_shells: Vec::new(),
+    };
+    let unrelated_fg = ClaudeProcess {
+        pid: 55200,
+        name: "Claude Code".into(),
+        executable: String::new(),
+        created: 0,
+        parent_pid: 1000,
+        role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
+        child_shells: Vec::new(),
+    };
+    let filtered = crate::cleaner::identity::filter_non_slot_processes(
+        Some(&fx.app_data),
+        vec![slot_main, slot_rg_child, unrelated_fg],
+    );
+    let pids: Vec<i32> = filtered.iter().map(|p| p.pid).collect();
+    assert_eq!(
+        pids,
+        vec![55200],
+        "slot helper child (e.g. rg --ant-search-server) must be filtered out with its owning slot"
+    );
 }

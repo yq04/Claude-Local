@@ -73,6 +73,11 @@ fn parse_proxy_baseline_raw(raw: &str) -> Option<ProxyBaselineSnapshot> {
         .filter(ProxyBaselineSnapshot::is_valid)
 }
 
+pub(crate) fn parse_proxy_baseline_http(raw: &str) -> Option<Option<String>> {
+    let snap = parse_proxy_baseline_raw(raw)?;
+    Some(snap.effective_global_http_proxy())
+}
+
 pub(crate) fn read_proxy_baseline_http_from_db(db: &Database) -> Option<Option<String>> {
     let raw = db.get(PROXY_BASELINE_STATE_KEY).ok().flatten()?;
     let snap = parse_proxy_baseline_raw(&raw)?;
@@ -117,42 +122,60 @@ fn is_dotted_proxy_or_no_proxy_key(key: &str) -> bool {
     )
 }
 
-fn is_protected_no_proxy_host(clean: &str) -> bool {
+pub(crate) const PROTECTED_NO_PROXY_DOMAINS: &[&str] = &[
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+    "claudeusercontent.com",
+    "claudemcpclient.com",
+    "claudemcpcontent.com",
+    "claudepages.dev",
+    "claude.site",
+    "claude.app",
+    "claude.dev",
+    "claude.new",
+    "claudestudio.com",
+    "claudeacademy.com",
+    "chatbotclaude.com",
+    "claude-media.com",
+    "servd-anthropic-website.b-cdn.net",
+    "anthropic-com.ghost.io",
+    "anthropic.auth0.com",
+    "anthropic.com.cdn.cloudflare.net",
+    "claude.ai.cdn.cloudflare.net",
+    "claude.com.cdn.cloudflare.net",
+    "ant.dev",
+    "antspace.dev",
+    "anthropic.dev",
+    "anthropic.team",
+    "clau.de",
+    "datadoghq.com",
+    "segment.com",
+    "anthropic-api.com",
+    "a-cdn.claude.ai",
+];
+
+/// Parses a single lowercased `NO_PROXY` token into `(clean_host, has_port)`,
+/// supporting `[::1]`, `[::1]:port`, bare IPv6 `::1`, `host:port`, and leading `.` / `*.`.
+pub(crate) fn parse_no_proxy_host_token(token_lower: &str) -> Option<(&str, bool)> {
+    let (host_part, has_port) = if let Some(rest) = token_lower.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        (h, tail.starts_with(':'))
+    } else if token_lower.matches(':').count() >= 2 {
+        (token_lower, false)
+    } else {
+        match token_lower.split_once(':') {
+            Some((h, _)) => (h, true),
+            None => (token_lower, false),
+        }
+    };
+    let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
+    (!clean.is_empty()).then_some((clean, has_port))
+}
+
+pub(crate) fn is_protected_no_proxy_host(clean: &str) -> bool {
     !clean.is_empty()
-        && [
-            "claude.ai",
-            "anthropic.com",
-            "claude.com",
-            "claudeusercontent.com",
-            "claudemcpclient.com",
-            "claudemcpcontent.com",
-            "claudepages.dev",
-            "claude.site",
-            "claude.app",
-            "claude.dev",
-            "claude.new",
-            "claudestudio.com",
-            "claudeacademy.com",
-            "chatbotclaude.com",
-            "claude-media.com",
-            "servd-anthropic-website.b-cdn.net",
-            "anthropic-com.ghost.io",
-            "anthropic.auth0.com",
-            "anthropic.com.cdn.cloudflare.net",
-            "claude.ai.cdn.cloudflare.net",
-            "claude.com.cdn.cloudflare.net",
-            "ant.dev",
-            "antspace.dev",
-            "anthropic.dev",
-            "anthropic.team",
-            "clau.de",
-            "datadoghq.com",
-            "segment.com",
-            "anthropic-api.com",
-            "a-cdn.claude.ai",
-        ]
-        .iter()
-        .any(|p| {
+        && PROTECTED_NO_PROXY_DOMAINS.iter().any(|p| {
             clean == *p
                 || clean.ends_with(&format!(".{p}"))
                 || p.ends_with(&format!(".{clean}"))
@@ -171,14 +194,9 @@ fn merge_full_safe_no_proxy(existing: Option<&str>) -> String {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
-            let host_part = if lower.starts_with('[') {
-                lower.split(']').next().unwrap_or("").trim_start_matches('[')
-            } else if lower.matches(':').count() >= 2 {
-                lower.as_str()
-            } else {
-                lower.split(':').next().unwrap_or("")
+            let Some((clean, _)) = parse_no_proxy_host_token(&lower) else {
+                continue;
             };
-            let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
             if is_protected_no_proxy_host(clean) {
                 continue;
             }
@@ -204,14 +222,9 @@ fn has_full_safe_no_proxy(raw: &str) -> bool {
         return false;
     }
     for tok in &parts {
-        let host_part = if tok.starts_with('[') {
-            tok.split(']').next().unwrap_or("").trim_start_matches('[')
-        } else if tok.matches(':').count() >= 2 {
-            tok.as_str()
-        } else {
-            tok.split(':').next().unwrap_or("")
+        let Some((clean, _)) = parse_no_proxy_host_token(tok) else {
+            return false;
         };
-        let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
         if is_protected_no_proxy_host(clean) {
             return false;
         }
@@ -397,6 +410,8 @@ impl Store {
                     executable: String::new(),
                     #[cfg(windows)]
                     created: 0,
+                    #[cfg(windows)]
+                    parent_pid: 0,
                     #[cfg(windows)]
                     role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
                     #[cfg(windows)]

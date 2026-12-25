@@ -1,5 +1,5 @@
 // [INPUT]: Cleaner 白名单、共享 Code 登录键常量、完整目录快照、用户保留策略与 JSON 配置。
-// [OUTPUT]: 账号凭据/归属与必要缓存的受限身份目标（保持 settings.json 本地代理环境变量与 `.claude/daemon*` 后台守护态跨切号常驻）；默认工作区进程停止校验（过滤已验证归属 `cli-slots/<id>/sessions/<pid>.json` 的子代理槽位 PID）；写回前清理残留互斥锁并在切号/退登/恢复期经 `sanitize_desktop_residue_for_switch` 净化未绑定或异主 Desktop 存储（覆盖 `Cookies-wal`/`Cookies-shm`/`SharedStorage-shm`/`SharedStorage-journal` 与 `lastKnownAccountUuid == None` 仍存 `Cookies` 的 `DIPS`/`SharedStorage`，采用字符边界安全前缀提取防止非 ASCII UUID panic，保留 UI 偏好与 `ant-did`/`claude_desktop_config.json`，且不破坏 `maintain_account_caches` 窄维护边界）。
+// [OUTPUT]: 账号凭据/归属与必要缓存的受限身份目标（保持 settings.json 本地代理环境变量与 `.claude/daemon*` 后台守护态跨切号常驻）；默认工作区进程停止校验（过滤已验证归属 `cli-slots/<id>/sessions/<pid>.json` 的子代理槽位 PID 及其最多 4 跳辅助子进程树）；写回前清理残留互斥锁并在切号/退登/恢复期经 `sanitize_desktop_residue_for_switch` 净化未绑定或异主 Desktop 存储（覆盖 `Cookies-wal`/`Cookies-shm`/`SharedStorage-shm`/`SharedStorage-journal` 与 `lastKnownAccountUuid == None` 仍存 `Cookies` 的 `DIPS`/`SharedStorage`，采用字符边界安全前缀提取防止非 ASCII UUID panic，保留 UI 偏好与 `ant-did`/`claude_desktop_config.json`，且不破坏 `maintain_account_caches` 窄维护边界）。
 // [POS]: 身份保险库复用原有路径边界；不扫描项目源码、Shell 或系统代理配置。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -534,9 +534,36 @@ pub(crate) fn filter_non_slot_processes(
         .values()
         .flat_map(|pids| pids.iter().copied())
         .collect();
+    #[cfg(windows)]
+    let ppid_by_pid: std::collections::HashMap<i32, i32> = procs
+        .iter()
+        .filter(|p| p.parent_pid > 1)
+        .map(|p| (p.pid, p.parent_pid))
+        .collect();
     procs
         .into_iter()
-        .filter(|proc| !slot_pids.contains(&proc.pid))
+        .filter(|proc| {
+            if slot_pids.contains(&proc.pid) {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                let mut cur = proc.pid;
+                for _ in 0..4 {
+                    let Some(&parent) = ppid_by_pid.get(&cur) else {
+                        break;
+                    };
+                    if slot_pids.contains(&parent) {
+                        return false;
+                    }
+                    if parent == cur {
+                        break;
+                    }
+                    cur = parent;
+                }
+            }
+            true
+        })
         .collect()
 }
 pub(crate) fn ensure_stopped_in(app_data_dir: Option<&Path>) -> Result<(), String> {

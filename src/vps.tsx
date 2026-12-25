@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Claude 四个固定服务域名、用户触发的原生只读诊断、发行者固定的 iKuuu/Kookeey 推广链接、AI 配置提示词、多端口 Clash YAML 生成器（buildMultiPortClashYaml）、隐私遮罩偏好、Pika 图标、env-pages.css 与双语文案。
- * [OUTPUT]: 定高占位防跳动的顶部内联复制状态胶囊、四栏链式拓扑发丝遥测条、三列紧凑代理配置卡（徽章 + 角色标签 + 步骤脚注与单复制按钮）、带独立分组标头的只读多端口 Clash 配置生成入口及 Portaled `AppDialog` 弹窗（2-5 端口、起始端口、代理组名、`listeners[].rule` + `sub-rules:` + TUN `REJECT-DROP` fail-closed 开关、纯复制 YAML）、支持隐私遮罩的 2×2 边线四域名连通性矩阵及含 Persona/Yoti/Sift/Hexagon 分流规则与前置容灾/SSE TCP keep-alive 稳态指引的双语 AI 配置提示词。
+ * [OUTPUT]: 定高占位防跳动的顶部内联复制状态胶囊、四栏链式拓扑发丝遥测条、三列紧凑代理配置卡（徽章 + 角色标签 + 步骤脚注与单复制按钮）、带独立分组标头的只读多端口 Clash 配置生成入口及 Portaled `AppDialog` 弹窗（2-12 端口、起始端口、代理组名、`listeners[].rule` + `sub-rules:` + TUN `REJECT-DROP` fail-closed 开关、支持合并导入绑定浏览器/未绑定 SmartRelay `slotProxies`/养号卡回环端口的 `collectImportedLocalPorts` 与纯复制 YAML）、支持隐私遮罩的 2×2 边线四域名连通性矩阵及由 `risk-clash-template.ts` 单一真源派生的双语 AI 配置提示词。
  * [POS]: 固定链接随软件分享，不接受本机自定义覆盖或外部自动导航；仅在点击检测后发起连通性探测；多端口生成器仅只读复制 YAML，不写入任何磁盘配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,9 +11,18 @@ import {invoke} from '@tauri-apps/api/core';
 import {AppDialog} from './dialog';
 import {useI18n, type Locale} from './i18n';
 import {maskIpAddress, normalizeProxyEndpoint} from './risk-model';
-import {buildMultiPortClashYaml, DEFAULT_DEDICATED_LISTENER_PORT, isValidBridgePort} from './risk-clash-template';
+import {
+  ANTHROPIC_CORE_DOMAINS,
+  ANTHROPIC_OFFICIAL_IPV4_CIDRS,
+  ANTHROPIC_PUSH_EXACT_DOMAINS,
+  ANTHROPIC_SERVICE_DOMAINS,
+  buildMultiPortClashYaml,
+  DEFAULT_DEDICATED_LISTENER_PORT,
+  DESKTOP_SUPPORT_DOMAINS,
+  isValidBridgePort,
+} from './risk-clash-template';
 import type {IdentityState} from './identity-model';
-import type {SmartRelayConfig} from './smart-relay-model';
+import {getSmartRelayConfig, type SmartRelayConfig} from './smart-relay-model';
 import type {WarmingCard} from './warming-model';
 import {usePreferences} from './settings-model';
 import './env-pages.css';
@@ -40,12 +49,26 @@ const domainRoleKeys: Record<(typeof claudeDomains)[number], string> = {
   'downloads.claude.ai': 'network.role_downloads',
 };
 
+function formatAiPromptRoutingDomains(sep: string): string {
+  return [
+    ...ANTHROPIC_CORE_DOMAINS,
+    ...ANTHROPIC_SERVICE_DOMAINS,
+    'DOMAIN-KEYWORD:datadoghq',
+    ...ANTHROPIC_PUSH_EXACT_DOMAINS.map(domain => `DOMAIN:${domain}`),
+    ...DESKTOP_SUPPORT_DOMAINS,
+  ].join(sep);
+}
+
 export function buildAiProxyPrompt(locale: Locale = 'zh'): string {
+  const domainsEn = formatAiPromptRoutingDomains(', ');
+  const domainsZh = formatAiPromptRoutingDomains('、');
+  const cidrsEn = ANTHROPIC_OFFICIAL_IPV4_CIDRS.join(', ');
+  const cidrsZh = ANTHROPIC_OFFICIAL_IPV4_CIDRS.join('、');
   return (locale === 'en' ? [
     'I have an iKuuu subscription and a Kookeey US static residential SOCKS5 proxy. Help configure Clash Verge Rev with a two-hop proxy chain and anti-leak hardening for Claude-Local, Claude Code and Claude websites.',
     'Route: iKuuu transit node (prefer a stable fallback group or conservative url-test with lazy: true and >=300s interval plus TCP keep-alive to avoid mid-stream SSE drops) → Kookeey static residential SOCKS5 exit (TCP-only, udp: false). Ask me for any missing proxy parameters first, and use dialer-proxy or a compatible method supported by the installed version.',
     'Inspect and back up the current configuration first. Write changes into the persistent Global Extend Config (Merge.yaml) or Extend Script so subscription refreshes never overwrite them, preserve other subscriptions and routing rules, and synchronize tun.strict-route (true) in both config.yaml and Merge.yaml.',
-    'Route Claude AND KYC/anti-fraud domains (claude.ai, a-cdn.claude.ai, claude.com, anthropic.com, anthropic-api.com, clau.de, claude.app, claude.dev, claude.site, claude.new, ant.dev, antspace.dev, anthropic.dev, anthropic.team, claudeusercontent.com, claudemcpclient.com, claudemcpcontent.com, claudepages.dev, claudestudio.com, claudeacademy.com, chatbotclaude.com, claude-media.com, servd-anthropic-website.b-cdn.net, anthropic-com.ghost.io, anthropic.auth0.com, anthropic.com.cdn.cloudflare.net, claude.ai.cdn.cloudflare.net, claude.com.cdn.cloudflare.net, datadoghq.com, us5.datadoghq.com, http-intake.logs.us5.datadoghq.com, browser-intake-us5-datadoghq.com, browser-intake-datadoghq.com, datadoghq.eu, ddog-gov.com, DOMAIN-KEYWORD:datadoghq, growthbook.io, storage.googleapis.com, DOMAIN:fcmtoken.googleapis.com, DOMAIN:firebaseinstallations.googleapis.com, withpersona.com, persona.com, persona.org, personacustomer.com, persona-cdn.com, yoti.com, stripe.com, stripe.network, stripecdn.com, stripe.global, paypal.com, paypalobjects.com, paypal-mktg.com, braintreegateway.com, braintree-api.com, hcaptcha.com, challenges.cloudflare.com, arkoselabs.com, funcaptcha.com, workos.com, authkit.app, sift.com, siftscience.com, hexagon-cdn.com, hexagon-analytics.com, sentry.io, segment.com, intercom.io, intercomcdn.com, intercomassets.com, intercom-messenger.com, usefathom.com, statsig.anthropic.com, statsig.com, statsigapi.net, featuregates.org, prodregistryv2.org, openai.com, chatgpt.com, oaistatic.com, oaiusercontent.com, auth0.com, ipquery.io, ipinfo.io, ip.sb, geojs.io, ipwho.is, ippure.com), official Anthropic IPv4 CIDRs (160.79.104.0/21, 153.61.208.0/20, 153.61.224.0/22 placed after domain rules with no-resolve; exclude shared GCP 34.8.0.0/16), plus remote DoH IPs (1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 with no-resolve) at highest priority through the exact same static residential exit, block 198.18.0.0/15 Fake-IP leaks, and keep localhost, 127.0.0.1, ::1 callbacks and private LAN CIDRs (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) direct.',
+    `Route Claude AND KYC/anti-fraud domains (${domainsEn}), official Anthropic IPv4 CIDRs (${cidrsEn} placed after domain rules with no-resolve; exclude shared GCP 34.8.0.0/16), plus remote DoH IPs (1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 with no-resolve) at highest priority through the exact same static residential exit, block 198.18.0.0/15 Fake-IP leaks, and keep localhost, 127.0.0.1, ::1 callbacks and private LAN CIDRs (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) direct.`,
     'Harden DNS, IPv6, WebRTC & QUIC: disable IPv6 (ipv6: false and dns.ipv6: false to prevent dual-stack bypass on IPv4-only residential exits); enable sniffer (parse-pure-ip), dns.respect-rules, dns.direct-nameserver-follow-policy, proxy-server-nameserver, and IP-literal encrypted remote DoH (https://1.1.1.1/dns-query, https://8.8.8.8/dns-query) routed via the static residential exit while keeping geosite:cn,private on domestic DoH/system; enable tun.strict-route with private LAN route exclusions; and reject UDP 443 (QUIC) plus UDP 3478/19302/5349 and stun (WebRTC STUN/TURN).',
     'Add a dedicated local TCP-only 127.0.0.1:7899 listener (type: mixed, listen: 127.0.0.1, udp: false, allow-lan: false) bound to the static residential exit so Claude-Local Browser (socks5://127.0.0.1:7899) locks remote DNS and blocks non-proxied UDP.',
     'Reload the running core and refresh the subscription once to verify persistence, then verify that https://claude.ai/cdn-cgi/trace, https://withpersona.com/cdn-cgi/trace and https://1.1.1.1/cdn-cgi/trace return the exact same exit IP and country (with http=http/2). Report what remains unverified and provide troubleshooting and one-step rollback steps.',
@@ -54,12 +77,46 @@ export function buildAiProxyPrompt(locale: Locale = 'zh'): string {
     '我已准备 iKuuu 订阅和 Kookeey 美国静态住宅 SOCKS5。请用 Clash Verge Rev 为 Claude-Local、Claude Code 和 Claude 网页配置双跳链式代理与防关联防漏环境。',
     '目标链路：iKuuu 前置节点（优选稳定容灾 fallback 组或保守测速 url-test［lazy: true、interval>=300s］并启用 TCP keep-alive，避免长 SSE 响应中途切线断流）→ Kookeey 静态住宅 SOCKS5 出口（纯 TCP，显式设置 udp: false）；缺少节点参数时先向我确认，并按已安装版本使用 dialer-proxy 或兼容方式建立链路。',
     '先检查并备份现有配置，将改动写入持久化全局扩展覆写（Merge.yaml）或扩展脚本（刷新订阅不丢失），保留其他订阅和分流规则，并在 config.yaml 与 Merge.yaml 中同步开启 tun.strict-route（防止主配置覆盖导致 TUN 严格路由失效）。',
-    '将 Claude 及 KYC/风控关联域名（claude.ai、a-cdn.claude.ai、claude.com、anthropic.com、anthropic-api.com、clau.de、claude.app、claude.dev、claude.site、claude.new、ant.dev、antspace.dev、anthropic.dev、anthropic.team、claudeusercontent.com、claudemcpclient.com、claudemcpcontent.com、claudepages.dev、claudestudio.com、claudeacademy.com、chatbotclaude.com、claude-media.com、servd-anthropic-website.b-cdn.net、anthropic-com.ghost.io、anthropic.auth0.com、anthropic.com.cdn.cloudflare.net、claude.ai.cdn.cloudflare.net、claude.com.cdn.cloudflare.net、datadoghq.com、us5.datadoghq.com、http-intake.logs.us5.datadoghq.com、browser-intake-us5-datadoghq.com、browser-intake-datadoghq.com、datadoghq.eu、ddog-gov.com、DOMAIN-KEYWORD:datadoghq、growthbook.io、storage.googleapis.com、DOMAIN:fcmtoken.googleapis.com、DOMAIN:firebaseinstallations.googleapis.com、withpersona.com、persona.com、persona.org、personacustomer.com、persona-cdn.com、yoti.com、stripe.com、stripe.network、stripecdn.com、stripe.global、paypal.com、paypalobjects.com、paypal-mktg.com、braintreegateway.com、braintree-api.com、hcaptcha.com、challenges.cloudflare.com、arkoselabs.com、funcaptcha.com、workos.com、authkit.app、sift.com、siftscience.com、hexagon-cdn.com、hexagon-analytics.com、sentry.io、segment.com、intercom.io、intercomcdn.com、intercomassets.com、intercom-messenger.com、usefathom.com、statsig.anthropic.com、statsig.com、statsigapi.net、featuregates.org、prodregistryv2.org、openai.com、chatgpt.com、oaistatic.com、oaiusercontent.com、auth0.com、ipquery.io、ipinfo.io、ip.sb、geojs.io、ipwho.is、ippure.com）、Anthropic 官方 IPv4 网段（160.79.104.0/21、153.61.208.0/20、153.61.224.0/22，置于域名规则后并带 no-resolve，排除 Google Cloud 共享段 34.8.0.0/16）及远程 DoH 地址（1.1.1.1/32、1.0.0.1/32、8.8.8.8/32、8.8.4.4/32，no-resolve）最高优先级统一指向同一静态住宅出口，拦截 198.18.0.0/15 防 Fake-IP 漏出，并确保 localhost、127.0.0.1、::1 本地回调与私有内网网段（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）保持直连。',
+    `将 Claude 及 KYC/风控关联域名（${domainsZh}）、Anthropic 官方 IPv4 网段（${cidrsZh}，置于域名规则后并带 no-resolve，排除 Google Cloud 共享段 34.8.0.0/16）及远程 DoH 地址（1.1.1.1/32、1.0.0.1/32、8.8.8.8/32、8.8.4.4/32，no-resolve）最高优先级统一指向同一静态住宅出口，拦截 198.18.0.0/15 防 Fake-IP 漏出，并确保 localhost、127.0.0.1、::1 本地回调与私有内网网段（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）保持直连。`,
     '防 DNS/IPv6/WebRTC 泄露与 QUIC 加固：显式关闭 IPv6（ipv6: false 与 dns.ipv6: false，防纯 IPv4 静态家宽下双栈 IPv6 旁路抢答），开启 sniffer（parse-pure-ip）、dns.respect-rules、dns.direct-nameserver-follow-policy 与 proxy-server-nameserver，海外域名使用经该静态家宽出口的纯 IP 加密远程 DoH（https://1.1.1.1/dns-query、https://8.8.8.8/dns-query）且 geosite:cn,private 走国内 DoH/system；开启 tun.strict-route 并排除私有内网路由，阻断 UDP 443（QUIC）与 UDP 3478/19302/5349 及 stun（WebRTC STUN/TURN 穿透）。',
     '配置绑定该静态家宽的本地纯 TCP 独立监听端口 127.0.0.1:7899（type: mixed、listen: 127.0.0.1、udp: false，保持顶层 allow-lan 关闭），供 Claude-Local 浏览环境（socks5://127.0.0.1:7899）锁死远程 DNS 并物理切断 UDP。',
     '重载运行内核并刷新一次订阅确认配置持久生效，实测验证 https://claude.ai/cdn-cgi/trace、https://withpersona.com/cdn-cgi/trace 与 https://1.1.1.1/cdn-cgi/trace 的出口 IP 和国家完全一致（http=http/2）；说明未验证项，并提供排障与一键回滚方法。',
     '能在本机操作时完成配置并简要说明结果，否则给出最少必要步骤。',
   ]).join('\n');
+}
+
+export function collectImportedLocalPorts(
+  identities: Pick<IdentityState, 'records' | 'browser' | 'slot_browser_proxies' | 'warming_cards'>,
+  relayConfig: Pick<SmartRelayConfig, 'slotProxies'> | null | undefined,
+  privacyMask: boolean,
+): Array<{port: string; note: string}> {
+  const ports = new Map<number, Set<string>>();
+  function add(port: number | undefined, note: string) {
+    if (port === undefined || !isValidBridgePort(port)) return;
+    const notes = ports.get(port) ?? new Set<string>();
+    if (note.trim()) notes.add(note.trim());
+    ports.set(port, notes);
+  }
+  function addProxy(raw: string | null | undefined, note: string) {
+    const route = normalizeProxyEndpoint(raw);
+    const port = route?.hostPort.match(/^127\.0\.0\.1:(\d+)$/)?.[1];
+    add(port ? Number(port) : undefined, note);
+  }
+  const boundIds = new Set(identities.browser?.bound_ids ?? []);
+  for (const record of identities.records) {
+    const note = privacyMask ? '' : record.name;
+    if (boundIds.has(record.id)) {
+      addProxy(identities.slot_browser_proxies?.[record.id]?.proxy, note);
+    }
+    addProxy(relayConfig?.slotProxies?.[record.id], note);
+  }
+  for (const card of (identities.warming_cards ?? []) as Array<WarmingCard & {proxy_local_port?: number}>) {
+    add(card.proxy_local_port, privacyMask ? '' : (card.note || card.name));
+  }
+  return [...ports].sort(([a], [b]) => a - b).map(([port, notes]) => ({
+    port: String(port),
+    note: [...notes].join(' / ').slice(0, 96),
+  }));
 }
 
 export function VpsPanel() {
@@ -124,38 +181,23 @@ export function VpsPanel() {
         invoke<IdentityState>('identities_read'),
         invoke<{config: SmartRelayConfig}>('identities_orchestrator_state').catch(() => null),
       ]);
-      const ports = new Map<number, Set<string>>();
-      function add(port: number | undefined, note: string) {
-        if (port === undefined || !isValidBridgePort(port)) return;
-        const notes = ports.get(port) ?? new Set<string>();
-        if (note.trim()) notes.add(note.trim());
-        ports.set(port, notes);
-      }
-      for (const record of identities.records) {
-        if (!identities.browser.bound_ids.includes(record.id)) continue;
-        const browser = identities.slot_browser_proxies?.[record.id]?.proxy;
-        const route = normalizeProxyEndpoint(browser || relay?.config?.slotProxies?.[record.id]);
-        const port = route?.hostPort.match(/^127\.0\.0\.1:(\d+)$/)?.[1];
-        add(port ? Number(port) : undefined, privacyMask ? '' : record.name);
-      }
-      for (const card of (identities.warming_cards ?? []) as Array<WarmingCard & {proxy_local_port?: number}>) {
-        add(card.proxy_local_port, privacyMask ? '' : (card.note || card.name));
-      }
-      if (!ports.size) {
+      const allImported = collectImportedLocalPorts(
+        identities,
+        relay?.config ?? getSmartRelayConfig(),
+        privacyMask,
+      );
+      if (!allImported.length) {
         setImportMessage({key: 'network.multiPortImportEmpty'});
         return;
       }
-      const imported = [...ports].sort(([a], [b]) => a - b).slice(0, 12).map(([port, notes]) => ({
-        port: String(port),
-        note: [...notes].join(' / ').slice(0, 96),
-      }));
+      const imported = allImported.slice(0, 12);
       if (imported.length === 1) {
         const port = Number(imported[0].port);
         imported.push({port: String(port === 65535 ? port - 1 : port + 1), note: ''});
       }
       setRows(imported);
       setMultiPortCount(imported.length);
-      setImportMessage({key: 'network.multiPortImported', count: Math.min(12, ports.size), total: ports.size});
+      setImportMessage({key: 'network.multiPortImported', count: Math.min(12, allImported.length), total: allImported.length});
     } catch {
       setImportMessage({key: 'network.multiPortImportFailed'});
     } finally {
