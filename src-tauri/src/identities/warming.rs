@@ -1,5 +1,5 @@
 // [INPUT]: Bounded private warming_cards.json, browser bindings, manual subscriptions, exit probe results and explicit user actions.
-// [OUTPUT]: Four-stage browser-only cards with registered/probe country, timezone & persistent exit_baseline (IP/ASN/city/RIR/purity) consistency, sanitized views, CRUD/probe commands and explicitly coordinated CLI promotion.
+// [OUTPUT]: Four-stage browser-only cards with registered/probe country & timezone consistency and read-only diagnostic exit_baseline (never blocking on purity/non-residential/ASN/city drift; restricted countries remain blocked), sanitized views, CRUD/probe commands and explicitly coordinated CLI promotion.
 // [POS]: Free account metadata is independent of CLI identity; only explicit promotion enters Store::switch, and probe failure never blocks browser launch.
 // [PROTOCOL]: Update this header and CLAUDE.md when changing this module.
 use super::{database::Database, private, subscription, Policy, State};
@@ -561,7 +561,7 @@ fn apply_probe_outcome_with_exit_and_ack(
     exit_country: &str,
     exit_timezone: &str,
     exit: Option<&crate::browser::network::Exit>,
-    acknowledged_purity_ip: Option<&str>,
+    _acknowledged_purity_ip: Option<&str>,
     lock_current: bool,
     probe_at: u64,
 ) -> Result<(WarmingCardRecord, &'static str, Option<String>), String> {
@@ -577,36 +577,21 @@ fn apply_probe_outcome_with_exit_and_ack(
             .normalize()
             .ok()
     });
-    let purity_risk = exit.and_then(crate::browser::network::exit_purity_risk_reason);
     let exit_supported = !crate::regions::is_unsupported_exit_country(exit_country);
-    let purity_acknowledged = exit_supported && exit.is_some_and(|e| {
-        crate::browser::config::ip_matches_acknowledged(acknowledged_purity_ip, &e.ip)
-    });
     let mut message: Option<String> = None;
 
     let status = if lock_current {
         if !exit_supported || exit_country.trim().is_empty() {
             return Err("browser.error.unsupportedExitCountry".into());
         }
-        if purity_risk.is_some() && card.registered_country.as_deref()
-            .is_some_and(|cc| !cc.eq_ignore_ascii_case(exit_country))
-        {
-            return Err("当前出口跨国且存在纯净度风险，无法放行。".into());
-        }
         card.registered_country = Some(exit_country.to_string());
         card.registered_timezone = card.last_probe_timezone.clone();
         if let Some(base) = incoming_baseline {
             card.exit_baseline = Some(base);
         }
-        if let Some(reason) = purity_risk {
-            message = Some(format!("出口存在纯净度风险（{reason}）。"));
-        }
         "locked_initial"
     } else if !exit_supported {
         message = Some("browser.error.unsupportedExitCountry".into());
-        "mismatch"
-    } else if let Some(reason) = purity_risk.filter(|_| !purity_acknowledged) {
-        message = Some(format!("当前出口未通过多源纯净度核验（{reason}）。"));
         "mismatch"
     } else if card.registered_country.is_none() {
         card.registered_country = Some(exit_country.to_string());
@@ -614,43 +599,17 @@ fn apply_probe_outcome_with_exit_and_ack(
         if let Some(base) = incoming_baseline {
             card.exit_baseline = Some(base);
         }
-        if let Some(reason) = purity_risk {
-            message = Some(format!("当前出口已按已确认 IP 放行纯净度核验（{reason}）。"));
-        }
         "locked_initial"
     } else {
         let country_or_tz_mismatch = card.registered_country.as_deref() != Some(exit_country)
             || (card.registered_timezone.is_some()
                 && card.last_probe_timezone.is_some()
                 && card.registered_timezone != card.last_probe_timezone);
-        let asn_mismatch = match (
-            card.exit_baseline.as_ref().and_then(|b| b.asn.as_deref()),
-            incoming_baseline.as_ref().and_then(|b| b.asn.as_deref()),
-        ) {
-            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
-            _ => false,
-        };
-        let city_mismatch = match (
-            card.exit_baseline.as_ref().and_then(|b| b.city.as_deref()),
-            incoming_baseline.as_ref().and_then(|b| b.city.as_deref()),
-        ) {
-            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
-            _ => false,
-        };
         if country_or_tz_mismatch {
-            "mismatch"
-        } else if asn_mismatch {
-            message = Some("当前出口 ASN 与初始基线不一致。".into());
-            "mismatch"
-        } else if city_mismatch {
-            message = Some("当前出口城市与初始基线不一致。".into());
             "mismatch"
         } else {
             if card.exit_baseline.is_none() {
                 card.exit_baseline = incoming_baseline;
-            }
-            if let Some(reason) = purity_risk {
-                message = Some(format!("当前出口已按已确认 IP 放行纯净度核验（{reason}）。"));
             }
             "matched"
         }
@@ -763,8 +722,7 @@ pub async fn identities_warming_probe_check(
                         {
                             return Err("当前未检测到活跃 TUN 通道，不可锁定出口。".into());
                         }
-                        if lock && (expected_ip.is_some()
-                            || crate::browser::network::exit_purity_risk_reason(&exit).is_some())
+                        if lock && expected_ip.is_some()
                             && !crate::browser::config::ip_matches_acknowledged(expected_ip.as_deref(), &exit.ip)
                         {
                             return Err("当前出口 IP 已变化，请重新核验后再锁定。".into());
@@ -781,11 +739,7 @@ pub async fn identities_warming_probe_check(
                             && (lock || previous_card.exit_baseline.is_none() || previous_baseline.is_none());
                         let mut cfg = previous_config.clone();
                         if lock {
-                            cfg.acknowledged_purity_ip = if crate::browser::network::exit_purity_risk_reason(&exit).is_some() {
-                                crate::browser::config::normalize_acknowledged_purity_ip(Some(&exit.ip))?
-                            } else {
-                                None
-                            };
+                            cfg.acknowledged_purity_ip = None;
                         }
                         let config_changed = cfg != previous_config;
                         if config_changed {
@@ -1469,7 +1423,7 @@ mod tests {
         let reread = read_cards(&f.vault).unwrap();
         assert_eq!(reread[0].exit_baseline, locked.exit_baseline);
 
-        // Broadcast / non-residential exit fails with mismatch.
+        // Broadcast / non-residential / ASN-changed exit in same supported country & timezone stays matched (no mismatch loop).
         let bad_exit = crate::browser::network::Exit {
             ip: "198.51.100.79".into(),
             is_broadcast: Some(true),
@@ -1485,17 +1439,17 @@ mod tests {
             1_700_000_060,
         )
         .unwrap();
-        assert_eq!(bad_status, "mismatch");
-        assert!(bad_msg.as_deref().unwrap_or("").contains("broadcast"));
+        assert_eq!(bad_status, "matched");
+        assert!(bad_msg.is_none());
 
-        // ASN drift triggers mismatch even when country/timezone match.
+        // ASN drift in same supported country & timezone stays matched.
         let asn_drift = crate::browser::network::Exit {
             asn: Some("AS7018".into()),
             isp: "AT&T Services".into(),
             ..clean_exit.clone()
         };
         let (_, drift_status, drift_msg) = apply_probe_outcome_with_exit(
-            locked,
+            locked.clone(),
             "US",
             "America/Los_Angeles",
             Some(&asn_drift),
@@ -1503,11 +1457,28 @@ mod tests {
             1_700_000_120,
         )
         .unwrap();
-        assert_eq!(drift_status, "mismatch");
-        assert!(drift_msg.as_deref().unwrap_or("").contains("ASN"));
+        assert_eq!(drift_status, "matched");
+        assert!(drift_msg.is_none());
+
+        // Restricted country STILL returns mismatch!
+        let hk_exit = crate::browser::network::Exit {
+            country: "HK".into(),
+            ..clean_exit.clone()
+        };
+        let (_, hk_status, hk_msg) = apply_probe_outcome_with_exit(
+            locked,
+            "HK",
+            "Asia/Hong_Kong",
+            Some(&hk_exit),
+            false,
+            1_700_000_150,
+        )
+        .unwrap();
+        assert_eq!(hk_status, "mismatch");
+        assert_eq!(hk_msg.as_deref(), Some("browser.error.unsupportedExitCountry"));
 
         // Pre-existing v0.4.9 card with registered_country already set but exit_baseline=None
-        // MUST populate exit_baseline on matched clean probe.
+        // MUST populate exit_baseline on matched probe.
         let mut legacy_card = card();
         legacy_card.registered_country = Some("US".into());
         legacy_card.registered_timezone = Some("America/Los_Angeles".into());
@@ -1530,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn warming_acknowledged_purity_ip_allows_repeat_open_while_blocking_drift_or_new_dirty_ip() {
+    fn warming_probe_allows_any_non_restricted_ip_without_ack_while_blocking_restricted_and_country_drift() {
         let non_res_exit = crate::browser::network::Exit {
             ip: "198.51.100.57".into(),
             country: "US".into(),
@@ -1546,58 +1517,64 @@ mod tests {
             ..Default::default()
         };
 
-        // Initial lock_current=true stores exit_baseline even with purity risk.
+        // Initial probe without any acknowledged_purity_ip auto-locks cleanly.
         let (locked, lock_status, lock_msg) = apply_probe_outcome_with_exit_and_ack(
             card(),
             "US",
             "America/New_York",
             Some(&non_res_exit),
-            Some("198.51.100.57"),
-            true,
+            None,
+            false,
             1_700_000_000,
         )
         .unwrap();
         assert_eq!(lock_status, "locked_initial");
-        assert!(lock_msg.as_deref().unwrap_or("").contains("non_residential"));
+        assert!(lock_msg.is_none());
 
-        // Repeat probe on the SAME acknowledged IP returns matched instead of looping mismatch.
-        let (_, repeat_status, repeat_msg) = apply_probe_outcome_with_exit_and_ack(
-            locked.clone(),
-            "US",
-            "America/New_York",
-            Some(&non_res_exit),
-            Some("198.51.100.57"),
-            false,
-            1_700_000_060,
-        )
-        .unwrap();
-        assert_eq!(repeat_status, "matched");
-        assert!(repeat_msg.as_deref().unwrap_or("").contains("已确认 IP"));
-
-        // Different non-residential IP still fails mismatch!
+        // Repeat probe on the same or a rotated non-residential IP in US returns matched (no mismatch loop!).
         let other_dirty = crate::browser::network::Exit {
             ip: "198.51.100.88".into(),
+            asn: Some("AS14061".into()),
             ..non_res_exit.clone()
         };
-        let (_, other_status, _) = apply_probe_outcome_with_exit_and_ack(
+        let (_, other_status, other_msg) = apply_probe_outcome_with_exit_and_ack(
             locked.clone(),
             "US",
             "America/New_York",
             Some(&other_dirty),
-            Some("198.51.100.57"),
+            None,
             false,
             1_700_000_120,
         )
         .unwrap();
-        assert_eq!(other_status, "mismatch");
+        assert_eq!(other_status, "matched");
+        assert!(other_msg.is_none());
 
-        // Restricted country HK still fails mismatch even if IP matches!
+        // Cross-country drift (US -> JP) still flags mismatch until user explicitly locks.
+        let jp_exit = crate::browser::network::Exit {
+            country: "JP".into(),
+            timezone: "Asia/Tokyo".into(),
+            ..non_res_exit.clone()
+        };
+        let (_, jp_status, _) = apply_probe_outcome_with_exit_and_ack(
+            locked.clone(),
+            "JP",
+            "Asia/Tokyo",
+            Some(&jp_exit),
+            None,
+            false,
+            1_700_000_150,
+        )
+        .unwrap();
+        assert_eq!(jp_status, "mismatch");
+
+        // Restricted country HK ALWAYS fails mismatch even with lock_current=true or acknowledged IP!
         let hk_exit = crate::browser::network::Exit {
             country: "HK".into(),
             ..non_res_exit.clone()
         };
-        let (_, hk_status, _) = apply_probe_outcome_with_exit_and_ack(
-            locked,
+        let (_, hk_status, hk_msg) = apply_probe_outcome_with_exit_and_ack(
+            locked.clone(),
             "HK",
             "Asia/Hong_Kong",
             Some(&hk_exit),
@@ -1607,5 +1584,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hk_status, "mismatch");
+        assert_eq!(hk_msg.as_deref(), Some("browser.error.unsupportedExitCountry"));
+        assert!(apply_probe_outcome_with_exit_and_ack(
+            locked,
+            "HK",
+            "Asia/Hong_Kong",
+            Some(&hk_exit),
+            Some("198.51.100.57"),
+            true,
+            1_700_000_200,
+        )
+        .is_err());
     }
 }

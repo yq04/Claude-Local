@@ -463,7 +463,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
                 </div>
               </div>
             </div>
-            <div className="usage-account-filter"><span className="usage-filter-label">{t('usage.accountFilter')}</span><Select aria-label={t('usage.accountFilter')} size="small" value={account} onValueChange={setAccount} items={[{value: 'all', label: t('usage.allAccounts')}, ...accounts.map(row => ({value: row.id, label: prefs.privacyMask ? maskAccountLabel(row, true) : row.name}))]} /></div>
+            <div className="usage-account-filter"><span className="usage-filter-label">{t('usage.accountFilter')}</span><Select aria-label={t('usage.accountFilter')} size="small" value={account} onValueChange={setAccount} items={[{value: 'all', label: t('usage.allAccounts')}, ...accounts.map(row => {const base = prefs.privacyMask ? maskAccountLabel(row, true) : row.name; return {value: row.id, label: row.banned ? `${base} · ${t('identities.ban.badge')}` : base};})]} /></div>
           </div>
         </div>
 
@@ -729,6 +729,11 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
                                 {maskDisplayName(row.name, row.email, prefs.privacyMask)}
                               </strong>
                               {row.current && <em className="usage-current-pill">{t('usage.current')}</em>}
+                              {row.banned && (
+                                <span className="usage-banned-pill" data-usage-banned>
+                                  {t('identities.ban.badge')}
+                                </span>
+                              )}
                               {row.plan && (
                                 <span className="identity-plan-pill" data-plan-tier={normalizePlanSlug(row.plan)}>
                                   {row.plan}

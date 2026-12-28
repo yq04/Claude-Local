@@ -1,5 +1,5 @@
 // [INPUT]: 当前绑定浏览器快照、本机网卡、当前用户已知代理内核的只读配置投影、Claude CLI 只读遥测/MCP 安全边界与手动触发的三路 trace。
-// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + sub-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由并校验 `198.18.0.0/15,REJECT`）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS 布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/项目级代理冲突（`project_proxy_conflicts`）/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 远端 DNS 解析器防 CN/HK/JP 泄露 + 覆盖显式 `slot_proxies`/全局基线继承非排除接力账号/绑定与养号浏览器的多槽位出口批量验纯 `slot_audits` + 多源纯净度识别）的跨域出口结果。
+// [OUTPUT]: 带配置来源/解析不确定性的 DNS、Mihomo 规则分段优先级（prepend/main/append-rules + sub-rules + RFC1918 免误报）、多端口专属监听识别（`dedicated_listener_ports: Vec<u16>`，兼容 `dedicated_listener_port`，同时支持 `proxy:`、`listeners[].rule` + `sub-rules:` 与 `IN-NAME`/`AND((IN-NAME,...))` 路由并校验 `198.18.0.0/15,REJECT`）与 Persona/Yoti KYC 及 Sift+Hexagon 组合分流规则一致性结构诊断、本机 TUN/明文 DNS（含非 TUN 公网 IPv6 DNS）与双栈公网 IPv6（`global_ipv6_active`）布尔状态、CLI 遥测护盾/代理回环与 NO_PROXY 一致性/全局与项目级供应链安全审计（`has_anthropic_base_url`/`has_hardcoded_oauth_token`/`project_supply_chain_risks`）/项目级代理冲突（`project_proxy_conflicts`）/MCP 供应链计数（与 src/risk-model.ts 语义对齐）、同上下文的遮罩浏览器归属、安全内网候选与绑定上下文一致（socks5h 远程 DNS + 远端 DNS 解析器防 CN/HK/JP 泄露 + 覆盖显式 `slot_proxies`/全局基线继承非排除接力账号/绑定与养号浏览器的多槽位出口批量验纯 `slot_audits` + 多源纯净度识别）的跨域出口结果。
 // [POS]: 风控验证原生只读边界门面；保持 `crate::risk_check::*` 公开类型/函数与 `#[tauri::command]` 宏路径不变，绝不读取或输出任何代理密码、节点域名、订阅地址或账号凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 ../CLAUDE.md 与 ./CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ mod system_net;
 mod tests;
 
 pub use cli::audit_claude_cli_security_dir;
+pub(crate) use cli::has_prompt_self_incrimination_markers;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use mihomo::audit_mihomo_yaml_structure;
 pub use probe::parse_browser_dns_guard;
@@ -89,6 +90,12 @@ pub struct ProjectProxyConflict {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectSupplyChainRisk {
+    pub project_label: String,
+    pub kinds: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CliSecurityAudit {
     pub settings_present: bool,
@@ -100,12 +107,20 @@ pub struct CliSecurityAudit {
     pub has_custom_hooks_or_helpers: bool,
     #[serde(default)]
     pub non_english_language: bool,
+    #[serde(default)]
+    pub has_anthropic_base_url: bool,
+    #[serde(default)]
+    pub has_hardcoded_oauth_token: bool,
     pub unpinned_npx_count: usize,
     pub remote_http_mcp_count: usize,
     pub windows_bare_npx_count: usize,
     pub pending_failed_telemetry_files: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_proxy_conflicts: Vec<ProjectProxyConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_supply_chain_risks: Vec<ProjectSupplyChainRisk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_self_incrimination_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -114,6 +129,10 @@ pub struct SystemNetworkAudit {
     pub secondary_plaintext_dns_active: bool,
     pub lan_ipv4_candidates: Vec<String>,
     pub public_wan_detected: bool,
+    #[serde(default)]
+    pub global_ipv6_active: bool,
+    #[serde(default)]
+    pub non_english_system_locale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

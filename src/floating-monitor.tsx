@@ -68,8 +68,11 @@ type ExtendedMonitorLiveTelemetry = MonitorLiveTelemetry & {
   nextRelayEmail?: string | null;
   nextRelayRemPct?: number | null;
   shouldRelayNow?: boolean;
+  currentBanned?: boolean;
+  bannedNames?: string[];
   current: MonitorLiveTelemetry['current'] & {
     manual_resets_remaining?: number;
+    banned?: boolean;
   };
 };
 
@@ -590,7 +593,10 @@ export function FloatingMonitorApp() {
       const normCand = relayHint.candidateName.trim().toLowerCase();
       const normActive = (telemetry?.activeName || '').trim().toLowerCase();
       const normDisp = (current?.display_name || '').trim().toLowerCase();
-      if (normCand && normCand !== normActive && normCand !== normDisp) {
+      const isHintBanned = Boolean(
+        telemetry?.bannedNames?.some(name => name.trim().toLowerCase() === normCand),
+      );
+      if (normCand && !isHintBanned && normCand !== normActive && normCand !== normDisp) {
         return relayHint;
       }
     }
@@ -914,6 +920,11 @@ export function FloatingMonitorApp() {
             </span>
           )}
           {current?.plan && <span className="monitor-hud-badge">{current.plan}</span>}
+          {(telemetry?.currentBanned || current?.banned) && (
+            <span className="monitor-hud-micro-pill is-awaiting" data-monitor-current-banned>
+              {t('identities.ban.badge')}
+            </span>
+          )}
         </div>
         <div className="monitor-hud-badges">
           {activeSlotCount > 0 && (

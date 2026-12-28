@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Local identity records, passive/online quota snapshots (including Reset Card grants), current timestamp, browser localStorage, and native orchestrator view (`cli_default_proxy`, handoff checkpoints).
- * [OUTPUT]: Magpie-inspired 3-tier account classification (with rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion), canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock & healthy manual-switch preservation guard (`shouldPreserveOutgoingOnManualSwitch`), finite and soon-expiring Reset Card priority, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
+ * [INPUT]: Local identity records (excluding banned/archived IDs), passive/online quota snapshots (including Reset Card grants), current timestamp, browser localStorage, and native orchestrator view (`cli_default_proxy`, handoff checkpoints).
+ * [OUTPUT]: Magpie-inspired 3-tier account classification with banned-account hard exclusion (`isBannedAccountId` / `evaluateSmartRelay` / `evaluateRelayPool` / `pickBestRelayCandidate` / `findSharedRelayExitPair` / `findSameExitClusterWarning`), rested inferred7d/inferred5h Tier 0 promotion, 0% remaining Tier 2 spent semantics, subExpired non-next_renewal guard, SoonReset <=24h harvest tie-break bonus & threshold-aware Reset-Card awaitingManualReset demotion, canonical plan slug/manual plan helpers (CANONICAL_MANUAL_PLANS / normalizePlanSlug), truthful percentage formatter (formatTruthfulPercent), 5h/7d window burn-pace delta & exhaustion ETA (computeWindowPaceDelta / computeWindowBurnEta), dynamic anti-ping-pong switch margin (computeDynamicSwitchMarginPct / meetsDynamicSwitchMargin), per-account cooldown jail & rate-limit helper (noteRelayAccountRateLimited / clearAccountCooldown -> `identities_orchestrator_clear_cooldown`), one-way noReturnAccountId lock & healthy manual-switch preservation guard (`shouldPreserveOutgoingOnManualSwitch`), finite and soon-expiring Reset Card priority, 6 routing strategies (Smart / Reset Harvest / Pace / LeastUsed / Ordered / Rotate), 3-state affinityMode (auto / session / manual), expanded RELAY_SPENT_THRESHOLDS (80/85/90/95/98/100, default 98) & maxSameExitConcurrency (default 1, 1..5 valid), current_spent-prioritized evaluation & preferred-account hysteresis return (!inferred && !inferred5h), rate-limit queue demotion, pool capacity summary with totalManualResetsRemaining, awaitingResetCount & cooldown-inclusive soonestResetSec (summarizeRelayPool), 3-tier Reset-Card expiry urgency (computeResetCardExpiryUrgency), slot HTTP proxy validation (stripping `"current"`), browser-to-CLI proxy conversion & loopback lock candidates (`browserProxyToSlotHttpProxy` / `isLoopbackHttpProxy` / `formatCompactProxyEndpoint` / `collectBrowserProxyLockCandidates` / `resolveEffectiveSlotCliProxy`), browser-slot exit alignment & baseline-consistent >=3 multi-cluster exit detection (`validateSlotHttpProxy` / `isSlotBrowserProxyAligned` / `findSameExitClusterWarning`), persistent default CLI model & effort level helpers (RELAY_CLI_MODELS / RELAY_CLI_EFFORTS / formatRelayCliModelEffortArgs), Bash/PowerShell-safe subagent markdown template (buildSubagentMarkdownTemplate), 5-item MRU recent launch directories store (useRelayLaunchDirs), and guarded reactive Smart Relay + CLI default proxy store synced to native smart_relay_v1.json (syncNativeSmartRelayConfigIfLive / useCliDefaultProxy / flushNativeSmartRelaySync).
  * [POS]: Pure frontend multi-account rotation & smart relay model; default OFF, never terminates running claude.exe or bypasses vault isolation.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -235,6 +235,7 @@ export interface HandoffItem {
 export type HandoffReason =
   | 'threshold_reached'
   | 'rate_limited'
+  | 'auth_failure_quarantined'
   | 'preferred_recovered'
   | 'awaiting_manual_reset'
   | 'external_worker_timeout'
@@ -474,6 +475,27 @@ export function resolveEffectiveSlotCliProxy(
   return browserProxyToSlotHttpProxy(sum) || sum;
 }
 
+export type BannedAccountLookup =
+  | ReadonlySet<string>
+  | ReadonlyArray<string>
+  | Record<string, unknown>
+  | null
+  | undefined;
+
+export function isBannedAccountId(
+  accountId: string | null | undefined,
+  bannedAccounts?: BannedAccountLookup,
+): boolean {
+  const id = typeof accountId === 'string' ? accountId.trim() : '';
+  if (!id || !bannedAccounts) return false;
+  if (bannedAccounts instanceof Set) return bannedAccounts.has(id);
+  if (Array.isArray(bannedAccounts)) return bannedAccounts.includes(id);
+  if (typeof bannedAccounts === 'object') {
+    return Boolean((bannedAccounts as Record<string, unknown>)[id]);
+  }
+  return false;
+}
+
 /**
  * Finds saved formal accounts that do not yet have an explicit `slotProxies[id]` entry but have
  * a bound browser slot with a valid loopback proxy, ready for one-click bulk locking.
@@ -482,13 +504,14 @@ export function collectBrowserProxyLockCandidates(
   accountIds: ReadonlyArray<string>,
   slotProxies: Record<string, string>,
   slotBrowserProxies: Record<string, {proxy: string; running: boolean}> | null | undefined,
+  bannedAccounts?: BannedAccountLookup,
 ): Array<{id: string; httpProxy: string}> {
   if (!slotBrowserProxies) return [];
   const out: Array<{id: string; httpProxy: string}> = [];
   const seen = new Set<string>();
   for (const rawId of accountIds) {
     const id = typeof rawId === 'string' ? rawId.trim() : '';
-    if (!id || id === 'current' || seen.has(id)) continue;
+    if (!id || id === 'current' || seen.has(id) || isBannedAccountId(id, bannedAccounts)) continue;
     seen.add(id);
     if ((slotProxies?.[id] ?? '').trim()) continue;
     const browserProxy = slotBrowserProxies[id]?.proxy;
@@ -508,23 +531,26 @@ export type SameExitClusterSummary = {
 };
 
 /**
- * Detects when >= 3 included accounts in the Smart Relay pool resolve to the same normalized proxy exit endpoint.
+ * Detects when >= 3 included non-banned accounts in the Smart Relay pool resolve to the same normalized proxy exit endpoint.
  * Normalizes `http://`, `https://`, `socks5://`, `socks5h://`, and loopback hosts (`127.0.0.1`, `localhost`, `[::1]`, `::1`)
  * to a compact endpoint label (e.g. `:7899` for loopback ports or `host:port` otherwise).
  * When `fallbackHttpProxy` is omitted (`undefined`), defaults to `'127.0.0.1:7899'`; when `null` or empty, entries
  * without an explicit slot/summary proxy are excluded rather than grouped onto `:7899`.
  */
 export function findSameExitClusterWarning(
-  entries: ReadonlyArray<{id: string; isIncluded: boolean; proxy?: string | null}>,
+  entries: ReadonlyArray<{id: string; isIncluded: boolean; proxy?: string | null; banned?: boolean}>,
   slotProxies: Record<string, string>,
   fallbackHttpProxy?: string | null,
+  bannedAccounts?: BannedAccountLookup,
 ): SameExitClusterSummary | null {
   if (!Array.isArray(entries) || entries.length < 3) return null;
   const resolvedFallback =
     fallbackHttpProxy === undefined ? '127.0.0.1:7899' : (fallbackHttpProxy ?? '').trim();
   const counts = new Map<string, number>();
   for (const entry of entries) {
-    if (!entry || entry.isIncluded !== true) continue;
+    if (!entry || entry.isIncluded !== true || entry.banned === true || isBannedAccountId(entry.id, bannedAccounts)) {
+      continue;
+    }
     const pinned = entry.id && entry.id !== 'current' ? (slotProxies?.[entry.id] ?? '').trim() : '';
     const rawProxy =
       pinned ||
@@ -551,6 +577,41 @@ export function findSameExitClusterWarning(
     };
   }
   return {endpoint: top.endpoint, count: top.count};
+}
+
+/**
+ * Detects when >= 2 included non-banned accounts in the Smart Relay pool share the same normalized proxy exit endpoint.
+ * Used to explain why `claude-relay` blocks cross-account `fork_resume` on shared exits and auto-downgrades to `clean_handoff`.
+ */
+export function findSharedRelayExitPair(
+  entries: ReadonlyArray<{id: string; isIncluded: boolean; proxy?: string | null; banned?: boolean}>,
+  slotProxies: Record<string, string>,
+  fallbackHttpProxy?: string | null,
+  bannedAccounts?: BannedAccountLookup,
+): {endpoint: string; count: number} | null {
+  if (!Array.isArray(entries) || entries.length < 2) return null;
+  const resolvedFallback =
+    fallbackHttpProxy === undefined ? '127.0.0.1:7899' : (fallbackHttpProxy ?? '').trim();
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    if (!entry || entry.isIncluded !== true || entry.banned === true || isBannedAccountId(entry.id, bannedAccounts)) {
+      continue;
+    }
+    const pinned = entry.id && entry.id !== 'current' ? (slotProxies?.[entry.id] ?? '').trim() : '';
+    const rawProxy =
+      pinned ||
+      (fallbackHttpProxy !== undefined ? resolvedFallback : (entry.proxy || '').trim() || resolvedFallback);
+    if (!rawProxy) continue;
+    const endpoint = normalizeClusterEndpoint(rawProxy, resolvedFallback || '127.0.0.1:7899');
+    counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1);
+  }
+  let best: {endpoint: string; count: number} | null = null;
+  for (const [endpoint, count] of counts.entries()) {
+    if (count >= 2 && (!best || count > best.count)) {
+      best = {endpoint, count};
+    }
+  }
+  return best;
 }
 
 function sanitizeRecordMap(raw: unknown): Record<string, number> {
@@ -1252,6 +1313,7 @@ export type RelayAccountInput = {
   billing_date_kind?: IdentitySubscriptionMetadata['billing_date_kind'];
   billingDateKind?: IdentitySubscriptionMetadata['billing_date_kind'];
   isCurrent: boolean;
+  banned?: boolean;
   listIndex: number;
   summary?: (QuotaInput & IdentitySubscriptionMetadata & {subscription_expires_at?: number | null; auth_has_refresh?: boolean | null; proxy?: string | null}) | null;
 };
@@ -1263,6 +1325,7 @@ export type RelayCandidate = {
   plan: string | null;
   proxy?: string | null;
   isCurrent: boolean;
+  banned?: boolean;
   isPreferred: boolean;
   isIncluded: boolean;
   listIndex: number;
@@ -1516,11 +1579,15 @@ export function evaluateSmartRelay(
   accounts: readonly RelayAccountInput[],
   config: SmartRelayConfig,
   nowSec: number,
+  bannedAccounts?: BannedAccountLookup,
 ): RelayEvaluation {
   const effectiveSpentThreshold: number = config.spentThresholdPct;
   const lowThreshold = Math.min(LOW_SHARE_PCT, effectiveSpentThreshold);
+  const eligibleAccounts = accounts.filter(
+    acc => acc && acc.banned !== true && !isBannedAccountId(acc.id, bannedAccounts),
+  );
 
-  const rawCandidates: RelayCandidate[] = accounts.map((acc): RelayCandidate => {
+  const rawCandidates: RelayCandidate[] = eligibleAccounts.map((acc): RelayCandidate => {
     const resolvedPlan = acc.summary?.manual_plan ?? acc.summary?.plan ?? acc.plan ?? null;
     const q = evaluateQuota(acc.summary ? {...acc.summary, plan: resolvedPlan} : null, nowSec);
     const isIncluded = !config.excludedAccountIds.includes(acc.id);
@@ -1988,4 +2055,16 @@ export function evaluateSmartRelay(
     shouldRelayNow,
     relayTriggerKind,
   };
+}
+
+export const evaluateRelayPool = evaluateSmartRelay;
+
+export function pickBestRelayCandidate(
+  accounts: readonly RelayAccountInput[],
+  config: SmartRelayConfig,
+  nowSec: number,
+  bannedAccounts?: BannedAccountLookup,
+): RelayCandidate | null {
+  const evaluation = evaluateSmartRelay(accounts, config, nowSec, bannedAccounts);
+  return evaluation.recommended ?? evaluation.standbyCandidate ?? null;
 }

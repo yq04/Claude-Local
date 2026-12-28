@@ -20,6 +20,7 @@ import {maskDisplayName, maskEmailAddress} from '../settings-model';
 import {computeWindowBurnEta, formatTruthfulPercent, normalizePlanSlug} from '../smart-relay-model';
 import {
   copyTextWithClipboardFallback,
+  formatBannedDateShort,
   QuotaWindow,
   type QuotaFeedbackEntry,
   type QuotaSetupStatus,
@@ -62,6 +63,14 @@ export interface QuotaDetailsModalProps {
       subscription_expires_at?: number | null;
     }) | null | undefined,
   ) => void;
+  onOpenBanEditor?: (
+    accountId: string,
+    name: string,
+    email: string | null,
+    mode: 'ban' | 'edit_note',
+    reason?: 'manual' | 'auth_failure',
+  ) => void;
+  onRestoreBanned?: (accountId: string) => void;
   t: TranslateFn;
 }
 
@@ -86,6 +95,8 @@ export function QuotaDetailsModal({
   onOpenAccountBrowser,
   onSyncSubscription,
   onOpenExpiryEditor,
+  onOpenBanEditor,
+  onRestoreBanned,
   t,
 }: QuotaDetailsModalProps) {
   const [quotaSetup, setQuotaSetup] = useState<QuotaSetupStatus | null>(null);
@@ -131,6 +142,8 @@ export function QuotaDetailsModal({
   const detailsQuota = evaluateQuota(detailsSummary, nowSec);
   const detailsSavedRecord =
     quotaDetails && quotaDetails.id !== 'current' ? state?.records.find(row => row.id === quotaDetails.id) : undefined;
+  const detailsBanEntry =
+    detailsSavedRecord && !detailsAreCurrent ? state?.banned_accounts?.[detailsSavedRecord.id] : undefined;
 
   async function copyQuotaDiagnostic() {
     if (!quotaDetails) return;
@@ -377,8 +390,13 @@ export function QuotaDetailsModal({
                 <h3>{shownName}</h3>
                 {detailsSummary?.email && <p>{maskEmailAddress(detailsSummary.email, privacyMask)}</p>}
               </div>
-              {(plan || detailsAreCurrent) && (
+              {(plan || detailsAreCurrent || detailsBanEntry) && (
                 <div className="quota-details-badges">
+                  {detailsBanEntry && (
+                    <span className="identity-banned-pill" data-quota-details-banned-pill>
+                      {t('identities.ban.badge')}
+                    </span>
+                  )}
                   {plan && (
                     <span className="identity-plan-pill" data-plan-tier={normalizePlanSlug(plan)}>
                       {plan}
@@ -388,6 +406,54 @@ export function QuotaDetailsModal({
                 </div>
               )}
             </header>
+
+            {detailsBanEntry && detailsSavedRecord && (
+              <div className="quota-details-banned-callout" data-quota-details-banned>
+                <div className="quota-details-banned-copy">
+                  <strong>
+                    {t(detailsBanEntry.reason === 'auth_failure' ? 'identities.ban.reasonAuth' : 'identities.ban.reasonManual')}
+                    {detailsBanEntry.banned_at > 0 ? ` · ${formatBannedDateShort(detailsBanEntry.banned_at, locale)}` : ''}
+                    {detailsBanEntry.note
+                      ? ` · ${privacyMask ? t('warming.hiddenNote') : detailsBanEntry.note}`
+                      : ''}
+                  </strong>
+                  <span>{t('identities.ban.detailsCallout')}</span>
+                </div>
+                {(onOpenBanEditor || onRestoreBanned) && (
+                  <div className="quota-details-banned-actions">
+                    {onOpenBanEditor && (
+                      <button
+                        type="button"
+                        className="identity-expiry-inline-edit"
+                        data-details-edit-ban-note
+                        disabled={busy || loading || !!state?.recovery}
+                        onClick={() =>
+                          onOpenBanEditor(
+                            detailsSavedRecord.id,
+                            quotaDetails?.name ?? detailsSavedRecord.name,
+                            detailsSummary?.email ?? null,
+                            'edit_note',
+                          )
+                        }
+                      >
+                        {t('identities.ban.editNoteMenu')}
+                      </button>
+                    )}
+                    {onRestoreBanned && (
+                      <button
+                        type="button"
+                        className="identity-expiry-inline-edit"
+                        data-details-restore-banned
+                        disabled={busy || loading || !!state?.recovery}
+                        onClick={() => onRestoreBanned(detailsSavedRecord.id)}
+                      >
+                        {t('identities.ban.restoreShortBtn')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <section className="quota-details-windows" aria-label={t('quota.windowsHeading')}>
               {windowCard('5h')}
@@ -589,6 +655,27 @@ export function QuotaDetailsModal({
                     {t(isolated === 'active' ? 'quota.isolatedBrowserActive' : isolated === 'pending' ? 'quota.isolatedBrowserPending' : 'quota.isolatedBrowserOff')}
                   </span>
                   {detailsSummary?.proxy && <small>{t('quota.dedicatedProxy')}</small>}
+                  {detailsSavedRecord && !detailsAreCurrent && !detailsBanEntry && onOpenBanEditor && (
+                    <button
+                      type="button"
+                      className="identity-expiry-inline-edit identity-ban-inline-trigger"
+                      data-details-ban-account={detailsSavedRecord.id}
+                      disabled={busy || loading || !!state?.recovery}
+                      onClick={() =>
+                        onOpenBanEditor(
+                          detailsSavedRecord.id,
+                          quotaDetails?.name ?? detailsSavedRecord.name,
+                          detailsSummary?.email ?? null,
+                          'ban',
+                          detailsSummary?.auth_status === 'expired' || detailsSummary?.auth_status === 'missing'
+                            ? 'auth_failure'
+                            : 'manual',
+                        )
+                      }
+                    >
+                      {t('identities.ban.moveAction')}
+                    </button>
+                  )}
                 </dd>
               </div>
               {tokenExpiry !== null && (

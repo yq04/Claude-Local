@@ -155,13 +155,14 @@ pub(crate) fn orchestrate_handle_json_in(
             Err(e) => err_json(1, &e, &e),
         },
         "relay_switch" => {
-            let res = tooling::relay_switch_scoped_in(
+            let res = tooling::relay_switch_scoped_with_auth_in(
                 app_data_dir,
                 vault,
                 home,
                 req.strategy.as_deref(),
                 req.threshold_pct,
                 req.rate_limited,
+                req.auth_error,
                 req.from_record_id.as_deref(),
                 req.handoff_reason.as_deref(),
                 super::handoff::HandoffScope {
@@ -367,6 +368,14 @@ pub(crate) fn merge_config_preserving_runtime(
         if disk.no_return_account_id.is_some() && disk.no_return_until_sec > now_sec {
             incoming.no_return_account_id = disk.no_return_account_id.clone();
             incoming.no_return_until_sec = disk.no_return_until_sec;
+        }
+        for excl_id in &disk.excluded_account_ids {
+            if excl_id != "current"
+                && disk.rotation_tick.get(excl_id).copied().unwrap_or(0) > inc_max_tick
+                && !incoming.excluded_account_ids.iter().any(|x| x == excl_id)
+            {
+                incoming.excluded_account_ids.push(excl_id.clone());
+            }
         }
     } else {
         for (k, inc_ts) in incoming.cooldown_until_sec.iter_mut() {

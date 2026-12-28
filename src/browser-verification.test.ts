@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 跨平台虚构宿主上下文、网页观测与跨上下文探针快照（Window/Worker/SharedWorker/ServiceWorker/Iframe）。
- * [OUTPUT]: 红/黄/绿状态、失败原因、断连/未知值、目标时区变化、深度防封指标与 9 维跨上下文一致性 / 防篡改 / UTF-8 有界截断回归。
+ * [OUTPUT]: 红/黄/绿状态、失败原因、断连/未知值、目标时区变化、深度防封指标、9 维跨上下文一致性 / 防篡改 / UTF-8 有界截断回归，以及仅限致命泄露（TUN/受限国/跨国）的断路器判定与迁移阻断原因过滤回归。
  * [POS]: 真实页面与纯核验模型的契约测试，不调用原生权限或外部服务。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,10 +11,15 @@ import {
   truncateUtf8Bytes,
   verifyBrowser,
 } from './browser-verification';
+import {
+  filterBlockingMigrationReasons,
+  isFatalKillSwitchAlert,
+} from './browser-model';
 import type {
   BrowserContext,
   CrossContextProbeRecord,
   CrossContextSnapshot,
+  KillSwitchState,
   Report,
 } from './browser-model';
 const context:BrowserContext={ui_language:'zh',exit_services:[],region:{id:'us-la',label:'LA',country:'US',language:'en-US',locale:'en_US',timezone:'America/Los_Angeles'},config:{seed:1,proxy:'',follow_machine:false,language:'en-US',timezone:'America/Los_Angeles',native_graphics:true},machine:{platform:'windows',version:'10.0.26100',cores:8,timezone:'America/Los_Angeles',languages:['en-US'],locale:'en_US',locale_country:'US',location_enabled:false,timezones:[]},engine_version:'148.0.7778.215'};
@@ -485,4 +490,43 @@ test('P0-1 浏览器实测核验严拒广播段/非住宅/脏子网/RIR冲突且
   );
   expect(rirMismatchBlocked.phase).toBe('failed');
   expect(rirMismatchBlocked.checks.find(r => r.id === 'exit.provider')?.ok).toBe(false);
+});
+
+test('断路器与代理迁移仅拦截 TUN/受限国/跨国致命泄露，绝不因纯净度/ASN/广播段/机房或探测超时阻断', () => {
+  const baseKs: KillSwitchState = {
+    enabled: true,
+    triggered: true,
+    closed_slots: [],
+  };
+  expect(isFatalKillSwitchAlert(null)).toBe(false);
+  expect(isFatalKillSwitchAlert(undefined)).toBe(false);
+  expect(isFatalKillSwitchAlert({...baseKs, triggered: false, reason_code: 'tun_dropped'})).toBe(false);
+  expect(isFatalKillSwitchAlert({...baseKs, reason_code: 'tun_dropped'})).toBe(true);
+  expect(isFatalKillSwitchAlert({...baseKs, reason_code: 'country_drift', expected_country: 'US', observed_country: 'SG'})).toBe(true);
+  expect(isFatalKillSwitchAlert({...baseKs, reason_code: null})).toBe(true);
+  for (const legacyReason of ['exit_non_residential', 'exit_broadcast', 'exit_datacenter', 'exit_asn_drift']) {
+    expect(isFatalKillSwitchAlert({...baseKs, reason_code: legacyReason})).toBe(false);
+  }
+
+  expect(filterBlockingMigrationReasons(null)).toEqual([]);
+  expect(
+    filterBlockingMigrationReasons([
+      'exit_broadcast',
+      'exit_non_residential',
+      'exit_dirty_subnet',
+      'exit_rir_conflict',
+      'exit_hosting',
+      'cross_asn',
+      'cross_city',
+      'probe_unreachable',
+    ]),
+  ).toEqual([]);
+  expect(
+    filterBlockingMigrationReasons([
+      'exit_broadcast',
+      'exit_unsupported_country',
+      'cross_asn',
+      'cross_country',
+    ]),
+  ).toEqual(['exit_unsupported_country', 'cross_country']);
 });

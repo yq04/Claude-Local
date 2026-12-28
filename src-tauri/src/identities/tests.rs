@@ -1,5 +1,5 @@
 // [INPUT]: 身份保险库与临时文件系统样本。
-// [OUTPUT]: SQLite 策略持久化、完整认证归档、原始历史恢复、未保存身份切换失败无残留自动回滚、一键干净恢复（recover_clean）与显式命名恢复检查点（recover）及局部完成计数/回滚事件回归，不读取真实 Claude 凭据。
+// [OUTPUT]: SQLite 策略持久化、完整认证归档、封禁归档侧车（CLI 切入硬阻断/备份往返/历史 Token 与请求日志 100% 保留及 `banned` 标记/删卡孤儿清理）、原始历史恢复、未保存身份切换失败无残留自动回滚、一键干净恢复（recover_clean）与显式命名恢复检查点（recover）及局部完成计数/回滚事件回归，不读取真实 Claude 凭据。
 // [POS]: 身份管理的离线验证入口；平台真实登入需用户验收。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::*;
@@ -1255,6 +1255,310 @@ fn r1_compatibility_invariants_bagaid01_baga_sqlite_v3_hmac_ccbaga_roundtrip() {
     assert_eq!(restored_db.records().unwrap()[0].id, record.id);
 
     drop(restored_db);
+    drop(store);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn banned_account_blocks_cli_switch_roundtrips_backup_preserves_usage_and_cleans_on_delete() {
+    let folder = canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("baga-banned-chain-{}", new_id().unwrap()));
+    let app_dir = folder.join("app");
+    let restore_root = folder.join("restore");
+    let home = folder.join("home");
+    let vault = app_dir.join("identity-vault");
+    private::directory(&home.join(".claude/projects/demo")).unwrap();
+    private::directory(&restore_root).unwrap();
+
+    // 1. Seed Account A and record synthetic usage turns attributed to Account A.
+    fixture_write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"synth-ban-uuid-a","organizationUuid":"synth-org-a","displayName":"AlphaSynth","emailAddress":"alpha@example.invalid"}}"#,
+    )
+    .unwrap();
+    fixture_write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-alpha","refreshToken":"ref-alpha"}}"#,
+    )
+    .unwrap();
+
+    let mut store = store::Store::open(&vault, &home).unwrap();
+    store
+        .save_current("AlphaCard", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|r| r.name == "AlphaCard")
+        .unwrap();
+
+    let base_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let acct_key_a = rec_a.account_key.clone().expect("AlphaCard account_key");
+    {
+        let conn = usage::open_ledger(&vault.join("usage.sqlite")).unwrap();
+        let mut events = std::collections::HashMap::new();
+        events.insert(
+            "synthetic-banned-event".to_string(),
+            usage::Event {
+                event_key: "synthetic-banned-event".into(),
+                message_key: None,
+                session_key: Some("synthetic-banned-session".into()),
+                session_start: None,
+                ts: base_now - 100,
+                ts_ms: Some((base_now - 100) * 1000),
+                duration_ms: Some(2500),
+                request_start_ms: None,
+                model: "claude-sonnet-5-6".into(),
+                effort: String::new(),
+                stop_reason: "end_turn".into(),
+                tool_count: 0,
+                speed: String::new(),
+                source_kind: "main".into(),
+                counts: usage::Counts {
+                    input: 120,
+                    output: 80,
+                    creation: 40,
+                    read: 200,
+                    reasoning: None,
+                },
+                account: None,
+                weak: false,
+                sidechain: false,
+            },
+        );
+        usage::persist_scan(&conn, events, &[(1, Some(acct_key_a.clone()))], &[]).unwrap();
+    }
+
+    // Switch to empty (captures usage for AlphaCard before clearing) and seed Account B.
+    store
+        .switch("empty", "AlphaCard", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    fixture_write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"synth-ban-uuid-b","organizationUuid":"synth-org-b","displayName":"BetaSynth","emailAddress":"beta@example.invalid"}}"#,
+    )
+    .unwrap();
+    fixture_write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-beta","refreshToken":"ref-beta"}}"#,
+    )
+    .unwrap();
+    store
+        .save_current("BetaCard", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    let rec_b = store
+        .records()
+        .into_iter()
+        .find(|r| r.name == "BetaCard")
+        .unwrap();
+
+    // Seed wakeup scheduler targets with AlphaCard's quota_identity to verify target removal on ban.
+    let qi_a = "1".repeat(64);
+    let qi_b = "2".repeat(64);
+    if let Ok(mut sums) = store.db.summaries() {
+        if let Some(mut sum_a) = sums.remove(&rec_a.id) {
+            sum_a.quota_identity = Some(qi_a.clone());
+            store.db.set_summary(&rec_a.id, &sum_a).unwrap();
+        }
+    }
+    let wakeup_path = app_dir.join("wakeup_scheduler_v1.json");
+    let wakeup_seed = serde_json::json!({
+        "schema": 1,
+        "migrated": true,
+        "config": {
+            "enabled": true,
+            "useTimeWindow": false,
+            "startMinute": 480,
+            "endMinute": 1380,
+            "prewarmThresholdPct": 40,
+            "excludedIdentities": []
+        },
+        "targets": [qi_a, qi_b],
+        "lastGlobalWakeupAtMs": 0,
+        "nextGlobalAtMs": 0,
+        "accounts": {},
+        "status": "waiting",
+        "runtime": "available"
+    });
+    private::write(&wakeup_path, &serde_json::to_vec(&wakeup_seed).unwrap()).unwrap();
+
+    // Prime usage snapshot cache BEFORE banning so we also verify cache invalidation on ban!
+    let snap_now = base_now + 60;
+    let pre_usage =
+        usage::read_at_with_timezone_now(&vault, &home, "all", None, 0, None, None, snap_now)
+            .unwrap();
+    let pre_acc_a = pre_usage
+        .accounts
+        .iter()
+        .find(|a| a.id == rec_a.id)
+        .expect("AlphaCard in usage");
+    assert!(!pre_acc_a.banned);
+    assert_eq!(pre_acc_a.totals.total_tokens, 440);
+    assert_eq!(pre_acc_a.totals.requests, 1);
+
+    // 2. Mark AlphaCard banned via set_banned_in_for_test.
+    banned::set_banned_in_for_test(
+        &app_dir,
+        &vault,
+        Some(&home),
+        &rec_a.id,
+        true,
+        Some("auth_failure"),
+        Some("申诉中"),
+        1_772_390_000,
+    )
+    .unwrap();
+    assert!(banned::load_ids(&vault).contains(&rec_a.id));
+
+    // Wakeup target list dropped AlphaCard's quota_identity while keeping BetaCard's.
+    let updated_wakeup: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&wakeup_path).unwrap()).unwrap();
+    assert_eq!(updated_wakeup["targets"], serde_json::json!([qi_b]));
+
+    // 3. Store::switch MUST hard-block switching into banned AlphaCard with exact contract message.
+    let switch_err = store
+        .switch(&rec_a.id, "BetaCard", &Policy::default(), &Reporter::channel(None))
+        .expect_err("switching into banned account must fail");
+    assert_eq!(
+        switch_err,
+        "该账号已移入封禁归档区；如需切入 CLI，请先在封禁归档区将其恢复为正常账号。"
+    );
+    // Live ~/.claude.json remains BetaSynth untouched!
+    let live_after = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(live_after.contains("synth-ban-uuid-b"));
+
+    // 4. Usage statistics & request logs retain 100% of AlphaCard's tokens/requests and expose banned=true.
+    let post_usage =
+        usage::read_at_with_timezone_now(&vault, &home, "all", None, 0, None, None, snap_now)
+            .unwrap();
+    let post_acc_a = post_usage
+        .accounts
+        .iter()
+        .find(|a| a.id == rec_a.id)
+        .expect("AlphaCard preserved in usage");
+    assert!(post_acc_a.banned, "SNAPSHOT_CACHE must invalidate when banned_identities.json changes");
+    assert_eq!(post_acc_a.totals.total_tokens, 440);
+    assert_eq!(post_acc_a.totals.requests, 1);
+    let post_acc_b = post_usage
+        .accounts
+        .iter()
+        .find(|a| a.id == rec_b.id)
+        .expect("BetaCard in usage");
+    assert!(!post_acc_b.banned);
+    let post_json = serde_json::to_value(&post_usage).unwrap();
+    let json_a = post_json["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == rec_a.id)
+        .unwrap();
+    let json_b = post_json["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == rec_b.id)
+        .unwrap();
+    assert_eq!(json_a["banned"], serde_json::json!(true));
+    assert!(json_b.get("banned").is_none(), "false banned flag must be omitted");
+
+    let logs_query = usage::logs::RequestLogsQuery {
+        period: "all",
+        account_id: None,
+        model: None,
+        effort: None,
+        source_filter: None,
+        session_key: None,
+        search: None,
+        sort_by: "time",
+        sort_desc: true,
+        page: 1,
+        page_size: 25,
+        offset_minutes: 0,
+        timezone: None,
+    };
+    let logs_snap =
+        usage::logs::read_request_logs_at(&vault, &home, &logs_query, snap_now).unwrap();
+    assert_eq!(logs_snap.total_count, 1);
+    assert_eq!(logs_snap.items[0].account_id.as_deref(), Some(rec_a.id.as_str()));
+    let opt_a = logs_snap
+        .available_accounts
+        .iter()
+        .find(|a| a.id == rec_a.id)
+        .expect("AlphaCard in available_accounts");
+    assert!(opt_a.banned);
+    assert_eq!(opt_a.requests, 1);
+
+    // 5. Encrypted backup export, verify & restore_from_archive round-trips banned_identities.json.
+    let pkg_with_ban = folder.join("with-banned.clbk");
+    let receipt =
+        backup::export_from_root(&app_dir, &pkg_with_ban, b"ban-backup-pass-2026", false).unwrap();
+    assert!(receipt.verified);
+    let restored =
+        backup::restore_from_archive(&pkg_with_ban, &restore_root, b"ban-backup-pass-2026")
+            .unwrap();
+    assert!(restored.verified);
+    let restored_vault = std::path::PathBuf::from(&restored.path).join("identity-vault");
+    let restored_bans = banned::read_store_checked(&restored_vault).unwrap();
+    assert_eq!(
+        restored_bans.by_id.get(&rec_a.id).unwrap().note.as_deref(),
+        Some("申诉中")
+    );
+    assert_eq!(
+        restored_bans.by_id.get(&rec_a.id).unwrap().banned_at,
+        1_772_390_000
+    );
+
+    // 6. Unban restores normal CLI switching; re-ban and Store::delete cleans up orphan banned entry.
+    banned::set_banned_in_for_test(
+        &app_dir,
+        &vault,
+        Some(&home),
+        &rec_a.id,
+        false,
+        None,
+        None,
+        1_772_395_000,
+    )
+    .unwrap();
+    store
+        .switch(&rec_a.id, "BetaCard", &Policy::default(), &Reporter::channel(None))
+        .expect("unbanned account can switch into CLI");
+    store
+        .switch(&rec_b.id, "AlphaCard", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+
+    banned::set_banned_in_for_test(
+        &app_dir,
+        &vault,
+        Some(&home),
+        &rec_a.id,
+        true,
+        Some("manual"),
+        Some("永久封禁待清理"),
+        1_772_396_000,
+    )
+    .unwrap();
+    assert!(banned::load_ids(&vault).contains(&rec_a.id));
+    store
+        .delete(&rec_a.id, &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    assert!(
+        !banned::load_ids(&vault).contains(&rec_a.id),
+        "Store::delete must remove orphan record from banned_identities.json"
+    );
+
+    //SQLite user_version remains 3 throughout.
+    let uv: i64 = store
+        .db
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(uv, 3);
+
     drop(store);
     std::fs::remove_dir_all(folder).unwrap();
 }

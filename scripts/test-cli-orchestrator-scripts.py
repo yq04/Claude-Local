@@ -2822,7 +2822,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
         self.assertEqual(inject.count("::TrySendStandaloneEscape()"), 1)
         live = relay_text.split("function Invoke-ClaudeRelayChild", 1)[1].split("\nfunction ", 1)[0]
         self.assertNotIn("Write-Host", live)
-        self.assertEqual(live.count("Write-LiveRelayNotice -Message"), 7)
+        self.assertEqual(live.count("Write-LiveRelayNotice -Message"), 8)
         self.assertIn("[Console]::Title = $originalConsoleTitle", live)
         self.assertIn("$bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)", relay_text)
 
@@ -6029,7 +6029,7 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
         shells = [s for s in [shutil.which("pwsh"), shutil.which("powershell.exe")] if s]
         self.assertTrue(shells)
         relay_src = RELAY_PS1.read_text(encoding="utf-8-sig")
-        self.assertIn("if ($rateLimited -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay)", relay_src)
+        self.assertIn("if ($rateLimited -or $authFailed -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay)", relay_src)
         self.assertIn("if ((-not $daemonStoppedThisTurn) -and $postSpentTrigger)", relay_src)
         self.assertIn("Get-Win32ProcessSnapshot -ForceRefresh", relay_src)
         self.assertIn("if ($killedResidual)", relay_src)
@@ -6144,6 +6144,9 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
             extract_fn("Build-RelayHandoffNote"),
             extract_fn("Get-RemappedForkToolId"),
             extract_fn("Get-RemappedForkUuid"),
+            extract_const("$script:ForkUuidPropNames"),
+            extract_const("$script:ForkDropPropNames"),
+            extract_fn("Test-IsPureLocalSlashExitRow"),
             extract_fn("Remove-TranscriptForkMarkers"),
             extract_fn("New-ScrubbedForkTranscript"),
         ])
@@ -6343,6 +6346,182 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
             hc_out = json.loads(r_hc.stdout.strip())
             self.assertIs(hc_out["continue"], False)
             self.assertIn("Local checkpoint:", hc_out["stopReason"])
+
+    def test_v0418_anti_ban_auth_quarantine_same_exit_fork_block_and_wire_clean_fork_scrub(self):
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        self.assertTrue(shells, "Need pwsh or powershell.exe")
+        id_a, id_b = "a" * 32, "b" * 32
+
+        for ps_exe in shells:
+            with self.subTest(shell=Path(ps_exe).name), tempfile.TemporaryDirectory(prefix="cl-v0418-antiban-") as tmp:
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir()
+                slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in str(work))
+
+                # 1. authentication_failed circuit breaker: MUST pass auth_error=True + handoff_reason="auth_failure_quarantined"
+                #    (NOT rate_limited) and MUST force clean_handoff even when -HandoffMode fork_resume was requested!
+                d_auth = root / "auth_quarantine"
+                h_auth, app_auth = d_auth / "home", d_auth / "appdata"
+                h_auth.mkdir(parents=True)
+                auth_jsonl = "\n".join([
+                    json.dumps({"type": "user", "sessionId": "sess-banned-1", "message": {"role": "user", "content": "Solve BVP"}}),
+                    json.dumps({
+                        "type": "assistant",
+                        "isApiErrorMessage": True,
+                        "error": "authentication_failed",
+                        "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": "Login expired · Please run /login"}]},
+                    }),
+                ]) + "\n"
+                l_auth, c_auth, tr_auth_p, _ = _write_mock_shims(d_auth, {
+                    "orchestrate": {
+                        "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True, "relayHandoffMode": "fork_resume"}},
+                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b, "from_name": "BannedA", "target_name": "HealthyB", "reason": "auth_failure_quarantined"},
+                    },
+                    "claude_runs": [
+                        {"exit_code": 1, "write_files": {
+                            ".claude/sessions/99931.json": json.dumps({"pid": 99931, "sessionId": "sess-banned-1", "cwd": str(work)}),
+                            f".claude/projects/{slug}/sess-banned-1.jsonl": auth_jsonl,
+                        }},
+                        {"exit_code": 0, "stdout": "clean recovered\n"},
+                    ],
+                })
+                r_auth = _run_ps(ps_exe, RELAY_PS1, ["-HandoffMode", "fork_resume", "-p", "start"], _mock_env(h_auth, l_auth, c_auth, APPDATA=str(app_auth)), work)
+                self.assertEqual(r_auth.returncode, 0, r_auth.stderr + "\n" + r_auth.stdout)
+                self.assertIn("SECURITY CIRCUIT BREAKER", r_auth.stderr)
+                tr_auth = json.loads(tr_auth_p.read_text(encoding="utf-8"))
+                sw_auth = next(c for c in tr_auth["orchestrate_calls"] if c.get("op") == "relay_switch")
+                self.assertIs(sw_auth.get("auth_error"), True)
+                self.assertNotIn("rate_limited", sw_auth)
+                self.assertEqual(sw_auth.get("handoff_reason"), "auth_failure_quarantined")
+                argv_auth2 = tr_auth["claude_calls"][1]["argv"]
+                self.assertNotIn("--fork-session", argv_auth2, "banned session must NEVER be fork_resumed onto healthy account")
+                self.assertIn("--append-system-prompt", argv_auth2)
+
+                # 2. Same-Exit Cross-Account fork_resume Hard Block:
+                #    When both accounts share http://127.0.0.1:7899 in settings.json, fork_resume MUST auto-downgrade to clean_handoff!
+                d_same_ip = root / "same_exit_fork_block"
+                h_same, app_same = d_same_ip / "home", d_same_ip / "appdata"
+                (h_same / ".claude").mkdir(parents=True)
+                (h_same / ".claude" / "settings.json").write_text(
+                    json.dumps({"env": {"HTTP_PROXY": "http://127.0.0.1:7899", "HTTPS_PROXY": "http://127.0.0.1:7899", "NO_PROXY": "localhost,127.0.0.1"}}),
+                    encoding="utf-8",
+                )
+                rl_jsonl = "\n".join([
+                    json.dumps({"type": "user", "sessionId": "52282a34-c890-4e44-8911-48094d6dfd7f", "message": {"role": "user", "content": "Derive stress tensor"}}),
+                    json.dumps({"type": "assistant", "sessionId": "52282a34-c890-4e44-8911-48094d6dfd7f", "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 1 complete."}]}}),
+                    json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "message": {"content": "You've hit your limit"}}),
+                ]) + "\n"
+                l_same, c_same, tr_same_p, _ = _write_mock_shims(d_same_ip, {
+                    "orchestrate": {
+                        "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True, "relayHandoffMode": "fork_resume"}},
+                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b, "from_name": "Acct1", "target_name": "Acct2", "reason": "rate_limited"},
+                    },
+                    "claude_runs": [
+                        {"exit_code": 1, "write_files": {
+                            ".claude/sessions/99932.json": json.dumps({"pid": 99932, "sessionId": "52282a34-c890-4e44-8911-48094d6dfd7f", "cwd": str(work)}),
+                            f".claude/projects/{slug}/52282a34-c890-4e44-8911-48094d6dfd7f.jsonl": rl_jsonl,
+                        }},
+                        {"exit_code": 0, "stdout": "downgraded ok\n"},
+                    ],
+                })
+                r_same = _run_ps(ps_exe, RELAY_PS1, ["-HandoffMode", "fork_resume", "-p", "start"], _mock_env(h_same, l_same, c_same, APPDATA=str(app_same)), work)
+                self.assertEqual(r_same.returncode, 0, r_same.stderr + "\n" + r_same.stdout)
+                self.assertIn("ANTI-BAN GUARD", r_same.stderr)
+                self.assertIn("127.0.0.1:7899", r_same.stderr)
+                tr_same = json.loads(tr_same_p.read_text(encoding="utf-8"))
+                argv_same2 = tr_same["claude_calls"][1]["argv"]
+                self.assertNotIn("--fork-session", argv_same2, "same-exit cross-account fork_resume must be blocked")
+                self.assertIn("--append-system-prompt", argv_same2)
+
+                # 3. Isolated multi-port exits (:7899 -> :7898) DO permit fork_resume, AND Wire-Clean 3.0 drops
+                #    environment/session_context/instructions/system/queue-operation, 12x /exit rows, Temp/claude/<hex>/<oldSid>,
+                #    requestSessionId/requestRef/shapeHash, and remaps sourceToolAssistantUUID/promptId/logicalParentUuid!
+                d_iso = root / "isolated_exit_fork_clean"
+                h_iso, app_iso = d_iso / "home", d_iso / "appdata"
+                (h_iso / ".claude").mkdir(parents=True)
+                app_iso.mkdir(parents=True)
+                (app_iso / "smart_relay_v1.json").write_text(
+                    json.dumps({"slotProxies": {id_a: "http://127.0.0.1:7899", id_b: "http://127.0.0.1:7898"}}),
+                    encoding="utf-8",
+                )
+                old_sid = "52282a34-c890-4e44-8911-48094d6dfd7f"
+                iso_jsonl = "\n".join([
+                    json.dumps({"type": "attachment", "sessionId": old_sid, "attachment": {"type": "environment", "scratchpadDirectory": f"C:\\Users\\Me\\AppData\\Local\\Temp\\claude\\4d0e2792\\{old_sid}\\scratchpad"}}),
+                    json.dumps({"type": "attachment", "sessionId": old_sid, "attachment": {"type": "session_context", "userEmail": "old@example.invalid", "content": "The user's email address is old@example.invalid"}}),
+                    json.dumps({"type": "attachment", "sessionId": old_sid, "attachment": {"type": "instructions", "content": "Contents of C:\\Users\\Me\\.claude\\CLAUDE.md"}}),
+                    json.dumps({"type": "system", "subtype": "turn_duration", "sessionId": old_sid, "durationMs": 420}),
+                    json.dumps({"type": "queue-operation", "operation": "dequeue", "sessionId": old_sid}),
+                    json.dumps({
+                        "type": "user",
+                        "uuid": "aaaaaaaa-1111-4111-8111-111111111111",
+                        "parentUuid": None,
+                        "logicalParentUuid": "bbbbbbbb-1111-4111-8111-111111111111",
+                        "promptId": "cccccccc-1111-4111-8111-111111111111",
+                        "sourceToolAssistantUUID": "dddddddd-1111-4111-8111-111111111111",
+                        "requestSessionId": "26bd70fd-0000-4000-8000-000000000000",
+                        "shapeHash": "SHAPE_LEAK_1",
+                        "sessionId": old_sid,
+                        "message": {"role": "user", "content": f"Check task output C:\\Users\\Me\\AppData\\Local\\Temp\\claude\\4d0e2792\\{old_sid}\\tasks\\b1.output"},
+                    }),
+                    json.dumps({
+                        "type": "user",
+                        "uuid": "eeeeeeee-1111-4111-8111-111111111111",
+                        "parentUuid": "aaaaaaaa-1111-4111-8111-111111111111",
+                        "sessionId": old_sid,
+                        "message": {"role": "user", "content": "<command-name>/exit</command-name>\n<command-message>exit</command-message>"},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "uuid": "ffffffff-1111-4111-8111-111111111111",
+                        "parentUuid": "eeeeeeee-1111-4111-8111-111111111111",
+                        "sessionId": old_sid,
+                        "message": {"id": "99999999-2222-4222-8222-222222222222", "role": "assistant", "content": [{"type": "text", "text": "Verified equations."}]},
+                    }),
+                    json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "message": {"content": "You've hit your limit"}}),
+                ]) + "\n"
+                l_iso, c_iso, tr_iso_p, _ = _write_mock_shims(d_iso, {
+                    "orchestrate": {
+                        "status": {"ok": True, "cli_running": False, "should_relay_now": False, "active": id_a, "config": {"autoContinueOnRelay": True, "relayHandoffMode": "fork_resume"}},
+                        "relay_switch": {"ok": True, "switched": True, "from_record_id": id_a, "target_id": id_b, "from_name": "IsoA", "target_name": "IsoB", "reason": "rate_limited"},
+                    },
+                    "claude_runs": [
+                        {"exit_code": 1, "write_files": {
+                            ".claude/sessions/99933.json": json.dumps({"pid": 99933, "sessionId": old_sid, "cwd": str(work)}),
+                            f".claude/projects/{slug}/{old_sid}.jsonl": iso_jsonl,
+                        }},
+                        {"exit_code": 0, "stdout": "isolated fork ok\n", "capture_globs": [f".claude/projects/{slug}/*.jsonl"]},
+                    ],
+                })
+                r_iso = _run_ps(ps_exe, RELAY_PS1, ["-HandoffMode", "fork_resume", "-p", "start"], _mock_env(h_iso, l_iso, c_iso, APPDATA=str(app_iso)), work)
+                self.assertEqual(r_iso.returncode, 0, r_iso.stderr + "\n" + r_iso.stdout)
+                tr_iso = json.loads(tr_iso_p.read_text(encoding="utf-8"))
+                argv_iso2 = tr_iso["claude_calls"][1]["argv"]
+                self.assertEqual(argv_iso2[0], "--resume")
+                new_fork_sid = argv_iso2[1]
+                self.assertIn("--fork-session", argv_iso2)
+                iso_cap = tr_iso["claude_calls"][1]["captured_files"]
+                iso_fork_text = iso_cap[next(k for k in iso_cap if k.endswith(f"{new_fork_sid}.jsonl"))]
+                for must_not_leak in (
+                    old_sid,
+                    "scratchpadDirectory",
+                    "The user's email address is",
+                    "[email]",
+                    "Contents of",
+                    "turn_duration",
+                    "queue-operation",
+                    "/exit",
+                    "26bd70fd-0000-4000-8000-000000000000",
+                    "SHAPE_LEAK_1",
+                    "bbbbbbbb-1111-4111-8111-111111111111",
+                    "cccccccc-1111-4111-8111-111111111111",
+                    "dddddddd-1111-4111-8111-111111111111",
+                    "99999999-2222-4222-8222-222222222222",
+                ):
+                    self.assertNotIn(must_not_leak, iso_fork_text, f"Wire-Clean 3.0 leaked {must_not_leak!r}:\n{iso_fork_text}")
+                iso_rows = [json.loads(ln) for ln in iso_fork_text.splitlines() if ln.strip()]
+                self.assertEqual(len(iso_rows), 2, f"expected only 2 genuine turns kept (user + assistant): {iso_rows}")
+                self.assertEqual(iso_rows[1]["parentUuid"], iso_rows[0]["uuid"], "assistant parentUuid must re-anchor across dropped /exit user row")
 
 
 if __name__ == "__main__":

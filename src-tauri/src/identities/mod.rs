@@ -1,10 +1,11 @@
-// [INPUT]: SQLite 身份目录、加密压缩保险库、Cleaner 全局事务门与显式身份写入代次、Tauri 进度通道、SmartRelay 配置与 cli-slots 运行会话。
-// [OUTPUT]: 有界归档加载、单次解析共享额度账本的身份/网页摘要（含 Ultra/Team/Enterprise 套餐消歧）、轻量实时会话快照（identities_live_sessions，分离主配置 sessions、子代理 slot_sessions、纯后台守护态 background_only 与后台待接管作业 active_adopt_jobs）、防封交接检查点（handoff 子模块与 identities_latest_handoff / identities_dismiss_handoff 命令）、一键无残留恢复接线（recover_clean 与句柄排空等待）、浏览器独立养号卡及受控转正、全局代理基线只读投影（effective_global_proxy / effective_global_proxy_with_db）、绑定浏览器槽位代理快照（slot_browser_proxies）、按账号同步浏览器代理（identities_sync_browser_proxy）与活跃正式身份代理即时对齐命令（identities_apply_active_slot_proxy）、手动订阅到期管理命令、原生 SmartRelay 接力与子代理隔离槽位编排（orchestrator）、轻量usage身份观察登记与唯一进程级唤醒owner。
+// [INPUT]: SQLite 身份目录、加密压缩保险库、独立侧车（warming_cards.json / manual_subscriptions.json / banned_identities.json）、Cleaner 全局事务门与显式身份写入代次、Tauri 进度通道、SmartRelay 配置与 cli-slots 运行会话。
+// [OUTPUT]: 有界归档加载、单次解析共享额度账本的身份/网页摘要（含 Ultra/Team/Enterprise 套餐消歧）、封禁归档状态投影（banned_accounts）与管理命令（identities_set_banned）、轻量实时会话快照（identities_live_sessions，分离主配置 sessions、子代理 slot_sessions、纯后台守护态 background_only 与后台待接管作业 active_adopt_jobs）、防封交接检查点（handoff 子模块与 identities_latest_handoff / identities_dismiss_handoff 命令）、一键无残留恢复接线（recover_clean 与句柄排空等待）、浏览器独立养号卡及受控转正、全局代理基线只读投影（effective_global_proxy / effective_global_proxy_with_db）、绑定浏览器槽位代理快照（slot_browser_proxies）、按账号同步浏览器代理（identities_sync_browser_proxy）与活跃正式身份代理即时对齐命令（identities_apply_active_slot_proxy）、手动订阅到期管理命令、原生 SmartRelay 接力与子代理隔离槽位编排（orchestrator）、轻量usage身份观察登记与唯一进程级唤醒owner。
 // [POS]: GUI 身份管理与原生多路编排入口；在线子模块仅允许固定额度端点和白名单回执，不提供凭据读取或任意文件/网络接口。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 mod archive;
 mod archive_limits;
 pub mod backup;
+pub(crate) mod banned;
 pub(crate) mod browser_link;
 #[cfg(test)]
 mod browser_link_tests;
@@ -112,6 +113,8 @@ pub struct State {
     pub slot_sessions: std::collections::BTreeMap<String, Vec<profile::ActiveSession>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub slot_browser_proxies: std::collections::BTreeMap<String, SlotBrowserProxy>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub banned_accounts: std::collections::BTreeMap<String, banned::BannedAccountEntry>,
     pub active: String,
     pub recovery: Option<String>,
     pub running: bool,
@@ -368,6 +371,10 @@ fn state_for(app: &tauri::AppHandle, include_sessions: bool) -> Result<State, St
         .parent()
         .map(|d| crate::browser::bound_slot_browser_proxies(&d.join("browser"), &db, &records))
         .unwrap_or_default();
+    let record_id_set: std::collections::HashSet<&str> =
+        records.iter().map(|r| r.id.as_str()).collect();
+    let mut banned_accounts = banned::load_map(&vault_path);
+    banned_accounts.retain(|id, _| record_id_set.contains(id.as_str()));
     let live_sessions = live_sessions_snapshot(vault_path.parent(), &root_path, include_sessions)?;
     Ok(State {
         warming_cards: warming::views(&vault_path, &db)?,
@@ -384,6 +391,7 @@ fn state_for(app: &tauri::AppHandle, include_sessions: bool) -> Result<State, St
         sessions: live_sessions.sessions,
         slot_sessions: live_sessions.slot_sessions,
         slot_browser_proxies,
+        banned_accounts,
         active,
         recovery: db.get("recovery")?,
         running: live_sessions.running,
@@ -591,6 +599,7 @@ pub async fn identities_delete(
             store.delete(&id, &policy, &reporter)?;
             if id != "current" {
                 subscription::remove_record_entry(&vault_path, &id);
+                banned::remove_record_entry(&vault_path, &id);
             }
             Ok(())
         };
@@ -680,6 +689,55 @@ pub async fn identities_apply_active_slot_proxy(app: tauri::AppHandle) -> Result
     })
     .await
     .map_err(|_| "代理生效到 CLI 被中断，请刷新。".to_string())
+    .and_then(|r| r);
+    cleaner.leave();
+    result
+}
+
+#[tauri::command]
+pub async fn identities_set_banned(
+    app: tauri::AppHandle,
+    id: String,
+    banned: bool,
+    reason: Option<String>,
+    note: Option<String>,
+) -> Result<State, String> {
+    if !valid_id(&id) {
+        return Err("身份编号无效。".into());
+    }
+    let cleaner = app.state::<crate::cleaner::Cleaner>();
+    cleaner.enter()?;
+    cleaner.begin_identity_change();
+    let worker = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let app_dir = worker
+            .path()
+            .app_data_dir()
+            .map_err(|_| "身份保险库无法定位。".to_string())?;
+        let vault_path = app_dir.join("identity-vault");
+        let root_opt = crate::cleaner::identity::root().ok();
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let quota_identity = {
+            let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+            banned::set_banned_locked(
+                &app_dir,
+                &vault_path,
+                root_opt.as_deref(),
+                &id,
+                banned,
+                reason.as_deref(),
+                note.as_deref(),
+                now_sec,
+            )?
+        };
+        wakeup::sync_banned_identity(&worker, &app_dir, quota_identity.as_deref(), banned);
+        state(&worker)
+    })
+    .await
+    .map_err(|_| "封禁状态保存被中断，请刷新。".to_string())
     .and_then(|r| r);
     cleaner.leave();
     result

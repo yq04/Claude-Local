@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生浏览器配置、网络防漏断路器状态、机器快照和起始页实际观测（含跨执行上下文探针快照）。
- * [OUTPUT]: 不含令牌的浏览器/CLI 归属摘要、冻结回切账号与当前槽位、有效时区/语言、出口分类来源、断路器契约、跨上下文一致性类型契约与有界观测契约（保持 Report 23 线缆字段不变）。
+ * [OUTPUT]: 不含令牌的浏览器/CLI 归属摘要、冻结回切账号与当前槽位、有效时区/语言、出口分类来源（只读参考诊断）、仅限致命泄露（TUN/受限国/跨国）的断路器判定与代理迁移阻断过滤（`isFatalKillSwitchAlert` / `filterBlockingMigrationReasons`，`BrowserConfig.acknowledged_purity_ip` 仅保留向后兼容反序列化）、跨上下文一致性类型契约与有界观测契约（保持 Report 23 线缆字段不变）。
  * [POS]: 浏览器页面与宿主的边界，不持有凭据或执行清理。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -282,15 +282,48 @@ export function classifyBrowserExitIsp(exit?: ExitPurityFields | null): 'isp' | 
     return 'unknown';
 }
 
-export function hasRecoveredResidentialExit(state: BrowserState | null, now: number): boolean {
-    const exit = state?.report?.exit;
-    const receivedAt = state?.report_received_at;
-    if (!state?.config.acknowledged_purity_ip || !exit || !receivedAt ||
-        receivedAt > now || now - receivedAt > 15 * 60 * 1000 || state.report?.error) return false;
-    const country = exit.country.trim().toUpperCase();
-    if (!country || ['CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'SY', 'CU'].includes(country)) return false;
-    if (state.region && state.region.country.toUpperCase() !== country) return false;
-    return classifyExitIsp(exit) === 'isp';
+const LEGACY_PURITY_KILL_SWITCH_REASONS = new Set([
+    'exit_non_residential',
+    'exit_broadcast',
+    'exit_datacenter',
+    'exit_asn_drift',
+]);
+
+const NON_BLOCKING_MIGRATION_REASONS = new Set([
+    'exit_broadcast',
+    'exit_non_residential',
+    'exit_dirty_subnet',
+    'exit_rir_conflict',
+    'exit_hosting',
+    'cross_asn',
+    'cross_city',
+    'probe_unreachable',
+]);
+
+/**
+ * Only fatal route/region leaks (TUN drop, restricted country, cross-country drift, or generic
+ * fatal route anomaly) trigger the Companion Browser kill-switch banner. Legacy purity/ASN
+ * reason codes never block or render kill-switch banners.
+ */
+export function isFatalKillSwitchAlert(ks?: KillSwitchState | null): boolean {
+    if (!ks?.triggered) return false;
+    const reason = (ks.reason_code || '').trim();
+    if (reason && LEGACY_PURITY_KILL_SWITCH_REASONS.has(reason)) return false;
+    return true;
+}
+
+/**
+ * Filters proxy-migration assessment reasons down to genuinely fatal region blocks
+ * (restricted/unsupported exit countries and cross-country switches), ignoring
+ * residential-purity / broadcast / datacenter / ASN / city heuristics so user-chosen
+ * proxies in supported countries are never blocked by secondary purity gates.
+ */
+export function filterBlockingMigrationReasons(reasons?: readonly string[] | null): string[] {
+    if (!Array.isArray(reasons)) return [];
+    return reasons.filter(reason => {
+        const clean = (reason || '').trim();
+        return Boolean(clean) && !NON_BLOCKING_MIGRATION_REASONS.has(clean);
+    });
 }
 
 export function effectiveBrowserTarget({config, machine}: Pick<BrowserContext, 'config' | 'machine'>) {

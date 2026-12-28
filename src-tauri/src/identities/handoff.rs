@@ -1507,7 +1507,7 @@ fn inspect_jsonl_lines(
                 if let Some(txt) = extract_visible_text_from_message(&val) {
                     if recent_assistants.last().map(String::as_str) != Some(txt.as_str()) {
                         recent_assistants.push(txt.clone());
-                        if recent_assistants.len() > 3 {
+                        if recent_assistants.len() > 5 {
                             recent_assistants.remove(0);
                         }
                     }
@@ -1527,7 +1527,7 @@ fn inspect_jsonl_lines(
                     let clean_res = txt.trim().to_string();
                     if recent_assistants.last().map(String::as_str) != Some(clean_res.as_str()) {
                         recent_assistants.push(clean_res.clone());
-                        if recent_assistants.len() > 3 {
+                        if recent_assistants.len() > 5 {
                             recent_assistants.remove(0);
                         }
                     }
@@ -1875,11 +1875,11 @@ pub(crate) fn capture_handoff_draft(
             .prior_progress
             .iter()
             .filter_map(|step| {
-                let clean = scrub_single_line(step, &ctx, 500);
+                let clean = scrub_single_line(step, &ctx, 800);
                 (!clean.is_empty()).then_some(clean)
             })
             .collect();
-        let progress = scrub_single_line(&last_progress, &ctx, 1200);
+        let progress = scrub_single_line(&last_progress, &ctx, 1800);
         let mut clean_touched_files = Vec::with_capacity(touched_files.len());
         for tf in &touched_files {
             let clean = scrub_single_line(tf, &ctx, 160);
@@ -2905,7 +2905,7 @@ mod tests {
         assert!(!captured.ends_with('…'));
         assert!(!captured.contains("sk-ant-api03-secret999"));
 
-        let over_1200 = "P".repeat(1400);
+        let over_1800 = "P".repeat(2100);
         fx.write(
             ".claude/projects/demo/11111111-2222-4333-8444-555555555555.jsonl",
             format!(
@@ -2913,7 +2913,7 @@ mod tests {
                 json!({ "type": "user", "message": { "role": "user", "content": "Run handoff" } }),
                 json!({
                     "type": "assistant",
-                    "message": { "role": "assistant", "content": [{ "type": "text", "text": over_1200 }] }
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": over_1800 }] }
                 })
             )
             .as_bytes(),
@@ -2921,7 +2921,7 @@ mod tests {
         let capped_draft = capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default())
             .expect("capped draft");
         let capped = &capped_draft.sessions[0].last_progress;
-        assert_eq!(capped.chars().count(), 1200);
+        assert_eq!(capped.chars().count(), 1800);
         assert!(capped.ends_with('…'));
     }
 

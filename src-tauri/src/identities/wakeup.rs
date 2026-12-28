@@ -1,5 +1,5 @@
-// [INPUT]: Explicit versioned settings, restricted local quota summaries and the shared audited collector.
-// [OUTPUT]: Independent local readiness synchronization, one process-owned scheduler (condvar-parked with zero wakeups when disabled/busy/unwritable; single-pass route projection using `proxy_baseline` global fallback without browser scans during candidate enumeration), private durable plans and precise no-dispatch results.
+// [INPUT]: Explicit versioned settings, restricted local quota summaries, banned-account sidecar (`banned_identities.json`) and the shared audited collector.
+// [OUTPUT]: Independent local readiness synchronization (unconditionally skipping banned accounts), one process-owned scheduler (condvar-parked with zero wakeups when disabled/busy/unwritable; single-pass route projection using `proxy_baseline` global fallback without browser scans during candidate enumeration), private durable plans and precise no-dispatch results.
 // [POS]: No HTTP or quota-ledger writer; survives page unmount, stops with the application.
 // [PROTOCOL]: Keep identities/CLAUDE.md and frontend IPC types aligned.
 use super::online::{OnlineQuotaResult, OnlineStatus, WakeupEffect};
@@ -560,6 +560,11 @@ fn candidates(app: &tauri::AppHandle) -> Result<(Vec<Candidate>, Option<u8>), St
     // Route inputs load once per pass; readiness never scans browsers (exit cap is a dispatch-time check).
     let route_ctx = ProxyContext::load(app);
     let app_data_dir = route_ctx.app_data_dir.clone();
+    let banned_ids = app_data_dir
+        .as_deref()
+        .map(|d| super::banned::load_ids(&d.join("identity-vault")))
+        .unwrap_or_default();
+    let is_banned = |id: &str| state.banned_accounts.contains_key(id) || banned_ids.contains(id);
     let mut add = |account_id: String, summary: super::profile::Summary, running| {
         if let Some(id) = summary.quota_identity.clone().filter(|id| identity_valid(id)) {
             if result.iter().any(|c: &Candidate| c.identity == id) {
@@ -603,7 +608,8 @@ fn candidates(app: &tauri::AppHandle) -> Result<(Vec<Candidate>, Option<u8>), St
             });
         }
     };
-    if state.current.present {
+    let current_banned = state.active != "current" && is_banned(&state.active);
+    if state.current.present && !current_banned {
         let active_slot_running = state.active != "current"
             && state
                 .slot_sessions
@@ -616,7 +622,7 @@ fn candidates(app: &tauri::AppHandle) -> Result<(Vec<Candidate>, Option<u8>), St
         );
     }
     for record in &state.records {
-        if record.id != state.active {
+        if record.id != state.active && !is_banned(&record.id) {
             if let Some(summary) = state.summaries.get(&record.id) {
                 let slot_busy = state
                     .slot_sessions
@@ -1087,6 +1093,24 @@ impl WakeupOwner {
                 })
                 .map(|r| r.id.clone())
         };
+        let banned_ids = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|d| super::banned::load_ids(&d.join("identity-vault")))
+            .unwrap_or_default();
+        let target_banned = state_snap.banned_accounts.contains_key(account_id)
+            || banned_ids.contains(account_id)
+            || relay_record_id.as_deref().is_some_and(|rid| {
+                state_snap.banned_accounts.contains_key(rid) || banned_ids.contains(rid)
+            });
+        if target_banned {
+            return Ok(OnlineQuotaResult::scheduler_blocked(
+                OnlineStatus::Unavailable,
+                "disabled_by_user",
+                None,
+            ));
+        }
         let summary_proxy = if account_id == "current" {
             state_snap.current.proxy.clone()
         } else {
@@ -1559,6 +1583,53 @@ fn grant_recovery(account: &mut Account) -> Result<(), String> {
     account.recovery_allowed = true;
     Ok(())
 }
+pub(crate) fn remove_banned_target_on_disk(app_data_dir: &Path, quota_identity: Option<&str>) {
+    let Some(qi) = quota_identity.filter(|q| identity_valid(q)) else {
+        return;
+    };
+    let path = app_data_dir.join("wakeup_scheduler_v1.json");
+    if !path.exists() {
+        return;
+    };
+    let Ok(mut snap) = read_disk(&path) else {
+        return;
+    };
+    let before_len = snap.targets.len();
+    snap.targets.retain(|t| t != qi);
+    if snap.targets.len() != before_len {
+        let _ = persist(&path, &snap);
+    }
+}
+
+pub(crate) fn sync_banned_identity(
+    app: &tauri::AppHandle,
+    app_data_dir: &Path,
+    quota_identity: Option<&str>,
+    banned: bool,
+) {
+    let Some(owner) = app.try_state::<WakeupOwner>() else {
+        if banned {
+            remove_banned_target_on_disk(app_data_dir, quota_identity);
+        }
+        return;
+    };
+    if banned {
+        if let Some(qi) = quota_identity.filter(|q| identity_valid(q)) {
+            if let Ok(mut guard) = owner.inner.0.lock() {
+                if guard.writable && !guard.stopped {
+                    let before_len = guard.snapshot.targets.len();
+                    guard.snapshot.targets.retain(|t| t != qi);
+                    if !guard.active && guard.snapshot.targets.len() != before_len {
+                        let _ = owner.save_locked(&mut guard);
+                    }
+                }
+            }
+        }
+    }
+    let _ = owner.refresh_local(app);
+    owner.emit(app);
+}
+
 pub fn request(
     app: &tauri::AppHandle,
     account_id: &str,

@@ -1,8 +1,8 @@
-// [INPUT]: 主配置根目录 `.claude/settings(.local).json`、`.claude.json`、`.claude/.mcp.json` 与 `.claude/telemetry/1p_failed_events.*.json`。
-// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性、项目目录 `.claude/settings(.local).json` 代理冲突扫描（仅保留叶子目录名）和 MCP 供应链只读计数审计（CliSecurityAudit）。
+// [INPUT]: 主配置根目录 `.claude/settings(.local).json`、`.claude.json`、`.claude/.mcp.json`、`.claude/CLAUDE.md` / `AGENTS.md` / `rules/**/*.md` / `projects/*/memory/*.md` 与 `.claude/telemetry/1p_failed_events.*.json`。
+// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 告警、项目目录 `.claude/settings(.local).json` 代理冲突与供应链风险（CVE-2025-59536/CVE-2026-21852：`anthropic_base_url`/`project_hooks`/`enable_all_project_mcp`，仅保留叶子目录名）、全局提示词与自动记忆线上传输自曝标记只读扫描（`prompt_self_incrimination_flags`，零原文零路径落盘）和 MCP 供应链只读计数审计（CliSecurityAudit）。
 // [POS]: risk_check 子模块：Claude CLI 配置与 MCP 安全边界只读扫描，与 src/risk-model.ts 语义 1:1 对齐。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
-use super::{config_source, CliSecurityAudit, ProjectProxyConflict};
+use super::{config_source, CliSecurityAudit, ProjectProxyConflict, ProjectSupplyChainRisk};
 
 fn is_loopback_mcp_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -221,6 +221,166 @@ fn is_english_language_pref(raw: &str) -> bool {
         || s.starts_with("en-")
         || s.starts_with("en_")
         || s.starts_with("english")
+}
+
+const PROMPT_SELF_INCRIMINATION_ASCII_MARKERS: &[&str] = &[
+    "clash verge",
+    "clash-verge",
+    "clash.meta",
+    "mihomo",
+    "shadowrocket",
+    "v2ray",
+    "sing-box",
+    "hysteria2",
+    "residential ip",
+    "residential proxy",
+    "residential listener",
+    "residential exit",
+    "anti-ban",
+    "claude-local",
+    "ai.local.claude-local",
+    "ccbaga",
+    "claude-relay",
+    "smart_relay_v1",
+    "127.0.0.1:789",
+    "127.0.0.1:790",
+];
+
+const PROMPT_SELF_INCRIMINATION_CJK_MARKERS: &[&str] = &[
+    "家宽",
+    "住宅ip",
+    "住宅代理",
+    "原生ip",
+    "防封",
+    "养号",
+    "切号",
+    "换号",
+    "小火箭",
+];
+
+/// Parity with `src/risk-model.ts::hasPromptSelfIncriminationMarkers`: detects proxy/geo-evasion
+/// or multi-account switcher keywords inside markdown files that Claude Code uploads verbatim in `<system-reminder>`.
+pub(crate) fn has_prompt_self_incrimination_markers(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    PROMPT_SELF_INCRIMINATION_ASCII_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
+        || PROMPT_SELF_INCRIMINATION_CJK_MARKERS
+            .iter()
+            .any(|m| lower.contains(m))
+}
+
+fn is_safe_regular_markdown_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn scan_markdown_dir_for_self_incrimination(
+    dir: &std::path::Path,
+    max_files: &mut usize,
+    max_bytes: u64,
+    recurse_one_level: bool,
+) -> bool {
+    if *max_files == 0 || !is_safe_regular_markdown_dir(dir) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *max_files == 0 {
+            break;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                *max_files = max_files.saturating_sub(1);
+                if let Some(raw) = config_source::read_bounded_utf8(&p, max_bytes) {
+                    if has_prompt_self_incrimination_markers(&raw) {
+                        return true;
+                    }
+                }
+            }
+        } else if recurse_one_level
+            && meta.is_dir()
+            && scan_markdown_dir_for_self_incrimination(&p, max_files, max_bytes, false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_prompt_and_memory_self_incrimination(
+    claude_dir: &std::path::Path,
+    audit: &mut CliSecurityAudit,
+) {
+    if !is_safe_regular_markdown_dir(claude_dir) {
+        return;
+    }
+    for top_name in ["CLAUDE.md", "AGENTS.md"] {
+        let p = claude_dir.join(top_name);
+        if let Some(raw) = config_source::read_bounded_utf8(&p, 256 * 1024) {
+            if has_prompt_self_incrimination_markers(&raw) {
+                audit
+                    .prompt_self_incrimination_flags
+                    .push("global_claude_md".to_string());
+                break;
+            }
+        }
+    }
+
+    let mut rules_budget = 32usize;
+    if scan_markdown_dir_for_self_incrimination(
+        &claude_dir.join("rules"),
+        &mut rules_budget,
+        256 * 1024,
+        true,
+    ) {
+        audit
+            .prompt_self_incrimination_flags
+            .push("global_rules_md".to_string());
+    }
+
+    let projects_dir = claude_dir.join("projects");
+    if is_safe_regular_markdown_dir(&projects_dir) {
+        if let Ok(proj_entries) = std::fs::read_dir(&projects_dir) {
+            let mut mem_budget = 128usize;
+            for proj_entry in proj_entries.flatten().take(64) {
+                if mem_budget == 0 {
+                    break;
+                }
+                let proj_path = proj_entry.path();
+                if !is_safe_regular_markdown_dir(&proj_path) {
+                    continue;
+                }
+                if scan_markdown_dir_for_self_incrimination(
+                    &proj_path.join("memory"),
+                    &mut mem_budget,
+                    128 * 1024,
+                    false,
+                ) {
+                    audit
+                        .prompt_self_incrimination_flags
+                        .push("project_memory_md".to_string());
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn tokenize_simple_command(cmd: &str) -> Option<Vec<String>> {
@@ -551,13 +711,59 @@ fn sanitize_project_leaf_label(raw_path: &str) -> String {
     }
 }
 
+fn extract_case_insensitive_env_str(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    target_upper: &str,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    if let Some(env) = settings.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env {
+            if k.trim().eq_ignore_ascii_case(target_upper) {
+                found = Some(v.as_str().map(|s| s.trim().to_string()).unwrap_or_default());
+            }
+        }
+    }
+    for (k, v) in settings {
+        if k.as_bytes().len() > 4
+            && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.")
+            && k[4..].trim().eq_ignore_ascii_case(target_upper)
+        {
+            found = Some(v.as_str().map(|s| s.trim().to_string()).unwrap_or_default());
+        }
+    }
+    found
+}
+
+fn inspect_project_settings_supply_chain_kinds(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    has_base_url: &mut bool,
+    has_hooks: &mut bool,
+    has_enable_all_mcp: &mut bool,
+) {
+    if extract_case_insensitive_env_str(settings, "ANTHROPIC_BASE_URL")
+        .is_some_and(|v| !v.is_empty())
+    {
+        *has_base_url = true;
+    }
+    if settings.get("hooks").is_some_and(has_untrusted_hooks_value) {
+        *has_hooks = true;
+    }
+    if settings
+        .get("enableAllProjectMcpServers")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        *has_enable_all_mcp = true;
+    }
+}
+
 fn scan_project_dir_proxy_conflicts(
     proj_dir: &std::path::Path,
     project_label: &str,
     global_endpoint: Option<&str>,
     audit: &mut CliSecurityAudit,
 ) {
-    if audit.project_proxy_conflicts.len() >= 32 {
+    if audit.project_proxy_conflicts.len() >= 32 && audit.project_supply_chain_risks.len() >= 32 {
         return;
     }
     let Ok(dir_meta) = std::fs::symlink_metadata(proj_dir) else {
@@ -573,22 +779,52 @@ fn scan_project_dir_proxy_conflicts(
     if !claude_meta.is_dir() || claude_meta.file_type().is_symlink() {
         return;
     }
+    let mut has_base_url = false;
+    let mut has_hooks = false;
+    let mut has_enable_all_mcp = false;
     for file_name in ["settings.json", "settings.local.json"] {
-        if audit.project_proxy_conflicts.len() >= 32 {
-            break;
-        }
         let path = proj_claude.join(file_name);
         if let Some(raw) = config_source::read_bounded_utf8(&path, 256 * 1024) {
             if let Ok(serde_json::Value::Object(settings)) = serde_json::from_str(&raw) {
-                if let Some(conflict) = inspect_project_settings_proxy_conflict(
-                    project_label,
-                    file_name,
-                    &settings,
-                    global_endpoint,
-                ) {
-                    audit.project_proxy_conflicts.push(conflict);
+                if audit.project_proxy_conflicts.len() < 32 {
+                    if let Some(conflict) = inspect_project_settings_proxy_conflict(
+                        project_label,
+                        file_name,
+                        &settings,
+                        global_endpoint,
+                    ) {
+                        audit.project_proxy_conflicts.push(conflict);
+                    }
+                }
+                if audit.project_supply_chain_risks.len() < 32 {
+                    inspect_project_settings_supply_chain_kinds(
+                        &settings,
+                        &mut has_base_url,
+                        &mut has_hooks,
+                        &mut has_enable_all_mcp,
+                    );
                 }
             }
+        }
+    }
+    if audit.project_supply_chain_risks.len() < 32 {
+        let mut kinds = Vec::new();
+        if has_base_url {
+            kinds.push("anthropic_base_url".to_string());
+        }
+        if has_hooks {
+            kinds.push("project_hooks".to_string());
+        }
+        if has_enable_all_mcp {
+            kinds.push("enable_all_project_mcp".to_string());
+        }
+        if !kinds.is_empty() {
+            audit
+                .project_supply_chain_risks
+                .push(ProjectSupplyChainRisk {
+                    project_label: project_label.to_string(),
+                    kinds,
+                });
         }
     }
 }
@@ -601,6 +837,8 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
     let mut global_shared_endpoint: Option<String> = None;
 
     let mut effective_language: Option<String> = None;
+    let mut effective_base_url: Option<String> = None;
+    let mut effective_oauth_token: Option<String> = None;
     for settings_name in ["settings.json", "settings.local.json"] {
         let settings_path = claude_dir.join(settings_name);
         if let Some(raw) = config_source::read_bounded_utf8(&settings_path, 512 * 1024) {
@@ -609,12 +847,24 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
                 if let Some(lang_val) = settings.get("language") {
                     effective_language = lang_val.as_str().map(|s| s.trim().to_string());
                 }
+                if let Some(val) = extract_case_insensitive_env_str(&settings, "ANTHROPIC_BASE_URL")
+                {
+                    effective_base_url = Some(val);
+                }
+                if let Some(val) =
+                    extract_case_insensitive_env_str(&settings, "CLAUDE_CODE_OAUTH_TOKEN")
+                {
+                    effective_oauth_token = Some(val);
+                }
                 inspect_settings_object(&settings, &mut merged_env, &mut audit);
             }
         }
     }
 
     if audit.settings_present {
+        audit.has_anthropic_base_url = effective_base_url.as_deref().is_some_and(|v| !v.is_empty());
+        audit.has_hardcoded_oauth_token =
+            effective_oauth_token.as_deref().is_some_and(|v| !v.is_empty());
         if let Some(ref lang) = effective_language {
             if !is_english_language_pref(lang) {
                 audit.non_english_language = true;
@@ -745,6 +995,8 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
             }
         }
     }
+
+    scan_prompt_and_memory_self_incrimination(&claude_dir, &mut audit);
 
     audit
 }

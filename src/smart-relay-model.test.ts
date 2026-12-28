@@ -25,9 +25,11 @@ import {
   computeWindowBurnEta,
   computeWindowPaceDelta,
   defaultSmartRelayConfig,
+  evaluateRelayPool,
   evaluateSmartRelay,
   extractResetCardInfo,
   findSameExitClusterWarning,
+  findSharedRelayExitPair,
   flushNativeSmartRelaySync,
   formatCompactProxyEndpoint,
   formatLaunchDirChip,
@@ -39,12 +41,14 @@ import {
   getSmartRelayConfig,
   hydrateSmartRelayConfig,
   isAccountInCooldown,
+  isBannedAccountId,
   isLoopbackHttpProxy,
   isSlotBrowserProxyAligned,
   meetsDynamicSwitchMargin,
   normalizePlanSlug,
   noteRelayAccountRateLimited,
   noteRelayAccountSwitch,
+  pickBestRelayCandidate,
   recordRelayLaunchDir,
   removeRelayLaunchDir,
   resetSmartRelayConfig,
@@ -2418,4 +2422,119 @@ test('shouldPreserveOutgoingOnManualSwitch preserves healthy outgoing accounts a
     shouldPreserveOutgoingOnManualSwitch(evalSpentAt90.currentCandidate, 'acc-b', evalSpentAt90, baseConfig, NOW, 'acc-a'),
   ).toBe(true);
   resetSmartRelayConfig();
+});
+
+test('findSharedRelayExitPair detects >=2 included accounts sharing one proxy exit and clears on distinct ports', () => {
+  const twoShared = findSharedRelayExitPair(
+    [
+      {id: 'acc-a', isIncluded: true, proxy: null},
+      {id: 'acc-b', isIncluded: true, proxy: null},
+      {id: 'acc-c', isIncluded: false, proxy: null},
+    ],
+    {},
+    'http://127.0.0.1:7899',
+  );
+  expect(twoShared).toEqual({endpoint: ':7899', count: 2});
+
+  const isolated = findSharedRelayExitPair(
+    [
+      {id: 'acc-a', isIncluded: true, proxy: null},
+      {id: 'acc-b', isIncluded: true, proxy: null},
+    ],
+    {'acc-a': 'http://127.0.0.1:7899', 'acc-b': 'http://127.0.0.1:7898'},
+    'http://127.0.0.1:7899',
+  );
+  expect(isolated).toBeNull();
+});
+
+test('banned accounts are excluded from evaluateRelayPool, pickBestRelayCandidate, findSharedRelayExitPair, findSameExitClusterWarning, and browser proxy lock candidates', () => {
+  expect(isBannedAccountId('acc-banned', {['acc-banned']: {banned_at: NOW}})).toBe(true);
+  expect(isBannedAccountId('acc-ok', new Set(['acc-banned']))).toBe(false);
+  expect(isBannedAccountId('acc-banned', ['acc-banned'])).toBe(true);
+
+  const accounts: RelayAccountInput[] = [
+    makeAccount('acc-current', 0, 99, 50, 2, 4, true), // Current spent
+    makeAccount('acc-banned-best', 1, 0, 0, 4, 1, false), // Would win if not banned!
+    makeAccount('acc-healthy-spare', 2, 30, 35, 3, 5, false),
+  ];
+  const cfg = {
+    ...defaultSmartRelayConfig,
+    enabled: true,
+    strategy: 'smart' as const,
+    preferredAccountId: 'acc-banned-best',
+  };
+  const bannedRecord = {'acc-banned-best': {banned_at: NOW, reason: 'manual', note: 'Appealing'}};
+
+  const evalByMap = evaluateRelayPool(accounts, cfg, NOW, bannedRecord);
+  expect(evalByMap.candidates.map(c => c.id)).toEqual(['acc-healthy-spare', 'acc-current']);
+  expect(evalByMap.recommended?.id).toBe('acc-healthy-spare');
+  expect(evalByMap.preferredCandidate).toBeNull();
+
+  const bestByFlag = pickBestRelayCandidate(
+    accounts.map(a => (a.id === 'acc-banned-best' ? {...a, banned: true} : a)),
+    cfg,
+    NOW,
+  );
+  expect(bestByFlag?.id).toBe('acc-healthy-spare');
+
+  // Extreme case: active current account itself is marked banned -> immediately recommends healthy standby.
+  const evalActiveBanned = evaluateSmartRelay(
+    [
+      makeAccount('acc-current', 0, 10, 10, 4, 6, true),
+      makeAccount('acc-healthy-spare', 1, 30, 35, 3, 5, false),
+    ],
+    cfg,
+    NOW,
+    {'acc-current': {banned_at: NOW}},
+  );
+  expect(evalActiveBanned.currentCandidate).toBeNull();
+  expect(evalActiveBanned.recommended?.id).toBe('acc-healthy-spare');
+  expect(evalActiveBanned.shouldRelayNow).toBe(true);
+
+  // Two accounts originally on :7899: once one is banned/archived, the lone remaining :7899 account must NOT trigger shared-exit warning.
+  const pairAfterBanMap = findSharedRelayExitPair(
+    [
+      {id: 'acc-live', isIncluded: true, proxy: null},
+      {id: 'acc-banned', isIncluded: true, proxy: null},
+    ],
+    {'acc-live': 'http://127.0.0.1:7899', 'acc-banned': 'http://127.0.0.1:7899'},
+    'http://127.0.0.1:7899',
+    {'acc-banned': {banned_at: NOW}},
+  );
+  expect(pairAfterBanMap).toBeNull();
+
+  const pairAfterBanFlag = findSharedRelayExitPair(
+    [
+      {id: 'acc-live', isIncluded: true, proxy: null},
+      {id: 'acc-banned', isIncluded: true, proxy: null, banned: true},
+    ],
+    {},
+    'http://127.0.0.1:7899',
+  );
+  expect(pairAfterBanFlag).toBeNull();
+
+  // Three accounts originally on :7899: once one is banned, only 2 remain -> no >=3 cluster warning.
+  const clusterAfterBan = findSameExitClusterWarning(
+    [
+      {id: 'acc-1', isIncluded: true, proxy: null},
+      {id: 'acc-2', isIncluded: true, proxy: null},
+      {id: 'acc-3-banned', isIncluded: true, proxy: null},
+    ],
+    {},
+    'http://127.0.0.1:7899',
+    new Set(['acc-3-banned']),
+  );
+  expect(clusterAfterBan).toBeNull();
+
+  // Browser proxy bulk-lock candidates also skip banned accounts.
+  const lockCandidates = collectBrowserProxyLockCandidates(
+    ['acc-live', 'acc-banned'],
+    {},
+    {
+      'acc-live': {proxy: 'socks5://127.0.0.1:7901', running: false},
+      'acc-banned': {proxy: 'socks5://127.0.0.1:7902', running: false},
+    },
+    {'acc-banned': {banned_at: NOW}},
+  );
+  expect(lockCandidates).toEqual([{id: 'acc-live', httpProxy: 'http://127.0.0.1:7901'}]);
 });

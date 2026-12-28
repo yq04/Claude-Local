@@ -1,5 +1,5 @@
 // [INPUT]: 本机指纹引擎（优先 /Applications/Claude-Local Browser.app，回退 ~/Applications）、本地版浏览器包标识、配置/资料边界、真实浏览器观测、宿主界面语言与共享操作日志。
-// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`quota_bridge_revision`/`forbid_quota_bridge`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称防乒乓+OAuth零扩展隔离 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、代理迁移守卫（`ProxyMigrationAssessment` / `evaluate_proxy_migration_guard` / `browser_check_proxy_migration` / `browser_save` 确认门禁与出口基线持久化）、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
+// [OUTPUT]: 有界 CLI/养号绑定上下文、只读所选资料窗口状态、严格无环偏序 `Cleaner < SlotGate(字典序) < Browser::gate < LeafMutexes` 闭锁原语（`with_slot_then_gate` / `with_slots_then_gate` / `with_active_slot_gate`）、含 `enable_quota_bridge`/`quota_bridge_doc_start`/`quota_bridge_spa_compat`/`quota_bridge_revision`/`forbid_quota_bridge`/`disable_features`/`ipv6_probe_false`/`ech_grease_preserved`/`login_attestation_compat` 及非对称防乒乓+OAuth零扩展隔离 `drifted_from` 的 LaunchedSlotSnapshot（launch.snapshot.json）、`LaunchPurpose::Verification` 写参、代理切换受限区/跨国守卫（`ProxyMigrationAssessment` / `evaluate_proxy_migration_guard` / `browser_check_proxy_migration` / `browser_save`，不再因纯净度/非家宽/ASN/城市阻断保存，并持续更新只读出口基线）、无阻塞 launch/quit/open_usage 编排、按槽位与配置绑定的核验结果记忆、伴生浏览器异常断流急停状态、冻结CLI归属的返回/用量页及转正/恢复编排。
 // [POS]: 独立浏览器模块的唯一编排入口；改变资料前必须退出浏览器；不自行改系统默认浏览器，只发起系统确认。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
@@ -1203,15 +1203,6 @@ pub fn evaluate_proxy_migration_guard(
     if crate::regions::is_unsupported_exit_country(&next.country) {
         reasons.push("exit_unsupported_country".into());
     }
-    if let Some(reason) = network::exit_purity_risk_reason(next) {
-        reasons.push(match reason {
-            "broadcast" => "exit_broadcast",
-            "non_residential" => "exit_non_residential",
-            "dirty_subnet" => "exit_dirty_subnet",
-            "rir_geo_mismatch" => "exit_rir_conflict",
-            _ => "exit_hosting",
-        }.into());
-    }
     if let Some(prev) = previous {
         let next_country = next.country.trim().to_ascii_uppercase();
         if let Some(prev_country) = prev
@@ -1222,25 +1213,6 @@ pub fn evaluate_proxy_migration_guard(
         {
             if !next_country.is_empty() && !next_country.eq_ignore_ascii_case(prev_country) {
                 reasons.push("cross_country".into());
-            }
-        }
-        let prev_asn = network::parse_asn_number(prev.asn.as_deref());
-        let next_asn = network::parse_asn_number(next.asn.as_deref())
-            .or_else(|| network::parse_asn_number(Some(&next.isp)));
-        if let (Some(p), Some(n)) = (prev_asn, next_asn) {
-            if p != n {
-                reasons.push("cross_asn".into());
-            }
-        }
-        let next_city = next.city.trim();
-        if let Some(prev_city) = prev
-            .city
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !next_city.is_empty() && !next_city.eq_ignore_ascii_case(prev_city) {
-                reasons.push("cross_city".into());
             }
         }
     }
@@ -1296,24 +1268,16 @@ pub async fn browser_check_proxy_migration(
         )),
         Ok(Err(err)) => Ok(ProxyMigrationAssessment {
             proxy_changed: true,
-            requires_confirmation: previous_baseline.is_some(),
-            reasons: if previous_baseline.is_some() {
-                vec!["probe_unreachable".into()]
-            } else {
-                Vec::new()
-            },
+            requires_confirmation: false,
+            reasons: Vec::new(),
             previous_baseline,
             target_exit: None,
             probe_error: Some(err),
         }),
         Err(_) => Ok(ProxyMigrationAssessment {
             proxy_changed: true,
-            requires_confirmation: previous_baseline.is_some(),
-            reasons: if previous_baseline.is_some() {
-                vec!["probe_unreachable".into()]
-            } else {
-                Vec::new()
-            },
+            requires_confirmation: false,
+            reasons: Vec::new(),
             previous_baseline,
             target_exit: None,
             probe_error: Some("代理出口探测超时。".into()),
@@ -1415,11 +1379,10 @@ pub async fn browser_save(
             if assessment.requires_confirmation {
                 return Err("browser.error.proxyMigrationConfirmRequired".into());
             }
-        } else if previous_baseline.is_some() {
-            return Err("browser.error.proxyMigrationConfirmRequired".into());
         }
     }
 
+    let _ = confirmed_exit_ip;
     run(move || with_identity_write(&app, || {
         let state = app.state::<Browser>();
         state.with_slot_then_gate(
@@ -1444,28 +1407,15 @@ pub async fn browser_save(
                 if proxy_changed {
                     config.acknowledged_purity_ip = None;
                     if let Some(exit) = &probed_exit {
-                        let expected = kill_switch::slot_expected_country(
-                            Some(&root), Some(slot), &config, &config::machine()?,
-                        );
-                        let same_country = expected.as_deref().is_none_or(|cc| cc.eq_ignore_ascii_case(exit.country.trim()))
-                            && previous_baseline.as_ref().and_then(|b| b.country.as_deref())
-                                .is_none_or(|cc| cc.eq_ignore_ascii_case(exit.country.trim()));
-                        let confirmed_target = confirmed
-                            && config::ip_matches_acknowledged(confirmed_exit_ip.as_deref(), &exit.ip);
                         let assessment = evaluate_proxy_migration_guard(previous_baseline.as_ref(), exit);
-                        if same_country && (!assessment.requires_confirmation || confirmed_target) {
+                        if !assessment.requires_confirmation || confirmed {
                             let timestamp = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs()).unwrap_or(1);
                             next_baseline = Some(network::ExitBaseline::from_exit(exit, timestamp.max(1)));
-                            if confirmed_target && network::exit_purity_risk_reason(exit).is_some() {
-                                config.acknowledged_purity_ip =
-                                    config::normalize_acknowledged_purity_ip(Some(&exit.ip))?;
-                            }
                         }
                     }
                 } else {
-                    // IPC may revoke a saved exception; granting a new IP requires a live probe.
                     config.acknowledged_purity_ip = config::normalize_acknowledged_purity_ip(
                         config.acknowledged_purity_ip.as_deref(),
                     )?.filter(|ip| initial_config.acknowledged_purity_ip.as_ref() == Some(ip));
@@ -1477,7 +1427,7 @@ pub async fn browser_save(
                         config::save(&scope, &initial_config)?;
                         return Err(err);
                     }
-                } else if proxy_changed && confirmed && probed_exit.is_none() && previous_baseline.is_some() {
+                } else if proxy_changed && probed_exit.is_none() && previous_baseline.is_some() {
                     if let Err(err) = save_bound_exit_baseline(&root, &scope, slot, None) {
                         config::save(&scope, &initial_config)?;
                         return Err(err);

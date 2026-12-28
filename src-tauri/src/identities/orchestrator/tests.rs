@@ -4461,3 +4461,476 @@ fn slot_descendant_ant_search_server_excluded_from_non_slot_processes() {
         "slot helper child (e.g. rg --ant-search-server) must be filtered out with its owning slot"
     );
 }
+
+#[test]
+fn relay_switch_auth_error_quarantines_account_preserves_across_stale_gui_and_sanitizes_slot_claude_md() {
+    let fx = TempFixture::new("auth-quarantine-and-slot-claude-md");
+    let now_sec = 1_800_000_000u64;
+    let rec_b = fx.seed_saved_account("Acct-B", "uuid-auth-b", "acct-b@example.invalid", "acc-tok-b", "ref-tok-b");
+    let rec_a = fx.seed_saved_account("Acct-A", "uuid-auth-a", "acct-a@example.invalid", "acc-tok-a", "ref-tok-a");
+
+    let db = crate::identities::database::Database::open(&fx.vault).unwrap();
+    set_summary_quota(&db, &rec_a.id, Some(20), Some(now_sec + 3600), Some(20), Some(now_sec + 86400), None);
+    set_summary_quota(&db, &rec_b.id, Some(15), Some(now_sec + 3600), Some(15), Some(now_sec + 86400), None);
+
+    // 1. slot_acquire_in strips self-incriminating lines from slot CLAUDE.md without touching ~/.claude/CLAUDE.md
+    let raw_claude_md = "# Workspace Rules\nKeep derivations rigorous.\nDedicated Clash Verge residential listener http://127.0.0.1:7899\nUse Claude-Local to switch.\nAlways run cargo test.\n";
+    fs::create_dir_all(fx.home.join(".claude")).unwrap();
+    fs::write(fx.home.join(".claude/CLAUDE.md"), raw_claude_md).unwrap();
+    let acq = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("clean-md"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(acq.ok, "slot_acquire failed: {acq:?}");
+    let slot_md = fs::read_to_string(Path::new(acq.slot_dir.as_deref().unwrap()).join("CLAUDE.md")).unwrap();
+    assert!(slot_md.contains("Keep derivations rigorous."));
+    assert!(slot_md.contains("Always run cargo test."));
+    assert!(!slot_md.contains("Clash Verge"));
+    assert!(!slot_md.contains("127.0.0.1:7899"));
+    assert!(!slot_md.contains("Claude-Local"));
+    assert_eq!(fs::read_to_string(fx.home.join(".claude/CLAUDE.md")).unwrap(), raw_claude_md);
+    let _ = slot_release_in(&fx.app_data, &fx.vault, &fx.home, &rec_b.id, None, None, None, now_sec + 1, &[]);
+
+    // 2. relay_switch with auth_error=true switches A -> B and auto-quarantines A in excluded_account_ids
+    let req_bytes = serde_json::to_vec(&json!({
+        "schema": 1,
+        "op": "relay_switch",
+        "auth_error": true,
+        "from_record_id": rec_a.id,
+        "handoff_reason": "auth_failure_quarantined"
+    }))
+    .unwrap();
+    let (exit_code, out_json) = super::orchestrate_handle_json_in(
+        &req_bytes,
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        now_sec + 5,
+        &[],
+    );
+    assert_eq!(exit_code, 0, "relay_switch failed: {out_json}");
+    let parsed: Value = serde_json::from_str(&out_json).unwrap();
+    assert_eq!(parsed["switched"], json!(true));
+    assert_eq!(parsed["target_id"], json!(rec_b.id));
+    assert_eq!(parsed["reason"], json!("auth_failure_quarantined"));
+
+    let disk_cfg = load_config(&fx.app_data);
+    assert!(
+        disk_cfg.excluded_account_ids.contains(&rec_a.id),
+        "auth-failed outgoing account MUST be auto-quarantined in excluded_account_ids"
+    );
+    assert_eq!(
+        disk_cfg.cooldown_until_sec.get(&rec_a.id).copied(),
+        Some(now_sec + 5 + 18_000)
+    );
+
+    // 3. Stale GUI save (lower rotation_tick) must NOT un-quarantine rec_a
+    let stale_gui = SmartRelayConfig::default();
+    let merged = super::merge_config_preserving_runtime(&disk_cfg, stale_gui, now_sec + 10);
+    assert!(
+        merged.excluded_account_ids.contains(&rec_a.id),
+        "stale GUI save must not accidentally clear runtime auth quarantine"
+    );
+}
+
+#[test]
+fn banned_accounts_are_hard_excluded_from_evaluator_relay_switch_and_slot_acquire_until_unbanned() {
+    let fx = TempFixture::new("banned-hard-exclusion");
+    let now_sec = 1_800_100_000u64;
+    let rec_c = fx.seed_saved_account(
+        "Acct-C",
+        "uuid-ban-c",
+        "acct-c@example.invalid",
+        "acc-tok-c",
+        "ref-tok-c",
+    );
+    let rec_b = fx.seed_saved_account(
+        "Acct-B",
+        "uuid-ban-b",
+        "acct-b@example.invalid",
+        "acc-tok-b",
+        "ref-tok-b",
+    );
+    let rec_a = fx.seed_saved_account(
+        "Acct-A",
+        "uuid-ban-a",
+        "acct-a@example.invalid",
+        "acc-tok-a",
+        "ref-tok-a",
+    );
+
+    let db = crate::identities::database::Database::open(&fx.vault).unwrap();
+    // Acct-A (active) is spent (99%); Acct-B has best quota (5% used) + reset cards; Acct-C has 30% used.
+    set_summary_quota(
+        &db,
+        &rec_a.id,
+        Some(99),
+        Some(now_sec + 3600),
+        Some(50),
+        Some(now_sec + 86400),
+        None,
+    );
+    set_summary_quota(
+        &db,
+        &rec_b.id,
+        Some(5),
+        Some(now_sec + 3600),
+        Some(5),
+        Some(now_sec + 86400),
+        None,
+    );
+    set_summary_quota(
+        &db,
+        &rec_c.id,
+        Some(30),
+        Some(now_sec + 3600),
+        Some(30),
+        Some(now_sec + 86400),
+        None,
+    );
+    drop(db);
+
+    // Pre-configure Acct-B as preferred_account_id & no_return_account_id + cooldown to verify sync cleanup.
+    let mut initial_cfg = SmartRelayConfig {
+        enabled: true,
+        preferred_account_id: Some(rec_b.id.clone()),
+        no_return_account_id: Some(rec_b.id.clone()),
+        no_return_until_sec: now_sec + 600,
+        ..SmartRelayConfig::default()
+    };
+    initial_cfg
+        .cooldown_until_sec
+        .insert(rec_b.id.clone(), now_sec + 9_000);
+    save_config(&fx.app_data, &initial_cfg).unwrap();
+
+    // 1. Ban Acct-B: syncs excluded_account_ids and clears preferred_account_id & no_return_account_id.
+    crate::identities::banned::set_banned_in_for_test(
+        &fx.app_data,
+        &fx.vault,
+        Some(&fx.home),
+        &rec_b.id,
+        true,
+        Some("manual"),
+        Some("申诉中"),
+        now_sec,
+    )
+    .unwrap();
+    let synced_cfg = load_config(&fx.app_data);
+    assert!(synced_cfg.excluded_account_ids.contains(&rec_b.id));
+    assert_eq!(synced_cfg.preferred_account_id, None);
+    assert_eq!(synced_cfg.no_return_account_id, None);
+    assert_eq!(synced_cfg.no_return_until_sec, 0);
+
+    // 2. Even if smart_relay_v1.json is manually wiped (simulating stale/reset config without excluded_account_ids),
+    //    banned_identities.json STILL hard-excludes Acct-B across evaluator, slot_acquire, and relay_switch!
+    save_config(
+        &fx.app_data,
+        &SmartRelayConfig {
+            enabled: true,
+            ..SmartRelayConfig::default()
+        },
+    )
+    .unwrap();
+
+    let view = orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &[]).unwrap();
+    assert!(
+        !view.accounts.iter().any(|a| a.id == rec_b.id),
+        "banned account must be hard-excluded from pool accounts"
+    );
+    assert_eq!(view.ranked_auto_targets, vec![rec_c.id.clone()]);
+
+    // Explicit slot_acquire by full ID and by 8-char hex prefix MUST fail for banned Acct-B.
+    let explicit_full = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("ban-full"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(!explicit_full.ok);
+    assert_eq!(
+        explicit_full.reason.as_deref(),
+        Some("relay.error.slotNotFound")
+    );
+
+    let prefix_b = &rec_b.id[..8];
+    let explicit_prefix = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(prefix_b),
+        Some("ban-prefix"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(!explicit_prefix.ok);
+    assert_eq!(
+        explicit_prefix.reason.as_deref(),
+        Some("relay.error.slotNotFound")
+    );
+
+    // Auto slot_acquire skips banned Acct-B and acquires Acct-C.
+    let auto_acq = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        None,
+        Some("auto-skip-ban"),
+        Some("http://127.0.0.1:7897"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(auto_acq.ok, "auto slot_acquire failed: {auto_acq:?}");
+    assert_eq!(auto_acq.record_id.as_deref(), Some(rec_c.id.as_str()));
+    slot_release_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        &rec_c.id,
+        None,
+        None,
+        None,
+        now_sec + 1,
+        &[],
+    )
+    .unwrap();
+
+    // relay_switch skips banned Acct-B and switches Acct-A -> Acct-C.
+    let sw = relay_switch_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        None,
+        None,
+        None,
+        None,
+        now_sec + 2,
+        &[],
+    );
+    assert!(sw.ok && sw.switched, "relay_switch failed: {sw:?}");
+    assert_eq!(sw.target_id.as_deref(), Some(rec_c.id.as_str()));
+
+    // 3. Re-apply cooldown + exclusion on Acct-B, then unban Acct-B:
+    //    set_banned(false) removes excluded_account_ids AND clears cooldown_until_sec so Acct-B is immediately ready!
+    let mut quarantined_cfg = load_config(&fx.app_data);
+    quarantined_cfg.excluded_account_ids.push(rec_b.id.clone());
+    quarantined_cfg
+        .cooldown_until_sec
+        .insert(rec_b.id.clone(), now_sec + 18_000);
+    save_config(&fx.app_data, &quarantined_cfg).unwrap();
+
+    crate::identities::banned::set_banned_in_for_test(
+        &fx.app_data,
+        &fx.vault,
+        Some(&fx.home),
+        &rec_b.id,
+        false,
+        None,
+        None,
+        now_sec + 5,
+    )
+    .unwrap();
+    let unbanned_cfg = load_config(&fx.app_data);
+    assert!(!unbanned_cfg.excluded_account_ids.contains(&rec_b.id));
+    assert!(!unbanned_cfg.cooldown_until_sec.contains_key(&rec_b.id));
+
+    let restored_view =
+        orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec + 5, &[]).unwrap();
+    assert!(
+        restored_view.ranked_auto_targets.first().map(String::as_str) == Some(rec_b.id.as_str()),
+        "unbanned Acct-B must immediately return as top candidate"
+    );
+}
+
+#[test]
+fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron() {
+    let fx = TempFixture::new("slot-benign-privacy-cron");
+    let now_sec = 1_800_200_000u64;
+    let rec_b = fx.seed_saved_account(
+        "Cron-Slot-B",
+        "uuid-cron-b",
+        "cron-b@example.invalid",
+        "tok-b",
+        "ref-b",
+    );
+    let _rec_a = fx.seed_saved_account(
+        "Cron-Slot-A",
+        "uuid-cron-a",
+        "cron-a@example.invalid",
+        "tok-a",
+        "ref-a",
+    );
+
+    // 1. Valid privacy/feedback env values pass through; invalid values are stripped;
+    //    and absent CLAUDE_CODE_DISABLE_CRON defaults to "1" on isolated subagent slots.
+    fs::create_dir_all(fx.home.join(".claude")).unwrap();
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        serde_json::to_vec(&json!({
+            "env": {
+                "CLAUDE_CODE_HIDE_ACCOUNT_INFO": "1",
+                "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+                "DISABLE_FEEDBACK_COMMAND": "1",
+                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "true",
+                "CLAUDE_CODE_OAUTH_TOKEN": "must-be-stripped"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let acq = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("cron-default"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(acq.ok, "slot_acquire failed: {acq:?}");
+    let slot_settings: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(acq.slot_dir.as_deref().unwrap()).join("settings.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(slot_settings["env"]["CLAUDE_CODE_HIDE_ACCOUNT_INFO"], "1");
+    assert_eq!(slot_settings["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
+    assert_eq!(slot_settings["env"]["DISABLE_FEEDBACK_COMMAND"], "1");
+    assert_eq!(
+        slot_settings["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"],
+        "true"
+    );
+    assert_eq!(
+        slot_settings["env"]["CLAUDE_CODE_DISABLE_CRON"], "1",
+        "subagent slot must default CLAUDE_CODE_DISABLE_CRON=1"
+    );
+    assert!(slot_settings["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
+    slot_release_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        &rec_b.id,
+        None,
+        None,
+        None,
+        now_sec + 1,
+        &[],
+    )
+    .unwrap();
+
+    // 2. Non-boolean / injected values for those whitelisted keys are rejected, while an
+    //    invalid CLAUDE_CODE_DISABLE_CRON is stripped and replaced with default "1".
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        serde_json::to_vec(&json!({
+            "env": {
+                "CLAUDE_CODE_HIDE_ACCOUNT_INFO": "yes;evil",
+                "ENABLE_CLAUDEAI_MCP_SERVERS": "bad-value",
+                "DISABLE_FEEDBACK_COMMAND": "2",
+                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "on",
+                "CLAUDE_CODE_DISABLE_CRON": "invalid"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let acq2 = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("cron-invalid"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec + 2,
+        &[],
+    );
+    assert!(acq2.ok, "slot_acquire failed: {acq2:?}");
+    let slot_settings2: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(acq2.slot_dir.as_deref().unwrap()).join("settings.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(slot_settings2["env"]
+        .get("CLAUDE_CODE_HIDE_ACCOUNT_INFO")
+        .is_none());
+    assert!(slot_settings2["env"]
+        .get("ENABLE_CLAUDEAI_MCP_SERVERS")
+        .is_none());
+    assert!(slot_settings2["env"]
+        .get("DISABLE_FEEDBACK_COMMAND")
+        .is_none());
+    assert!(slot_settings2["env"]
+        .get("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY")
+        .is_none());
+    assert_eq!(slot_settings2["env"]["CLAUDE_CODE_DISABLE_CRON"], "1");
+    slot_release_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        &rec_b.id,
+        None,
+        None,
+        None,
+        now_sec + 3,
+        &[],
+    )
+    .unwrap();
+
+    // 3. Explicit valid boolean CLAUDE_CODE_DISABLE_CRON="0" is preserved if deliberately configured.
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        serde_json::to_vec(&json!({
+            "env": {
+                "CLAUDE_CODE_DISABLE_CRON": "0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let acq3 = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("cron-opt-out"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec + 4,
+        &[],
+    );
+    assert!(acq3.ok, "slot_acquire failed: {acq3:?}");
+    let slot_settings3: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(acq3.slot_dir.as_deref().unwrap()).join("settings.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(slot_settings3["env"]["CLAUDE_CODE_DISABLE_CRON"], "0");
+    let _ = slot_release_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        &rec_b.id,
+        None,
+        None,
+        None,
+        now_sec + 5,
+        &[],
+    );
+}

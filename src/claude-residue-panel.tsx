@@ -90,11 +90,13 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
     <span>
      <span title={!cliShieldOk?t('risk.cliSecurity.shieldWarnHint'):undefined}>{cliShieldOk?t('risk.cliSecurity.shieldOk'):t('risk.cliSecurity.shieldWarn')}</span>
      {cliSec.nonessential_traffic_blocked&&<>{' · '}<strong title={t('risk.cliSecurity.nonessentialBlockedHint')}>{t('risk.cliSecurity.nonessentialBlockedWarn')}</strong></>}
+     {cliSec.has_anthropic_base_url&&<>{' · '}<strong data-residue-cli-base-url="set" title={t('risk.cliSecurity.anthropicBaseUrlHint')}>{t('risk.cliSecurity.anthropicBaseUrlWarn')}</strong></>}
+     {cliSec.has_hardcoded_oauth_token&&<>{' · '}<strong data-residue-cli-oauth-token="hardcoded" title={t('risk.cliSecurity.hardcodedOauthTokenHint')}>{t('risk.cliSecurity.hardcodedOauthTokenWarn')}</strong></>}
      {cliSec.socks5_in_cli_env&&<>{' · '}<strong data-residue-cli-proxy="socks5" title={t('risk.cliSecurity.socks5Hint')}>{t('risk.cliSecurity.socks5Warn')}</strong></>}
      {!cliSec.socks5_in_cli_env&&!cliSec.proxy_env_complete&&<>{' · '}<strong data-residue-cli-proxy="incomplete" title={t('risk.cliSecurity.proxyEnvIncompleteHint')}>{t('risk.cliSecurity.proxyEnvIncompleteWarn')}</strong></>}
      {cliSec.non_english_language&&<>{' · '}<span data-residue-cli-language="non-english" title={t('risk.cliSecurity.languageWarnHint')}>{t('risk.cliSecurity.languageWarnHint')}</span></>}
      {' · '}
-     {cliMcpOk?t('risk.cliSecurity.mcpOk'):Math.max(cliSec.unpinned_npx_count,cliSec.windows_bare_npx_count)===0&&cliSec.remote_http_mcp_count===0&&cliSec.has_custom_hooks_or_helpers?t('risk.cliSecurity.mcpCustomHooks'):t('risk.cliSecurity.mcpWarn',{unpinned:Math.max(cliSec.unpinned_npx_count,cliSec.windows_bare_npx_count),remote:cliSec.remote_http_mcp_count})}
+     {cliMcpOk?t('risk.cliSecurity.mcpOk'):Math.max(cliSec.unpinned_npx_count,cliSec.windows_bare_npx_count)===0&&cliSec.remote_http_mcp_count===0&&(cliSec.project_supply_chain_risks?.length??0)>0&&!cliSec.has_custom_hooks_or_helpers?t('risk.cliSecurity.mcpProjectSupplyChain',{count:cliSec.project_supply_chain_risks!.length}):Math.max(cliSec.unpinned_npx_count,cliSec.windows_bare_npx_count)===0&&cliSec.remote_http_mcp_count===0&&cliSec.has_custom_hooks_or_helpers?t('risk.cliSecurity.mcpCustomHooks'):t('risk.cliSecurity.mcpWarn',{unpinned:Math.max(cliSec.unpinned_npx_count,cliSec.windows_bare_npx_count),remote:cliSec.remote_http_mcp_count})}
     </span>
     <div className="claude-residue-presets">
      <Button variant="secondary" size="small" onClick={()=>void copyCliAntiLeakJson()}>{t(copiedCliCfg?'risk.feedback.copied':'risk.action.copyCliSettingsJson')}</Button>

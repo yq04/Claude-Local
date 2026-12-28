@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生浏览器/CLI归属快照、身份列表只读绑定数（identities_read.browser.bound_ids）、网络防漏断路器状态与事件、轻量窗口采样、真实观测事件、共享活动日志、env-pages.css、Pika 图标与双语文案。
- * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 断路器横幅含广播段/非住宅/ASN 漂移原因、触发 IP 与单槽位精准放行按钮 `[data-kill-switch-ack-purity]` + 单槽位出口 IP 纯净度放行状态条与一键撤销 `[data-purity-ack-hint]` + 旧槽位关闭真实指纹风险提示与一键恢复 `[data-native-graphics-spoof-warning]` + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含 `--host-resolver-rules` 黄色横幅说明 `[data-host-resolver-banner-hint]`、代理迁移守卫确认弹窗 `[data-proxy-migration-dialog]` 与真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
+ * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 仅守护 TUN 掉线/受限区/跨国漂移的防漏断路器横幅 + 旧槽位关闭真实指纹风险提示与一键恢复 `[data-native-graphics-spoof-warning]` + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、奇偶边线完整自适应核验矩阵（纯净度与 ASN 保留为纯只读参考诊断）、双列水平数据清理区（含深度重置作用域胶囊与图标首行对齐）、高级设置（含 `--host-resolver-rules` 黄色横幅说明 `[data-host-resolver-banner-hint]`、仅拦截受限国与跨国切换的代理保存确认 `[data-proxy-migration-dialog]` 与真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
  * [POS]: 浏览器交互边界；只展示配置、操作与真实观测，页面加载只读，系统对齐和登录删除必须由用户选择；全清理使用默认取消且需勾选确认的 AlertDialog，不新增备份，不影响其他身份资料。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -12,7 +12,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { AppDialog } from './dialog';
 import { CleanupActivity, useCleanupActivity } from './cleaner-activity';
-import { hasRecoveredResidentialExit, type BrowserConfig, type BrowserState, type KillSwitchState, type ProxyMigrationAssessment } from './browser-model';
+import { filterBlockingMigrationReasons, isFatalKillSwitchAlert, type BrowserConfig, type BrowserState, type KillSwitchState, type ProxyMigrationAssessment } from './browser-model';
 import type { IdentityState } from './identity-model';
 import { formatBytes } from './cleaner-model';
 import { usePageRefresh } from './app-events';
@@ -28,14 +28,7 @@ import './env-pages.css';
 function migrationReasonKey(reason: string): string {
     switch (reason) {
         case 'exit_unsupported_country': return 'browser.error.unsupportedExitCountry';
-        case 'exit_broadcast': return 'browser.migration.reason.exit_broadcast';
-        case 'exit_non_residential': return 'browser.migration.reason.exit_non_residential';
-        case 'exit_dirty_subnet': return 'browser.migration.reason.exit_dirty_subnet';
-        case 'exit_rir_conflict': return 'browser.migration.reason.exit_rir_conflict';
-        case 'exit_hosting': return 'browser.migration.reason.exit_hosting';
         case 'cross_country': return 'browser.migration.reason.cross_country';
-        case 'cross_asn': return 'browser.migration.reason.cross_asn';
-        case 'cross_city': return 'browser.migration.reason.cross_city';
         default: return 'browser.migration.reason.probe_unreachable';
     }
 }
@@ -78,27 +71,6 @@ export function BrowserPanel({ onBusy }: {
             const ks = await invoke<KillSwitchState>('browser_kill_switch_dismiss', {targetSlot});
             if (live.current) {
                 setKillSwitch(ks);
-                if (targetSlot ? ks.slot_alerts?.[targetSlot] || ks.triggered_slot === targetSlot : ks.triggered && !ks.triggered_slot) {
-                    setError('browser.killSwitch.dismissStillBlocked');
-                }
-            }
-        } catch (e) {
-            if (live.current) setError(String(e));
-        } finally {
-            if (live.current) setKillSwitchBusy(false);
-        }
-    }
-    async function acknowledgeKillSwitchPurity() {
-        setKillSwitchBusy(true);
-        setError('');
-        try {
-            const ks = await invoke<KillSwitchState>('browser_kill_switch_acknowledge_purity', {
-                targetSlot: killSwitch?.triggered_slot,
-                observedIp: killSwitch?.observed_ip,
-            });
-            if (live.current) {
-                setKillSwitch(ks);
-                await read(true).catch(() => {});
             }
         } catch (e) {
             if (live.current) setError(String(e));
@@ -182,7 +154,6 @@ export function BrowserPanel({ onBusy }: {
                     setDraft(old => old ? {
                         ...old,
                         native_graphics: next.config.native_graphics,
-                        acknowledged_purity_ip: next.config.acknowledged_purity_ip ?? null,
                     } : next.config);
                 } else {
                     setDraft(next.config);
@@ -267,20 +238,12 @@ export function BrowserPanel({ onBusy }: {
     const showTimestampPill = Boolean(state?.report_received_at || browserRuntime.status === 'running');
     const spoofedNativeGraphicsWarning = Boolean(state && draft && (!state.config.native_graphics || !draft.native_graphics));
     const multiBoundNativeGraphicsHint = Boolean(state?.config.native_graphics && draft?.native_graphics && boundAccountCount >= 2);
-    const acknowledgedPurityIp = (state?.config.acknowledged_purity_ip || '').trim() || null;
-    const recoveredResidentialExit = hasRecoveredResidentialExit(state, clock);
+    const killSwitchBannerActive = isFatalKillSwitchAlert(killSwitch);
     const affectedSlotNames = Object.keys(killSwitch?.slot_alerts ?? {}).sort();
-    const canAcknowledgeKillSwitchPurity = Boolean(
-        killSwitch?.triggered && killSwitch.triggered_slot && killSwitch.observed_ip &&
-        killSwitch.reason_code &&
-        ['exit_non_residential', 'exit_broadcast', 'exit_datacenter', 'exit_asn_drift'].includes(killSwitch.reason_code) &&
-        !(killSwitch.failed_slots && killSwitch.failed_slots.length > 0),
-    );
     const showHeroAlerts = Boolean(
         (!!state && !state.cli_expected_identity) ||
         (state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status)) ||
         (state?.identity?.cli_proxy && !areCliAndBrowserProxiesAligned(draft?.proxy, state.identity.cli_proxy)) ||
-        acknowledgedPurityIp ||
         spoofedNativeGraphicsWarning ||
         multiBoundNativeGraphicsHint,
     );
@@ -288,16 +251,29 @@ export function BrowserPanel({ onBusy }: {
     async function handleSaveConfig() {
         if (!draft || !state || gate.current || checkingMigration) return;
         const proxyChanged = draft.proxy.trim() !== state.config.proxy.trim();
+        let confirmNonBlockingLegacy = false;
         if (proxyChanged) {
             setCheckingMigration(true);
             setError('');
             try {
                 const assessment = await invoke<ProxyMigrationAssessment>('browser_check_proxy_migration', { proxy: draft.proxy });
                 if (!live.current) return;
-                if (assessment.requires_confirmation) {
-                    setMigrationAccepted(false);
-                    setMigrationConfirm({config: draft, assessment, slot: state.active_browser_slot});
+                const blockingReasons = filterBlockingMigrationReasons(assessment.reasons);
+                if (blockingReasons.includes('exit_unsupported_country')) {
+                    setError('browser.error.unsupportedExitCountry');
                     return;
+                }
+                if (assessment.requires_confirmation && blockingReasons.length > 0) {
+                    setMigrationAccepted(false);
+                    setMigrationConfirm({
+                        config: draft,
+                        assessment: {...assessment, reasons: blockingReasons},
+                        slot: state.active_browser_slot,
+                    });
+                    return;
+                }
+                if (assessment.requires_confirmation) {
+                    confirmNonBlockingLegacy = true;
                 }
             } catch (e) {
                 if (live.current) setError(String(e));
@@ -306,7 +282,11 @@ export function BrowserPanel({ onBusy }: {
                 if (live.current) setCheckingMigration(false);
             }
         }
-        await act('browser_save', {config: draft, expectedSlot: state.active_browser_slot});
+        await act('browser_save', {
+            config: draft,
+            expectedSlot: state.active_browser_slot,
+            ...(confirmNonBlockingLegacy ? {confirmMigration: true} : {}),
+        });
     }
     return <section className="system-page browser-page">
         <header className="cleanup-title browser-header">
@@ -314,7 +294,7 @@ export function BrowserPanel({ onBusy }: {
             <Button size="small" variant="secondary" disabled={!!busy} leftIcon={<Refresh size={15} aria-hidden="true" />} onClick={() => void act('browser_read')}>{t("刷新状态")}</Button>
         </header>
         {error && <p role="alert" className="system-feedback error">{t(error)}</p>}
-        {killSwitch?.triggered && (
+        {killSwitchBannerActive && killSwitch && (
             <div className="identity-recovery browser-kill-switch-banner" role="alert" data-kill-switch-banner>
                 <div>
                     <strong>{t('browser.killSwitch.bannerTitle')}</strong>
@@ -326,44 +306,15 @@ export function BrowserPanel({ onBusy }: {
                                       expected: killSwitch.expected_country || '-',
                                       observed: killSwitch.observed_country || '-',
                                   })
-                                : killSwitch.reason_code === 'exit_broadcast'
-                                    ? t('browser.killSwitch.reasonExitBroadcast', {
-                                          observed: killSwitch.observed_country || '-',
-                                      })
-                                    : killSwitch.reason_code === 'exit_non_residential'
-                                        ? t('browser.killSwitch.reasonExitNonResidential', {
-                                              observed: killSwitch.observed_country || '-',
-                                          })
-                                        : killSwitch.reason_code === 'exit_asn_drift'
-                                            ? t('browser.killSwitch.reasonExitAsnDrift', {
-                                                  expected: killSwitch.expected_country || '-',
-                                                  observed: killSwitch.observed_country || '-',
-                                              })
-                                            : killSwitch.reason_code === 'exit_datacenter'
-                                                ? t('browser.killSwitch.reasonExitDatacenter', {
-                                                      observed: killSwitch.observed_country || '-',
-                                                  })
-                                                : t('browser.killSwitch.reasonGeneric')}
+                                : t('browser.killSwitch.reasonGeneric')}
                     </p>
                     {affectedSlotNames.length > 1 && (
                         <p className="system-hint browser-kill-switch-slots" data-kill-switch-slot-alerts>
                             {t('browser.killSwitch.affectedSlots', {count: affectedSlotNames.length, slots: affectedSlotNames.join(' · ')})}
                         </p>
                     )}
-                    {canAcknowledgeKillSwitchPurity && killSwitch.observed_ip && (
-                        <p className="system-hint">
-                            {t('browser.killSwitch.observedIpHint', { ip: killSwitch.observed_ip })}
-                        </p>
-                    )}
                 </div>
                 <div className="browser-kill-switch-actions">
-                    {canAcknowledgeKillSwitchPurity && (
-                        <Button size="small" variant="secondary" data-kill-switch-ack-purity disabled={killSwitchBusy} onClick={() => void acknowledgeKillSwitchPurity()}>
-                            {killSwitch.observed_ip
-                                ? t('browser.killSwitch.ackPurityWithIp', { ip: killSwitch.observed_ip })
-                                : t('browser.killSwitch.ackPurity')}
-                        </Button>
-                    )}
                     <Button size="small" variant="secondary" data-kill-switch-dismiss disabled={killSwitchBusy} onClick={() => void dismissKillSwitch()}>
                         {t('browser.killSwitch.dismiss')}
                     </Button>
@@ -415,11 +366,11 @@ export function BrowserPanel({ onBusy }: {
                     </div>
                     <div className="env-telemetry-cell">
                         <div className="env-telemetry-head">
-                            <span className={`env-status-dot ${killSwitch?.triggered ? 'is-failed' : (killSwitch?.enabled ?? true) ? 'is-ready' : 'is-pending'}`} aria-hidden="true" />
+                            <span className={`env-status-dot ${killSwitchBannerActive ? 'is-failed' : (killSwitch?.enabled ?? true) ? 'is-ready' : 'is-pending'}`} aria-hidden="true" />
                             <span className="env-telemetry-label">{t('browser.telemetryRouteLabel')}</span>
                         </div>
                         <strong title={routeLabel}>{routeLabel}</strong>
-                        <small>{t((killSwitch?.enabled ?? true) ? 'browser.killSwitchActive' : 'browser.killSwitchPaused')}</small>
+                        <small title={t('browser.killSwitch.toggleLabel')}>{t((killSwitch?.enabled ?? true) ? 'browser.killSwitchActive' : 'browser.killSwitchPaused')}</small>
                     </div>
                     <div className="env-telemetry-cell" data-browser-verification-scope>
                         <div className="env-telemetry-head">
@@ -441,30 +392,6 @@ export function BrowserPanel({ onBusy }: {
                             <p className="identity-policy-hint">
                                 {t("browserSafety.cliProxyMismatch", { cliProxy: state.identity.cli_proxy, browserProxy: (draft?.proxy || '').trim() || t("browserSafety.proxyManaged") })}{' '}
                                 <Button variant="secondary" size="small" disabled={disabled} onClick={() => { edit('proxy', toBrowserSocks5ProxyFromCli(state?.identity?.cli_proxy)); setAdvancedOpen(true); }}>{t("browserSafety.syncCliProxy")}</Button>
-                            </p>
-                        )}
-                        {acknowledgedPurityIp && (
-                            <p className="identity-policy-hint" data-purity-ack-hint>
-                                {recoveredResidentialExit
-                                    ? t('browser.killSwitch.residentialRecovered')
-                                    : t('browser.killSwitch.purityAckActiveHint', {ip: acknowledgedPurityIp})}{' '}
-                                <Button
-                                    variant="secondary"
-                                    size="small"
-                                    data-revoke-purity-ack
-                                    disabled={disabled || state?.running}
-                                    loading={busy === 'browser_save'}
-                                    onClick={() => {
-                                        if (!state || !draft) return;
-                                        void act(
-                                            'browser_save',
-                                            { config: { ...state.config, acknowledged_purity_ip: null } },
-                                            { preserveOtherDraft: true },
-                                        );
-                                    }}
-                                >
-                                    {t('browser.killSwitch.revokePurityAck')}
-                                </Button>
                             </p>
                         )}
                         {spoofedNativeGraphicsWarning && (

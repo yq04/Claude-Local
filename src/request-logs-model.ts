@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Redacted native per-request log snapshots from `usage_request_logs_read`, locale and privacy preferences.
- * [OUTPUT]: Typed per-request telemetry contract, duration/TPS/precise-USD/timestamp formatters, TPS tier classification, compact model display labels, and privacy-safe formula-neutralized TSV/JSON exporters.
+ * [OUTPUT]: Typed per-request telemetry contract (including optional banned account flag), duration/TPS/precise-USD/timestamp formatters, TPS tier classification, compact model display labels, and privacy-safe formula-neutralized TSV/JSON exporters.
  * [POS]: Pure presentation and export helpers for the Request Logs page; zero native I/O, credentials or network access.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -23,6 +23,7 @@ export type RequestLogEntry = {
   account_email?: string | null;
   account_plan?: string | null;
   account_current: boolean;
+  account_banned?: boolean;
   model: string;
   effort: string;
   speed: string;
@@ -69,6 +70,7 @@ export type RequestLogsAccountOption = {
   email?: string | null;
   plan?: string | null;
   current: boolean;
+  banned?: boolean;
   requests: number;
 };
 

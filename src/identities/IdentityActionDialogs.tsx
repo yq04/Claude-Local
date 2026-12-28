@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Controlled state, effective slot/baseline proxy projections, and action callbacks for return-to-CLI browser, snapshot, switch/promote/recover review, deletion, browser review, rename, and subscription expiry/plan calibration dialogs.
- * [OUTPUT]: `IdentityActionDialogs` rendering all seven action modals for `IdentityPanel` with zero internal ownership of mutations.
+ * [INPUT]: Controlled state, effective slot/baseline/warming-promotion proxy projections, and action callbacks for return-to-CLI browser, snapshot, switch/promote/recover review, deletion, browser review, rename, banned-archive note dialog, and subscription expiry/plan calibration dialogs.
+ * [OUTPUT]: `IdentityActionDialogs` rendering all eight action modals for `IdentityPanel` with zero internal ownership of mutations or nested double scrollbars.
  * [POS]: Submodule of `src/identities.tsx`; preserves exact `data-*` selectors, AlertDialog focus/cancel contracts, and `fallbackFocusRef={quotaOpenerRef}` on the expiry editor.
  * [PROTOCOL]: Update this header and `src/CLAUDE.md` when adding or modifying identity action dialogs.
  */
@@ -13,7 +13,7 @@ import type {evaluateQuota} from '../identity-quota';
 import {maskDisplayName, maskEmailAddress} from '../settings-model';
 import {CANONICAL_MANUAL_PLANS, normalizePlanSlug} from '../smart-relay-model';
 import type {WarmingCard} from '../warming-model';
-import type {ExpiryEditorState, Target, TranslateFn} from './IdentityCardPrimitives';
+import type {BanEditorState, ExpiryEditorState, Target, TranslateFn} from './IdentityCardPrimitives';
 
 type EvaluatedQuota = ReturnType<typeof evaluateQuota>;
 
@@ -77,6 +77,9 @@ export interface IdentityActionDialogsProps {
   onRenameValueChange: (value: string) => void;
   onRenameClose: () => void;
   onSaveName: () => Promise<void>;
+  banEditor: BanEditorState | null;
+  setBanEditor: Dispatch<SetStateAction<BanEditorState | null>>;
+  onSaveBanEditor: () => Promise<void>;
   expiryEditor: ExpiryEditorState | null;
   setExpiryEditor: Dispatch<SetStateAction<ExpiryEditorState | null>>;
   onSaveSubscriptionExpiry: (clear?: boolean) => Promise<void>;
@@ -230,6 +233,9 @@ export function IdentityActionDialogs({
   onRenameValueChange,
   onRenameClose,
   onSaveName,
+  banEditor,
+  setBanEditor,
+  onSaveBanEditor,
   expiryEditor,
   setExpiryEditor,
   onSaveSubscriptionExpiry,
@@ -244,7 +250,7 @@ export function IdentityActionDialogs({
       ? targetEffectiveProxy !== undefined
         ? targetEffectiveProxy.trim()
         : (targetSummary?.proxy ?? '').trim()
-      : review === 'empty' && !warmingPromotion
+      : review === 'empty'
         ? (targetEffectiveProxy ?? '').trim()
         : '';
   return (
@@ -599,6 +605,11 @@ export function IdentityActionDialogs({
           ) : (
             <strong>{maskDisplayName(deletion?.name, undefined, privacyMask)}</strong>
           )}
+          {typeof deletion === 'object' && deletion && Boolean(state?.banned_accounts?.[deletion.id]) && (
+            <p className="identity-banned-delete-note" data-banned-delete-note>
+              {t('identities.ban.deletePermanentNote')}
+            </p>
+          )}
           {typeof deletion === 'object' && deletion && state?.browser.bound_ids.includes(deletion.id) && (
             <Checkbox
               label={t('同时永久删除关联浏览器资料')}
@@ -663,6 +674,93 @@ export function IdentityActionDialogs({
       >
         <Input aria-label={t('身份名称')} maxLength={64} value={renameValue} onChange={e => onRenameValueChange(e.target.value)} />
         {error && <p role="alert">{t(error)}</p>}
+      </AppDialog>
+
+      <AppDialog
+        open={banEditor !== null}
+        onOpenChange={open => {
+          if (!open && !busy) setBanEditor(null);
+        }}
+        width={480}
+        className="identity-ban-dialog"
+        title={t(banEditor?.mode === 'edit_note' ? 'identities.ban.editDialogTitle' : 'identities.ban.dialogTitle')}
+        description={t(banEditor?.mode === 'edit_note' ? 'identities.ban.editDialogDesc' : 'identities.ban.dialogExplain')}
+        footer={
+          <>
+            <Button variant="secondary" data-dialog-cancel disabled={busy} onClick={() => setBanEditor(null)}>
+              {t('取消')}
+            </Button>
+            <Button
+              variant="secondary"
+              data-ban-confirm-submit
+              loading={busy}
+              disabled={busy || !banEditor}
+              onClick={() => void onSaveBanEditor()}
+            >
+              {t(banEditor?.mode === 'edit_note' ? 'identities.ban.saveNoteBtn' : 'identities.ban.confirmMoveBtn')}
+            </Button>
+          </>
+        }
+      >
+        {banEditor && (
+          <div className="identity-ban-editor" data-ban-dialog-mode={banEditor.mode}>
+            <div className="identity-ban-target">
+              <strong>{maskDisplayName(banEditor.name, banEditor.email, privacyMask)}</strong>
+              {banEditor.email && <span>{maskEmailAddress(banEditor.email, privacyMask)}</span>}
+            </div>
+            <div className="identity-ban-field">
+              <label htmlFor="identity-ban-note">{t('identities.ban.noteLabel')}</label>
+              <div className="identity-wakeup-presets identity-ban-presets" role="group" aria-label={t('identities.ban.noteLabel')}>
+                {(['identities.ban.presetAppealing', 'identities.ban.presetRegionPolicy', 'identities.ban.presetAuthRevoked'] as const).map(presetKey => {
+                  const presetText = t(presetKey);
+                  const isActive = banEditor.note.trim() === presetText;
+                  return (
+                    <button
+                      key={presetKey}
+                      type="button"
+                      className={`wakeup-preset-chip${isActive ? ' active' : ''}`}
+                      data-ban-preset={presetKey}
+                      onClick={() =>
+                        setBanEditor(prev => (prev ? {...prev, note: isActive ? '' : presetText, error: ''} : prev))
+                      }
+                    >
+                      {presetText}
+                    </button>
+                  );
+                })}
+                {banEditor.note.trim().length > 0 && (
+                  <button
+                    type="button"
+                    className="wakeup-preset-chip"
+                    data-ban-clear-note
+                    onClick={() => setBanEditor(prev => (prev ? {...prev, note: '', error: ''} : prev))}
+                  >
+                    {t('identities.ban.clearNoteBtn')}
+                  </button>
+                )}
+              </div>
+              <Input
+                id="identity-ban-note"
+                data-ban-note-input
+                maxLength={160}
+                placeholder={t('identities.ban.notePlaceholder')}
+                value={banEditor.note}
+                onChange={e => setBanEditor(prev => (prev ? {...prev, note: e.target.value, error: ''} : prev))}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !busy) {
+                    e.preventDefault();
+                    void onSaveBanEditor();
+                  }
+                }}
+              />
+            </div>
+            {banEditor.error && (
+              <p role="alert" className="cleanup-feedback error">
+                {t(banEditor.error)}
+              </p>
+            )}
+          </div>
+        )}
       </AppDialog>
 
       <AppDialog

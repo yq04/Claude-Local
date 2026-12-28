@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Mihomo TCP/本地端口、槽位策略组与可选备注和双跳选项。
- * [OUTPUT]: 单一真源 Claude/KYC/反欺诈域名（含 `DESKTOP_SUPPORT_DOMAINS`）、官方 AS399358 CIDR 与 NO_PROXY 保护清单（桌面/移动/CLI 审计与 AI 提示词共用）、桌面防泄露模板及 2–12 槽位的只读监听、规则与双跳合并 YAML，以及端口/策略组校验结果。
+ * [OUTPUT]: 单一真源 Claude/KYC/反欺诈与 MCP（`modelcontextprotocol.io`）域名（含 `DESKTOP_SUPPORT_DOMAINS`）、官方 AS399358 IPv4/IPv6 CIDR（`ANTHROPIC_OFFICIAL_IPV4_CIDRS` / `ANTHROPIC_OFFICIAL_IPV6_CIDRS`）与 NO_PROXY 保护清单（桌面/移动/CLI 审计与 AI 提示词共用）、含 Windows NCSI/NTP `fake-ip-filter` 的桌面防泄露模板及 2–12 槽位的只读监听、规则与双跳合并 YAML，以及端口/策略组校验结果。
  * [POS]: 网络配置与风控页共享的纯模板与规则单一真源模块，不读取配置或写入系统。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -83,8 +83,10 @@ export const ANTHROPIC_SERVICE_DOMAINS = [
   'hexagon-cdn.com',
   'hexagon-analytics.com',
   'sentry.io',
+  'sentry.dev',
   'segment.io',
   'intercom.io',
+  'intercom.com',
   'intercomcdn.com',
   'intercomassets.com',
   'intercom-messenger.com',
@@ -95,6 +97,7 @@ export const ANTHROPIC_SERVICE_DOMAINS = [
   'featuregates.org',
   'prodregistryv2.org',
   'beyondwickedmapping.org',
+  'modelcontextprotocol.io',
 ] as const;
 
 export const DESKTOP_SUPPORT_DOMAINS = [
@@ -130,6 +133,12 @@ export const ANTHROPIC_OFFICIAL_IPV4_CIDRS = [
   '160.79.104.0/21',
   '153.61.208.0/20',
   '153.61.224.0/22',
+] as const;
+
+// Official Anthropic-owned IPv6 inbound block (AS399358).
+// Kept commented in default `ipv6: false` templates as an optional dual-stack fallback reference.
+export const ANTHROPIC_OFFICIAL_IPV6_CIDRS = [
+  '2607:6bc0::/48',
 ] as const;
 
 export function buildMihomoStrictRouteSnippet(): string {
@@ -193,6 +202,11 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '    - "*.local"',
       '    - "*.home.arpa"',
       '    - "localhost"',
+      '    - "+.msftconnecttest.com"',
+      '    - "+.msftncsi.com"',
+      '    - "time.windows.com"',
+      '    - "time.apple.com"',
+      '    - "ntp.*.com"',
       '  nameserver:',
       '    - "https://1.1.1.1/dns-query#<你的静态家宽节点名称>"',
       '    - "https://8.8.8.8/dns-query#<你的静态家宽节点名称>"',
@@ -231,6 +245,8 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       ...ANTHROPIC_SERVICE_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
       ...ANTHROPIC_PUSH_EXACT_DOMAINS.map(domain => `  - DOMAIN,${domain},<你的静态家宽节点名称>`),
       ...ANTHROPIC_OFFICIAL_IPV4_CIDRS.map(cidr => `  - IP-CIDR,${cidr},<你的静态家宽节点名称>,no-resolve`),
+      '  # （当前默认 ipv6: false 禁双栈旁路；若未来启用双栈，可取消下方 Anthropic 官方 IPv6 入站段兜底注释）',
+      ...ANTHROPIC_OFFICIAL_IPV6_CIDRS.map(cidr => `  # - IP-CIDR6,${cidr},<你的静态家宽节点名称>,no-resolve`),
       '  # 4. Claude Code 协同调用 Codex / OpenAI 时的同源出口防割裂',
       ...DESKTOP_SUPPORT_DOMAINS.map(domain => `  - DOMAIN-SUFFIX,${domain},<你的静态家宽节点名称>`),
     ].join('\n'),

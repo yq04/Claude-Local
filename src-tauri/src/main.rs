@@ -1,5 +1,5 @@
 // [INPUT]: macOS/Linux/Windows 平台边界、Tauri 生命周期、发布构建 custom-protocol 与清理、CLI 安装管理、浏览器、地区、系统及系统修改记录/恢复命令、固定网络资源导航与风控 DNS/跨域名只读核验、独立界面语言与本地 Token 统计命令；独立本地版不加载上游更新或重启插件，浏览器仅显式启动。
-// [OUTPUT]: Claude-Local 独立窗口及尺寸记忆、有界 Tokio 运行时与 Windows 托盘隐藏 WebView2 深睡（不可见/低内存目标/空闲 TrySuspend/修剪工作集，恢复时 Resume+正常内存目标）、托盘、SQLite 身份暂存/一键无残留恢复与轻量实时会话查询（identities_live_sessions）、交接检查点查询/关闭（identities_latest_handoff / identities_dismiss_handoff）、原生 SmartRelay 接力配置/包装器与子代理模板部署/一键接力终端拉起与多路子代理隔离槽位命令、浏览器养号与出口一致性探针/只读运行状态/断流急停守护与冻结CLI归属返回、有界在线额度、脱敏 Token 聚合、文件残留清理、CLI 管理、系统恢复与风控核验；--quota-core 与 --orchestrate 在 GUI 初始化前处理纯 JSON 协议。
+// [OUTPUT]: Claude-Local 独立窗口及尺寸记忆、有界 Tokio 运行时与 Windows 托盘隐藏 WebView2 深睡（不可见/低内存目标/空闲 TrySuspend/修剪工作集，恢复时 Resume+正常内存目标）、托盘、SQLite 身份暂存/一键无残留恢复、封禁归档管理（identities_set_banned）与轻量实时会话查询（identities_live_sessions）、交接检查点查询/关闭（identities_latest_handoff / identities_dismiss_handoff）、原生 SmartRelay 接力配置/包装器与子代理模板部署/一键接力终端拉起与多路子代理隔离槽位命令、浏览器养号与出口一致性探针/只读运行状态/断流急停守护与冻结CLI归属返回、有界在线额度、脱敏 Token 聚合、文件残留清理、CLI 管理、系统恢复与风控核验；--quota-core 与 --orchestrate 在 GUI 初始化前处理纯 JSON 协议。
 // [POS]: 应用编排层；setup注册唯一进程级唤醒owner、主窗状态恢复、monitor偏好恢复（create:false 按需创建、关闭即销毁）与伴生浏览器断流急停监控，实际Exit停止；主窗 CloseRequested 深睡隐藏托盘，monitor CloseRequested 直接销毁。不读取翻译设置或API密钥。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -332,6 +332,7 @@ fn main() {
             identities::identities_switch,
             identities::identities_rename,
             identities::identities_delete,
+            identities::identities_set_banned,
             claude_cli::claude_cli_read,
             claude_cli::claude_cli_check,
             claude_cli::claude_cli_manage,

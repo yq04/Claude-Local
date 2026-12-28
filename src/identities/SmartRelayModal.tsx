@@ -21,6 +21,7 @@ import {
   collectBrowserProxyLockCandidates,
   computeResetCardExpiryUrgency,
   findSameExitClusterWarning,
+  findSharedRelayExitPair,
   flushNativeSmartRelaySync,
   formatCompactProxyEndpoint,
   formatLaunchDirChip,
@@ -95,6 +96,12 @@ export interface SmartRelayModalProps {
   ) => Promise<void>;
   onSwitchCandidate: (row: Identity) => void;
   onOpenSnapshot: () => void;
+  onRequestBanAccount?: (
+    id: string,
+    name: string,
+    email: string | null,
+    reason: 'manual' | 'auth_failure',
+  ) => void;
   t: TranslateFn;
 }
 
@@ -130,6 +137,7 @@ export function SmartRelayModal({
   onVerifyReset,
   onSwitchCandidate,
   onOpenSnapshot,
+  onRequestBanAccount,
   t,
 }: SmartRelayModalProps) {
   const [cliWrappersBusy, setCliWrappersBusy] = useState(false);
@@ -267,6 +275,7 @@ export function SmartRelayModal({
     relayEval.candidates.map(c => c.id),
     smartRelay.slotProxies,
     state?.slot_browser_proxies,
+    state?.banned_accounts,
   );
 
   function lockProxiesFromBrowser(): void {
@@ -719,6 +728,11 @@ export function SmartRelayModal({
                     !acc.inCooldown &&
                     smartRelay.noReturnAccountId === acc.id &&
                     smartRelay.noReturnUntilSec > nowSec;
+                  const isAuthQuarantined =
+                    !acc.isCurrent &&
+                    acc.id !== 'current' &&
+                    (acc.reasonKey === 'relay.reason.authExpired' ||
+                      (acc.inCooldown && latestHandoff?.handoffReason === 'auth_failure_quarantined'));
                   return (
                     <div
                       className={`identity-relay-account-row${isExcluded ? ' is-excluded' : ''}${acc.isCurrent ? ' is-current' : ''}`}
@@ -806,6 +820,21 @@ export function SmartRelayModal({
                               onClick={() => clearAccountCooldown(acc.id, true)}
                             >
                               {t('relay.clearNoReturn')}
+                            </button>
+                          )}
+                          {isAuthQuarantined && onRequestBanAccount && (
+                            <button
+                              type="button"
+                              className="identity-relay-set-preferred identity-relay-ban-btn"
+                              data-relay-ban-account={acc.id}
+                              disabled={blocked}
+                              onClick={() => {
+                                flushPendingSlotProxies();
+                                onOpenChange(false);
+                                onRequestBanAccount(acc.id, acc.name, acc.email, 'auth_failure');
+                              }}
+                            >
+                              {t('identities.ban.moveShortBtn')}
                             </button>
                           )}
                           <button
@@ -1220,6 +1249,7 @@ export function SmartRelayModal({
                     const reasonKeyMap: Record<string, string> = {
                       threshold_reached: 'relay.handoffReason.threshold_reached',
                       rate_limited: 'relay.handoffReason.rate_limited',
+                      auth_failure_quarantined: 'relay.handoffReason.auth_failure_quarantined',
                       preferred_recovered: 'relay.handoffReason.preferred_recovered',
                       awaiting_manual_reset: 'relay.handoffReason.awaiting_manual_reset',
                       external_worker_timeout: 'relay.handoffReason.external_worker_timeout',
@@ -1341,14 +1371,32 @@ export function SmartRelayModal({
                   <p className="identity-relay-form-desc">
                     {t(smartRelay.relayHandoffMode === 'fork_resume' ? 'relay.handoffModeForkDesc' : 'relay.handoffModeCleanDesc')}
                   </p>
-                  {smartRelay.relayHandoffMode === 'fork_resume' && (
-                    <div className="identity-unsaved-pool-hint identity-relay-handoff-warn" role="alert" data-relay-handoff-warning>
-                      <span>
-                        <strong>{t('relay.handoffForkWarnTitle')}</strong>
-                        <span>{t('relay.handoffForkWarnDesc')}</span>
-                      </span>
-                    </div>
-                  )}
+                  {smartRelay.relayHandoffMode === 'fork_resume' && (() => {
+                    const sharedExit = findSharedRelayExitPair(
+                      relayEval.candidates,
+                      smartRelay.slotProxies,
+                      cliDefaultProxy,
+                      state?.banned_accounts,
+                    );
+                    return (
+                      <div
+                        className="identity-unsaved-pool-hint identity-relay-handoff-warn"
+                        role="alert"
+                        data-relay-handoff-warning
+                        data-relay-fork-shared-exit={sharedExit?.endpoint}
+                      >
+                        <span>
+                          <strong>{t('relay.handoffForkWarnTitle')}</strong>
+                          <span>
+                            {t('relay.handoffForkWarnDesc')}
+                            {sharedExit
+                              ? ` ${t('relay.handoffForkSharedExitBlocked', {count: sharedExit.count, endpoint: sharedExit.endpoint})}`
+                              : ''}
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 

@@ -1705,6 +1705,9 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
     if remove_safe_entry(&root.join(".claude/statsig")) {
         report.caches_removed += 1;
     }
+    if remove_safe_entry(&root.join(".claude/remote-settings.json")) {
+        report.caches_removed += 1;
+    }
 
     // 切号时无条件清理所有 `.claude/telemetry/1p_failed_events.*.json` 未发送遥测批次（与 slots.rs 对齐），
     // 彻底阻断 `claude.exe` 启动时 `retryPreviousBatches()` 携带旧设备/旧会话批次引发跨号关联。

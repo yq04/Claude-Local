@@ -1,5 +1,5 @@
 // [INPUT]: 受管伴侣浏览器全部运行中资料目录（legacy/profile 与 contexts/*/profile）、各槽位独立 config.json 有效代理/预期国家、本机 TUN/DNS 快照及用户解警/开关动作。
-// [OUTPUT]: per-slot 独立追踪、磁盘 `exit-baseline.json` 持久化水合与探活的伴侣浏览器分级熔断守护（消除跨槽位 120s 降级、消除第 0 秒/初始 !tun_active 盲窗并遍历所有待复核 TUN 槽位、首次基线 IP 与运行中 IP 跳变统一执行多源纯净度与基线 ASN 复核 `classify_kill_switch_exit_violation_with_ack`，支持单槽位 IP 精准放行 `acknowledged_purity_ip` 与 `browser_kill_switch_acknowledge_purity` 以允许用户对非受限区指定 IP 确认继续使用并同步更新基线，同时保持 TUN 掉线/受限区/跨国/未确认新 IP/ASN 漂移强熔断且显式代理纯净度告警仅关闭违规槽位不连坐其他健康槽位）；触发时按 `SlotGate(字典序) < Browser::gate` 关闭目标/受管资料并在 `WM_CLOSE` 超时后升级至 5 重校验 `terminate_browser_profile_tree` 强杀兜底、禁止未确认退出前清除残留且维持 `triggered=true` 与 `failed_slots` 并在 `failed_slots` 非空时严格保持 3s 重杀；告警态重开经 `ensure_launch_route_healthy_when_triggered` 无条件核验 TUN 与真实出口健康（对齐 `evaluate_dismiss_probe_with_ack` 含多源纯净度与 `expected_country`），健康探针绑定 `clear_alert()` 与 `browser_kill_switch_dismiss` 及全启动入口 `notify_browser_activity()`。
+// [OUTPUT]: per-slot 独立追踪、磁盘 `exit-baseline.json` 只读诊断基线水合与探活的伴侣浏览器致命泄露熔断守护（仅对 `tun_dropped` TUN 掉线直连与 `country_drift` 受限国家/跨国漂移触发强熔断，彻底移除非家宽/广播/机房/ASN 漂移强熔断，纯净度与 ASN 仅保留为环境观测核验只读诊断；消除跨槽位 120s 降级与第 0 秒/初始 !tun_active 盲窗并遍历所有待复核 TUN 槽位）；触发时按 `SlotGate(字典序) < Browser::gate` 关闭受管资料并在 `WM_CLOSE` 超时后升级至 5 重校验 `terminate_browser_profile_tree` 强杀兜底、维持 `failed_slots` 并在非空时严格保持 3s 重杀；告警态重开经 `ensure_launch_route_healthy_when_triggered` 核验 TUN 与非受限目标国家出口健康，`browser_kill_switch_acknowledge_purity` 保持兼容签名用于无痛清除非致命残留告警；全启动入口接入 `notify_browser_activity()`。
 // [POS]: 伴侣浏览器运行期强熔断守护；无受管浏览器运行时 60s 空闲退避并由活动信号即时唤醒，绝不触碰 claude.exe 或系统其他 Chrome。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ pub struct SlotKillSwitchAlert {
 pub struct KillSwitchState {
     pub enabled: bool,
     pub triggered: bool,
-    pub reason_code: Option<String>, // "tun_dropped" | "country_drift" | "exit_datacenter" | "exit_broadcast" | "exit_non_residential" | "exit_asn_drift"
+    pub reason_code: Option<String>, // "tun_dropped" | "country_drift"
     pub expected_country: Option<String>,
     pub observed_country: Option<String>,
     pub triggered_at: Option<u64>,
@@ -387,29 +387,6 @@ pub(crate) fn evaluate_triggered_launch_route(
         config.acknowledged_purity_ip.as_deref(),
     ) {
         if let Some(exit) = exit_probe {
-            let purity_ack = !crate::regions::is_unsupported_exit_country(&exit.country)
-                && super::config::ip_matches_acknowledged(
-                    config.acknowledged_purity_ip.as_deref(),
-                    &exit.ip,
-                );
-            if !purity_ack {
-                if let Some(reason) = super::network::exit_purity_risk_reason(exit) {
-                    return Err(match reason {
-                        "broadcast" => {
-                            "断线保护处于告警状态，当前出口仍为商业租赁/广播段 IP，已阻止启动。"
-                                .into()
-                        }
-                        "non_residential" | "dirty_subnet" | "rir_geo_mismatch" => {
-                            "断线保护处于告警状态，当前出口未通过多源家宽纯净度核验，已阻止启动。"
-                                .into()
-                        }
-                        _ => {
-                            "断线保护处于告警状态，当前出口仍为机房/数据中心网络，已阻止启动。"
-                                .into()
-                        }
-                    });
-                }
-            }
             let obs = exit.country.trim();
             if crate::regions::is_unsupported_exit_country(obs) {
                 return Err("browser.error.unsupportedExitCountry".into());
@@ -487,29 +464,17 @@ pub(crate) fn ensure_launch_route_healthy_when_triggered(
         .and_then(|alert| alert.expected_country.clone())
         .or_else(|| slot_expected_country(root.as_deref(), slot, config, machine));
     let probe_proxy = config.proxy.trim().to_string();
-    let mut effective_config = config.clone();
-    if global.as_ref().is_some_and(|alert| !is_acknowledgeable_exit_reason(&alert.reason_code)) {
-        effective_config.acknowledged_purity_ip = None;
-    }
     let exit_probe = super::config::block_on_exit_probe(async move {
         super::network::probe_fresh(&probe_proxy).await
     })
     .and_then(Result::ok);
     evaluate_triggered_launch_route(
         has_residual_failed,
-        &effective_config,
+        config,
         tun_active,
         exit_probe.as_ref(),
         expected_country.as_deref(),
     )?;
-    if let (Some(root), Some(slot), Some(exit)) = (root.as_deref(), slot, exit_probe.as_ref()) {
-        let scope = super::workspaces::slot_path(root, slot)?;
-        let baseline = super::workspaces::load_slot_exit_baseline(root, &scope);
-        if scoped.iter().chain(global.iter().filter(|a| a.probe_slot.as_deref() == Some(slot)))
-            .any(|alert| !asn_recovery_is_verified(Some(alert), exit, baseline.as_ref())) {
-            return Err("断线保护处于告警状态，当前出口 ASN 尚未通过复核。".into());
-        }
-    }
     super::config::preflight_browser_launch_policy(config, machine, true)
 }
 
@@ -802,36 +767,11 @@ pub fn classify_kill_switch_exit_violation(
 }
 
 pub fn classify_kill_switch_exit_violation_with_ack(
-    exit: &super::network::Exit,
-    baseline: Option<&super::network::ExitBaseline>,
-    acknowledged_purity_ip: Option<&str>,
+    _exit: &super::network::Exit,
+    _baseline: Option<&super::network::ExitBaseline>,
+    _acknowledged_purity_ip: Option<&str>,
 ) -> Option<&'static str> {
-    let purity_acknowledged = !crate::regions::is_unsupported_exit_country(&exit.country)
-        && super::config::ip_matches_acknowledged(acknowledged_purity_ip, &exit.ip);
-    if !purity_acknowledged {
-        if exit.is_broadcast == Some(true) {
-            return Some("exit_broadcast");
-        }
-        if exit.is_residential == Some(false)
-            || exit.subnet_proxy_count.is_some_and(|n| n > 0)
-            || super::network::has_rir_geo_conflict(&exit.country, exit.rir.as_deref())
-        {
-            return Some("exit_non_residential");
-        }
-        if super::network::is_hard_datacenter_exit(exit) {
-            return Some("exit_datacenter");
-        }
-    }
-    if let Some(base) = baseline {
-        let base_asn = super::network::parse_asn_number(base.asn.as_deref());
-        let obs_asn = super::network::parse_asn_number(exit.asn.as_deref())
-            .or_else(|| super::network::parse_asn_number(Some(&exit.isp)));
-        if let (Some(b), Some(o)) = (base_asn, obs_asn) {
-            if b != o {
-                return Some("exit_asn_drift");
-            }
-        }
-    }
+    // 纯净度、家宽/机房、广播段与 ASN 仅作为只读风控诊断，绝不触发断路器强熔断。
     None
 }
 
@@ -1292,31 +1232,12 @@ async fn execute_trigger(
     observed_country: Option<String>,
     origin_slot: Option<String>,
 ) {
-    execute_trigger_with_target(
-        app, tracker, next_interval, reason_code, expected_country, observed_country,
-        None, origin_slot, None,
-    ).await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_trigger_with_target(
-    app: &tauri::AppHandle,
-    tracker: &mut MonitorTracker,
-    next_interval: &mut Duration,
-    reason_code: &str,
-    expected_country: Option<String>,
-    observed_country: Option<String>,
-    target_slot: Option<String>,
-    origin_slot: Option<String>,
-    observed_ip: Option<String>,
-) {
     let trig_app = app.clone();
-    let slot_for_tracker = target_slot.clone();
     let alert = SlotKillSwitchAlert {
         reason_code: reason_code.into(),
         expected_country,
         observed_country,
-        observed_ip,
+        observed_ip: None,
         triggered_at: now().max(1),
         closed_slots: Vec::new(),
         failed_slots: Vec::new(),
@@ -1325,18 +1246,12 @@ async fn execute_trigger_with_target(
         probe_slot: origin_slot,
     };
     let all_closed = tauri::async_runtime::spawn_blocking(move || {
-        trigger_kill_switch_with_target(&trig_app, target_slot, alert)
+        trigger_kill_switch_with_target(&trig_app, None, alert)
     })
     .await
     .unwrap_or(false);
     if all_closed {
-        if let Some(slot) = slot_for_tracker {
-            tracker.slot_states.remove(&slot);
-            tracker.slot_drift_streaks.remove(&slot);
-            tracker.slot_baseline_ips.remove(&slot);
-        } else {
-            tracker.reset();
-        }
+        tracker.reset();
     } else {
         *next_interval = Duration::from_secs(3);
     }
@@ -1769,7 +1684,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                     }
                 }
 
-                // 首次基线 IP 与运行中 IP 跳变统一执行 `network::is_hosting_exit` 与国家复核；未核验通过前绝不置 `baseline_ip_verified = true`。
+                // 首次基线 IP 与运行中 IP 跳变仅复核受限地区与预期国家一致性，不再按纯净度/机房/ASN 触发强熔断。
                 if !ip_verify_slots.is_empty() {
                     let mut hosting_cache: std::collections::BTreeMap<
                         String,
@@ -1781,8 +1696,6 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                         }
                     }
                     let mut immediate_country_drift: Option<(Option<String>, String, String)> = None;
-                    let mut suspect_purity_slots: Vec<(String, Option<String>, String, &'static str)> =
-                        Vec::new();
                     let mut suspect_country_slots: Vec<(String, String, String)> = Vec::new();
                     let mut persist_baselines: Vec<(String, super::network::ExitBaseline)> =
                         Vec::new();
@@ -1810,18 +1723,13 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                     }
                                 }
                                 let baseline = tracker.slot_baseline(slot);
-                                if let Some(reason) = classify_kill_switch_exit_violation_with_ack(
+                                if classify_kill_switch_exit_violation_with_ack(
                                     exit,
                                     baseline.as_ref(),
                                     ack_ip.as_deref(),
-                                ) {
-                                    suspect_purity_slots.push((
-                                        slot.clone(),
-                                        exp.clone(),
-                                        observed_ip.clone(),
-                                        reason,
-                                    ));
-                                } else {
+                                )
+                                .is_none()
+                                {
                                     tracker.accept_slot_exit_verified(slot, exit);
                                     if !slot_baselines.contains_key(slot) {
                                         let new_base =
@@ -1871,7 +1779,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                         continue;
                     }
 
-                    if !suspect_country_slots.is_empty() || !suspect_purity_slots.is_empty() {
+                    if !suspect_country_slots.is_empty() {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         let re_app = app.clone();
                         let Some((still_enabled, routes2)) =
@@ -1931,16 +1839,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                     confirmed_country = Some((expected_cc.clone(), obs2, slot_name.clone()));
                                     break;
                                 }
-                                let baseline = tracker.slot_baseline(slot_name);
-                                if classify_kill_switch_exit_violation_with_ack(
-                                    exit2,
-                                    baseline.as_ref(),
-                                    route2.acknowledged_purity_ip.as_deref(),
-                                )
-                                .is_none()
-                                {
-                                    tracker.accept_slot_exit_verified(slot_name, exit2);
-                                }
+                                tracker.accept_slot_exit_verified(slot_name, exit2);
                             }
                         }
                         if let Some((exp, obs, slot)) = confirmed_country {
@@ -1955,47 +1854,6 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                             )
                             .await;
                             continue;
-                        }
-
-                        for (slot_name, exp, _new_ip, _initial_reason) in &suspect_purity_slots {
-                            let Some(route2) = routes2.iter().find(|r| &r.slot == slot_name) else {
-                                continue;
-                            };
-                            let key = route2.effective_proxy.trim().to_string();
-                            if !rehosting_cache.contains_key(&key) {
-                                rehosting_cache.insert(key.clone(), super::network::probe_fresh(&key).await);
-                            }
-                            let Some(Ok(exit2)) = rehosting_cache.get(&key) else {
-                                continue;
-                            };
-                            let expected = route2.expected_country.as_ref().or(exp.as_ref());
-                            let observed = exit2.country.trim();
-                            if crate::regions::is_unsupported_exit_country(observed)
-                                || expected.is_some_and(|cc| !observed.is_empty() && !observed.eq_ignore_ascii_case(cc))
-                            {
-                                execute_trigger(
-                                    &app, &mut tracker, &mut next_interval, "country_drift",
-                                    expected.cloned(), Some(observed.to_string()), Some(slot_name.clone()),
-                                ).await;
-                                break;
-                            }
-                            let baseline = tracker.slot_baseline(slot_name);
-                            if let Some(reason) = classify_kill_switch_exit_violation_with_ack(
-                                exit2, baseline.as_ref(), route2.acknowledged_purity_ip.as_deref(),
-                            ) {
-                                let scoped_slot = (!route2.effective_proxy.trim().is_empty()).then(|| slot_name.clone());
-                                let global = scoped_slot.is_none();
-                                execute_trigger_with_target(
-                                    &app, &mut tracker, &mut next_interval, reason,
-                                    expected.cloned(), Some(exit2.country.clone()), scoped_slot,
-                                    Some(slot_name.clone()), Some(exit2.ip.trim().to_string()),
-                                ).await;
-                                if global {
-                                    break;
-                                }
-                            } else {
-                                tracker.accept_slot_exit_verified(slot_name, exit2);
-                            }
                         }
                     }
                 }
@@ -2034,7 +1892,7 @@ pub(crate) fn evaluate_dismiss_probe_with_ack(
     tun_required_and_down: bool,
     exit_probe: Option<&super::network::Exit>,
     expected_country: Option<&str>,
-    acknowledged_purity_ip: Option<&str>,
+    _acknowledged_purity_ip: Option<&str>,
 ) -> bool {
     if has_residual_failed_profiles || tun_required_and_down {
         return false;
@@ -2051,33 +1909,13 @@ pub(crate) fn evaluate_dismiss_probe_with_ack(
             return false;
         }
     }
-    if super::network::is_hosting_exit(exit)
-        && !super::config::ip_matches_acknowledged(acknowledged_purity_ip, &exit.ip)
-    {
-        return false;
-    }
     true
-}
-
-fn asn_recovery_is_verified(
-    alert: Option<&SlotKillSwitchAlert>,
-    exit: &super::network::Exit,
-    baseline: Option<&super::network::ExitBaseline>,
-) -> bool {
-    if !alert.is_some_and(|a| a.reason_code == "exit_asn_drift") {
-        return true;
-    }
-    let previous = baseline.and_then(|b| super::network::parse_asn_number(b.asn.as_deref()));
-    let actual = super::network::parse_asn_number(exit.asn.as_deref())
-        .or_else(|| super::network::parse_asn_number(Some(&exit.isp)));
-    previous.is_some() && previous == actual
 }
 
 #[derive(PartialEq, Eq)]
 struct RecoveryRoute {
     slot: String,
     route: RunningSlotRoute,
-    baseline: Option<super::network::ExitBaseline>,
 }
 
 fn recovery_route(
@@ -2108,7 +1946,6 @@ fn recovery_route(
     Ok(RecoveryRoute {
         slot: slot.to_string(),
         route,
-        baseline: super::workspaces::load_slot_exit_baseline(&root, &scope),
     })
 }
 
@@ -2156,17 +1993,17 @@ fn recovery_still_current(
 }
 
 fn recovery_exit_is_healthy(
-    alert: &SlotKillSwitchAlert,
+    _alert: &SlotKillSwitchAlert,
     route: &RecoveryRoute,
     exit: Option<&super::network::Exit>,
 ) -> bool {
-    let ack = if is_acknowledgeable_exit_reason(&alert.reason_code) {
-        route.route.acknowledged_purity_ip.as_deref()
-    } else {
-        None
-    };
-    evaluate_dismiss_probe_with_ack(false, false, exit, route.route.expected_country.as_deref(), ack)
-        && exit.is_some_and(|exit| asn_recovery_is_verified(Some(alert), exit, route.baseline.as_ref()))
+    evaluate_dismiss_probe_with_ack(
+        false,
+        false,
+        exit,
+        route.route.expected_country.as_deref(),
+        route.route.acknowledged_purity_ip.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -2204,90 +2041,55 @@ pub async fn browser_kill_switch_dismiss(
     browser_kill_switch_state(app)
 }
 
+fn clear_non_fatal_alerts(ks: &mut KillSwitchState, target_slot: Option<&str>) -> bool {
+    let mut changed = false;
+    if let Some(slot) = target_slot.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rev) = ks
+            .slot_alerts
+            .get(slot)
+            .filter(|a| !a.closing && is_acknowledgeable_exit_reason(&a.reason_code))
+            .map(|a| a.revision)
+        {
+            changed |= ks.remove_alert(Some(slot), rev);
+        }
+        return changed;
+    }
+    let non_fatal_slots: Vec<(String, u64)> = ks
+        .slot_alerts
+        .iter()
+        .filter(|(_, a)| !a.closing && is_acknowledgeable_exit_reason(&a.reason_code))
+        .map(|(s, a)| (s.clone(), a.revision))
+        .collect();
+    for (slot, rev) in non_fatal_slots {
+        changed |= ks.remove_alert(Some(&slot), rev);
+    }
+    if let Some(rev) = ks
+        .global_alert
+        .as_ref()
+        .filter(|a| !a.closing && is_acknowledgeable_exit_reason(&a.reason_code))
+        .map(|a| a.revision)
+    {
+        changed |= ks.remove_alert(None, rev);
+    }
+    changed
+}
+
 #[tauri::command]
 pub async fn browser_kill_switch_acknowledge_purity(
     app: tauri::AppHandle,
     target_slot: Option<String>,
     observed_ip: Option<String>,
 ) -> Result<KillSwitchState, String> {
-    let Some((Some(slot), alert)) = recovery_alert(&app, target_slot) else {
-        return Err("仅显式代理槽位的出口纯净度或 ASN 告警支持放行。".into());
-    };
-    if !is_acknowledgeable_exit_reason(&alert.reason_code) {
-        return Err("当前告警不可放行。".into());
-    }
-    if let Some(ip) = observed_ip.as_deref() {
-        if !alert.observed_ip.as_deref().is_some_and(|expected| super::config::ip_matches_acknowledged(Some(expected), ip)) {
-            return Err("告警 IP 已变化，请刷新后重试。".into());
+    let _ = observed_ip;
+    let state = app.state::<super::Browser>();
+    let snapshot = {
+        let mut ks = state.kill_switch.lock().unwrap();
+        if clear_non_fatal_alerts(&mut ks, target_slot.as_deref()) {
+            publish_alert_state(&app, &ks);
         }
-    }
-    let check_app = app.clone();
-    let check_alert = alert.clone();
-    let check_slot = slot.clone();
-    let route = tauri::async_runtime::spawn_blocking(move || {
-        recovery_route(&check_app, &check_slot, &check_alert)
-    }).await.map_err(|_| "放行操作中断，请重试。".to_string())??;
-    if !route.route.explicit_proxy {
-        return Err("当前槽位未配置显式代理。".into());
-    }
-    let exit = probe_recovery_route(&route).await?;
-    if !evaluate_dismiss_probe_with_ack(
-        false, false, Some(&exit), route.route.expected_country.as_deref(), Some(&exit.ip),
-    ) {
-        return Err("当前出口地区与槽位预期不一致或不受支持。".into());
-    }
-    if alert.observed_country.as_deref().is_some_and(|country| !country.eq_ignore_ascii_case(exit.country.trim())) {
-        return Err("当前出口国家与触发告警时不一致，不可放行。".into());
-    }
-    if !super::config::ip_matches_acknowledged(alert.observed_ip.as_deref(), &exit.ip) {
-        return Err("当前出口 IP 与触发告警的 IP 不一致，请重新核验。".into());
-    }
-
-    let save_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || super::with_identity_write(&save_app, || {
-        let state = save_app.state::<super::Browser>();
-        state.with_slot_then_gate(
-            || Ok(slot.clone()),
-            |locked_slot| {
-                recovery_still_current(&save_app, Some(locked_slot), &alert, &route)?;
-                let root = super::root(&save_app)?;
-                let scope = super::workspaces::slot_path(&root, locked_slot)?;
-                let previous = super::config::load(&scope)?;
-                let mut cfg = previous.clone();
-                let base = super::network::ExitBaseline::from_exit(&exit, now().max(1));
-                let ack_ip = if super::network::exit_purity_risk_reason(&exit).is_some()
-                    || super::network::is_hosting_exit(&exit)
-                {
-                    super::config::normalize_acknowledged_purity_ip(Some(&exit.ip))?
-                } else {
-                    None
-                };
-                cfg.acknowledged_purity_ip = ack_ip;
-                {
-                    let mut ks = state.kill_switch.lock().unwrap();
-                    if !ks.alert(Some(locked_slot)).is_some_and(|a| a.revision == alert.revision && !a.closing) {
-                        return Err("告警已变化，请刷新后重试。".into());
-                    }
-                    super::config::save(&scope, &cfg)?;
-                    if let Err(err) = super::save_bound_exit_baseline(&root, &scope, locked_slot, Some(&base)) {
-                        super::config::save(&scope, &previous)?;
-                        return Err(err);
-                    }
-                    if ks.remove_alert(Some(locked_slot), alert.revision) {
-                        publish_alert_state(&save_app, &ks);
-                    }
-                }
-                super::config::invalidate_exit_country_cache(Some(&cfg.proxy));
-                state.last_observations.lock().unwrap().remove(locked_slot);
-                state.invalidate_slot_sessions(locked_slot);
-                if super::workspaces::selected_slot_readonly(&root).as_deref() == Ok(locked_slot) {
-                    super::renew_session(&save_app);
-                }
-                Ok(())
-            },
-        )
-    })).await.map_err(|_| "保存放行配置中断，请重试。".to_string())??;
-    Ok(browser_kill_switch_state(app))
+        ks.clone()
+    };
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -2670,7 +2472,8 @@ mod tests {
         assert!(ks.triggered);
         assert_eq!(ks.failed_slots, vec!["slot-a"]);
 
-        // Dismiss probe checks: hosting ISP (even with hosting: None) or TUN down or residual failed slots refuses dismiss.
+        // Dismiss probe checks: non-restricted datacenter/hosting exit passes without blocking;
+        // residual failed slots, TUN down, unsupported country, cross-country drift, or missing probe still block.
         let dc_exit = super::super::network::Exit {
             ip: "104.18.0.1".into(),
             country: "US".into(),
@@ -2683,7 +2486,7 @@ mod tests {
             hosting_error: None,
             ..Default::default()
         };
-        assert!(!evaluate_dismiss_probe(false, false, Some(&dc_exit), Some("US")));
+        assert!(evaluate_dismiss_probe(false, false, Some(&dc_exit), Some("US")));
         let res_exit = super::super::network::Exit {
             ip: "73.1.2.3".into(),
             country: "US".into(),
@@ -2696,9 +2499,14 @@ mod tests {
             hosting_error: None,
             ..Default::default()
         };
+        let cn_exit = super::super::network::Exit {
+            country: "CN".into(),
+            ..res_exit.clone()
+        };
         assert!(!evaluate_dismiss_probe(true, false, Some(&res_exit), Some("US")));
         assert!(!evaluate_dismiss_probe(false, true, Some(&res_exit), Some("US")));
         assert!(!evaluate_dismiss_probe(false, false, Some(&res_exit), Some("JP")));
+        assert!(!evaluate_dismiss_probe(false, false, Some(&cn_exit), Some("US")));
         assert!(!evaluate_dismiss_probe(false, false, None, Some("US")));
         assert!(evaluate_dismiss_probe(false, false, Some(&res_exit), Some("US")));
 
@@ -2775,12 +2583,24 @@ mod tests {
         )
         .is_err());
 
-        // G1-B: Datacenter exit, country drift, missing probe, or residual failed slots MUST block relaunch.
+        // G1-B: Non-restricted datacenter exit is ALLOWED; country drift, restricted country, missing probe, or residual failed slots MUST block relaunch.
         assert!(evaluate_triggered_launch_route(
             false,
             &proxy_cfg,
             true,
             Some(&dc_us),
+            Some("US"),
+        )
+        .is_ok());
+        let hk_exit = super::super::network::Exit {
+            country: "HK".into(),
+            ..res_us.clone()
+        };
+        assert!(evaluate_triggered_launch_route(
+            false,
+            &proxy_cfg,
+            true,
+            Some(&hk_exit),
             Some("US"),
         )
         .is_err());
@@ -2919,60 +2739,44 @@ mod tests {
         };
         assert_eq!(classify_kill_switch_exit_violation(&clean, Some(&hydrated)), None);
 
+        // Purity, broadcast, dirty subnet, RIR mismatch, datacenter, and ASN changes NEVER trigger kill-switch.
         let bcast = super::super::network::Exit {
             is_broadcast: Some(true),
             ..clean.clone()
         };
-        assert_eq!(
-            classify_kill_switch_exit_violation(&bcast, Some(&hydrated)),
-            Some("exit_broadcast")
-        );
-        assert!(!evaluate_dismiss_probe(false, false, Some(&bcast), Some("US")));
+        assert_eq!(classify_kill_switch_exit_violation(&bcast, Some(&hydrated)), None);
+        assert!(evaluate_dismiss_probe(false, false, Some(&bcast), Some("US")));
 
         let non_res = super::super::network::Exit {
             is_residential: Some(false),
             ..clean.clone()
         };
-        assert_eq!(
-            classify_kill_switch_exit_violation(&non_res, Some(&hydrated)),
-            Some("exit_non_residential")
-        );
+        assert_eq!(classify_kill_switch_exit_violation(&non_res, Some(&hydrated)), None);
         let dirty_sub = super::super::network::Exit {
             subnet_proxy_count: Some(5),
             ..clean.clone()
         };
-        assert_eq!(
-            classify_kill_switch_exit_violation(&dirty_sub, Some(&hydrated)),
-            Some("exit_non_residential")
-        );
+        assert_eq!(classify_kill_switch_exit_violation(&dirty_sub, Some(&hydrated)), None);
         let rir_bad = super::super::network::Exit {
             rir: Some("RIPE".into()),
             ..clean.clone()
         };
-        assert_eq!(
-            classify_kill_switch_exit_violation(&rir_bad, Some(&hydrated)),
-            Some("exit_non_residential")
-        );
+        assert_eq!(classify_kill_switch_exit_violation(&rir_bad, Some(&hydrated)), None);
 
         let asn_drifted = super::super::network::Exit {
             isp: "AT&T Services".into(),
             asn: Some("AS7018".into()),
             ..clean.clone()
         };
-        assert_eq!(
-            classify_kill_switch_exit_violation(&asn_drifted, Some(&hydrated)),
-            Some("exit_asn_drift")
-        );
+        assert_eq!(classify_kill_switch_exit_violation(&asn_drifted, Some(&hydrated)), None);
 
         let mut proxy_cfg = super::super::config::Config::default();
         proxy_cfg.proxy = "socks5://127.0.0.1:7901".into();
-        let err = evaluate_triggered_launch_route(false, &proxy_cfg, true, Some(&bcast), Some("US"))
-            .unwrap_err();
-        assert!(err.contains("广播段"));
+        assert!(evaluate_triggered_launch_route(false, &proxy_cfg, true, Some(&bcast), Some("US")).is_ok());
     }
 
     #[test]
-    fn acknowledged_purity_ip_waives_pinned_non_residential_only_without_weakening_hard_guards() {
+    fn non_restricted_any_ip_bypasses_purity_kill_switch_while_tun_and_country_guards_remain_strict() {
         let non_res_ny = super::super::network::Exit {
             ip: "198.51.100.57".into(),
             country: "US".into(),
@@ -2989,26 +2793,9 @@ mod tests {
         };
         let ny_baseline = super::super::network::ExitBaseline::from_exit(&non_res_ny, 1_700_000_000);
 
-        // Without acknowledgement -> strictly blocked as exit_non_residential.
+        // Even WITHOUT acknowledged_purity_ip, non-restricted datacenter/non-residential/ASN-changed IP NEVER triggers kill-switch.
         assert_eq!(
             classify_kill_switch_exit_violation_with_ack(&non_res_ny, Some(&ny_baseline), None),
-            Some("exit_non_residential")
-        );
-        assert!(!evaluate_dismiss_probe_with_ack(
-            false,
-            false,
-            Some(&non_res_ny),
-            Some("US"),
-            None
-        ));
-
-        // With exact acknowledged IP on a supported US exit -> purity waived cleanly.
-        assert_eq!(
-            classify_kill_switch_exit_violation_with_ack(
-                &non_res_ny,
-                Some(&ny_baseline),
-                Some("198.51.100.57")
-            ),
             None
         );
         assert!(evaluate_dismiss_probe_with_ack(
@@ -3016,64 +2803,58 @@ mod tests {
             false,
             Some(&non_res_ny),
             Some("US"),
-            Some("198.51.100.57")
+            None
         ));
 
-        let mut ack_cfg = super::super::config::Config::default();
-        ack_cfg.proxy = "socks5://127.0.0.1:7901".into();
-        ack_cfg.acknowledged_purity_ip = Some("198.51.100.57".into());
+        let mut proxy_cfg = super::super::config::Config::default();
+        proxy_cfg.proxy = "socks5://127.0.0.1:7901".into();
         assert!(evaluate_triggered_launch_route(
             false,
-            &ack_cfg,
+            &proxy_cfg,
             false,
             Some(&non_res_ny),
             Some("US")
         )
         .is_ok());
 
-        // Different IP -> STILL blocked immediately!
-        let other_dirty = super::super::network::Exit {
+        // Different IP or ASN in the same supported country -> also allowed!
+        let asn_drifted = super::super::network::Exit {
             ip: "198.51.100.99".into(),
+            asn: Some("AS7018".into()),
+            isp: "AT&T Services".into(),
             ..non_res_ny.clone()
         };
         assert_eq!(
-            classify_kill_switch_exit_violation_with_ack(
-                &other_dirty,
-                Some(&ny_baseline),
-                Some("198.51.100.57")
-            ),
-            Some("exit_non_residential")
+            classify_kill_switch_exit_violation_with_ack(&asn_drifted, Some(&ny_baseline), None),
+            None
         );
         assert!(evaluate_triggered_launch_route(
             false,
-            &ack_cfg,
+            &proxy_cfg,
             false,
-            Some(&other_dirty),
+            Some(&asn_drifted),
             Some("US")
         )
-        .is_err());
+        .is_ok());
 
-        // Restricted country (HK/CN) -> NEVER waived even if IP matches!
-        let hk_exit = super::super::network::Exit {
-            country: "HK".into(),
-            ..non_res_ny.clone()
-        };
-        assert_eq!(
-            classify_kill_switch_exit_violation_with_ack(
-                &hk_exit,
-                Some(&ny_baseline),
-                Some("198.51.100.57")
-            ),
-            Some("exit_non_residential")
-        );
-        assert!(evaluate_triggered_launch_route(
-            false,
-            &ack_cfg,
-            false,
-            Some(&hk_exit),
-            Some("US")
-        )
-        .is_err());
+        // Restricted countries (CN/HK/RU/etc.) -> ALWAYS blocked!
+        for restricted in ["CN", "HK", "RU", "BY", "KP", "IR", "SY", "CU", "VE"] {
+            let blocked_exit = super::super::network::Exit {
+                country: restricted.into(),
+                ..non_res_ny.clone()
+            };
+            assert!(
+                evaluate_triggered_launch_route(
+                    false,
+                    &proxy_cfg,
+                    false,
+                    Some(&blocked_exit),
+                    Some("US")
+                )
+                .is_err(),
+                "restricted country {restricted} must remain hard-blocked"
+            );
+        }
 
         // Cross-country drift (US -> JP) -> STILL blocked!
         let jp_exit = super::super::network::Exit {
@@ -3082,42 +2863,63 @@ mod tests {
         };
         assert!(evaluate_triggered_launch_route(
             false,
-            &ack_cfg,
+            &proxy_cfg,
             false,
             Some(&jp_exit),
             Some("US")
         )
         .is_err());
 
-        // ASN drift -> STILL triggers exit_asn_drift even on acknowledged IP!
-        let asn_drifted = super::super::network::Exit {
-            asn: Some("AS7018".into()),
-            isp: "AT&T Services".into(),
-            ..non_res_ny.clone()
-        };
-        assert_eq!(
-            classify_kill_switch_exit_violation_with_ack(
-                &asn_drifted,
-                Some(&ny_baseline),
-                Some("198.51.100.57")
-            ),
-            Some("exit_asn_drift")
-        );
-
-        // TUN down without explicit proxy -> STILL blocked even with acknowledged_purity_ip!
-        let mut tun_ack_cfg = super::super::config::Config::default();
-        tun_ack_cfg.proxy = String::new();
-        tun_ack_cfg.acknowledged_purity_ip = Some("198.51.100.57".into());
+        // TUN down without explicit proxy -> STILL blocked!
+        let mut tun_cfg = super::super::config::Config::default();
+        tun_cfg.proxy = String::new();
         assert!(evaluate_triggered_launch_route(
             false,
-            &tun_ack_cfg,
+            &tun_cfg,
             false,
             Some(&non_res_ny),
             Some("US")
         )
         .is_err());
 
-        // Only purity / ASN reasons are acknowledgeable; TUN drop and country drift never are.
+        // Compatibility: clear_non_fatal_alerts clears legacy purity/ASN alerts without clearing fatal tun_dropped / country_drift.
+        let mut ks = KillSwitchState::default();
+        ks.put_alert(
+            Some("slot-legacy".into()),
+            SlotKillSwitchAlert {
+                reason_code: "exit_non_residential".into(),
+                expected_country: Some("US".into()),
+                observed_country: Some("US".into()),
+                triggered_at: 100,
+                observed_ip: Some("198.51.100.57".into()),
+                closed_slots: vec!["slot-legacy".into()],
+                failed_slots: Vec::new(),
+                revision: 1,
+                closing: false,
+                probe_slot: Some("slot-legacy".into()),
+            },
+        );
+        ks.put_alert(
+            None,
+            SlotKillSwitchAlert {
+                reason_code: "tun_dropped".into(),
+                expected_country: Some("US".into()),
+                observed_country: None,
+                triggered_at: 101,
+                observed_ip: None,
+                closed_slots: vec!["slot-tun".into()],
+                failed_slots: Vec::new(),
+                revision: 2,
+                closing: false,
+                probe_slot: Some("slot-tun".into()),
+            },
+        );
+        assert!(clear_non_fatal_alerts(&mut ks, None));
+        assert!(ks.slot_alerts.is_empty());
+        assert!(ks.global_alert.is_some(), "fatal tun_dropped alert must never be cleared by purity ack");
+        assert_eq!(ks.reason_code.as_deref(), Some("tun_dropped"));
+
+        // Only legacy purity / ASN reasons are acknowledgeable; TUN drop and country drift never are.
         assert!(is_acknowledgeable_exit_reason("exit_non_residential"));
         assert!(is_acknowledgeable_exit_reason("exit_broadcast"));
         assert!(is_acknowledgeable_exit_reason("exit_datacenter"));

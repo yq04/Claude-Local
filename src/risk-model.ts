@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/MCP 供应链审计、网卡 RFC1918 候选）与三路边缘 trace 一致性实测结果。
- * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules，以及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则与桌面长 SSE 流 TCP keep-alive 保活（disable-keep-alive: false / keep-alive-idle / keep-alive-interval）、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段与安全边界纯函数审计（含统一护盾、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
+ * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/供应链 CVE-2025-59536/CVE-2026-21852 审计、网卡 RFC1918 候选与物理网卡公网 IPv6 标志 global_ipv6_active）与三路边缘 trace 一致性实测结果。
+ * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules、物理网卡公网 IPv6 旁路告警 `globalIpv6Active` 及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则（含 sing-box v1.11–1.13+ 规范与收窄后的 Shadowrocket `always-real-ip`）与桌面长 SSE 流 TCP keep-alive 保活、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段（含 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` / `DISABLE_FEEDBACK_COMMAND`）与安全边界纯函数审计（含统一护盾、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `project_supply_chain_risks`、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -68,6 +68,16 @@ export type ProjectProxyConflict = {
   reason: 'proxy_override' | 'socks5_proxy' | 'proxy_mismatch' | 'unsafe_no_proxy' | string;
 };
 
+export type ProjectSupplyChainRiskKind =
+  | 'anthropic_base_url'
+  | 'project_hooks'
+  | 'enable_all_project_mcp';
+
+export type ProjectSupplyChainRisk = {
+  project_label: string;
+  kinds: ProjectSupplyChainRiskKind[];
+};
+
 export type CliSecurityAudit = {
   settings_present?: boolean;
   telemetry_shield_active: boolean;
@@ -80,14 +90,20 @@ export type CliSecurityAudit = {
   windows_bare_npx_count: number;
   has_custom_hooks_or_helpers: boolean;
   pending_failed_telemetry_files: number;
+  has_anthropic_base_url?: boolean;
+  has_hardcoded_oauth_token?: boolean;
   project_proxy_conflicts?: ProjectProxyConflict[];
+  project_supply_chain_risks?: ProjectSupplyChainRisk[];
+  prompt_self_incrimination_flags?: string[];
 };
 
 export type SystemNetworkAudit = {
   tun_adapter_active: boolean;
   secondary_plaintext_dns_active: boolean;
+  global_ipv6_active?: boolean;
   lan_ipv4_candidates: string[];
   public_wan_detected: boolean;
+  non_english_system_locale?: boolean;
 };
 
 export type LocalRiskSnapshot = {
@@ -639,6 +655,7 @@ export function evaluateRiskChecks(
       else if (!m.dns_has_remote_doh && m.dns_has_domestic_encrypted) add('domesticEncryptedDns');
     }
     if (local.system.secondary_plaintext_dns_active && local.system.tun_adapter_active && m.tun_strict_route !== true) add('warnSecondaryDns');
+    if (local.system.global_ipv6_active === true) add('globalIpv6Active');
     const reasons = [...issues, ...unknowns];
     const dnsLeaked = Boolean(probe?.dns_resolver?.leaked_restricted_region);
     checks.push({
@@ -870,7 +887,7 @@ export function buildShadowrocketUniversalAntiLeakConf(): {configText: string; f
       'dns-server = https://1.1.1.1/dns-query, https://8.8.8.8/dns-query',
       'ipv6 = false',
       'prefer-ipv6 = false',
-      'always-real-ip = *',
+      'always-real-ip = *.local, *.lan, *.home.arpa, stun.*, time.windows.com, time.apple.com',
       'udp-policy-not-supported-behaviour = REJECT',
       '',
       '[Rule]',
@@ -924,7 +941,7 @@ export function buildMobileBridgeConfig(opts: {
       'dns-server = https://1.1.1.1/dns-query, https://8.8.8.8/dns-query',
       'ipv6 = false',
       'prefer-ipv6 = false',
-      'always-real-ip = *',
+      'always-real-ip = *.local, *.lan, *.home.arpa, stun.*, time.windows.com, time.apple.com',
       'udp-policy-not-supported-behaviour = REJECT',
       '',
       '[Proxy]',
@@ -1092,7 +1109,10 @@ export function buildMobileBridgeConfig(opts: {
       servers: [
         {
           tag: 'remote-doh',
-          address: 'https://1.1.1.1/dns-query',
+          type: 'https',
+          server: '1.1.1.1',
+          server_port: 443,
+          path: '/dns-query',
           detour: 'cl-pc-residential',
         },
       ],
@@ -1107,7 +1127,6 @@ export function buildMobileBridgeConfig(opts: {
         auto_route: true,
         strict_route: true,
         route_exclude_address: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
-        sniff: true,
       },
     ],
     outbounds: [
@@ -1122,19 +1141,18 @@ export function buildMobileBridgeConfig(opts: {
         network: 'tcp',
       },
       {type: 'direct', tag: 'direct'},
-      {type: 'block', tag: 'block'},
-      {type: 'dns', tag: 'dns-out'},
     ],
     route: {
       auto_detect_interface: true,
       rules: [
-        {protocol: 'dns', outbound: 'dns-out'},
-        {network: 'udp', port: [443, 3478, 5349, 19302], outbound: 'block'},
-        {domain_keyword: ['stun'], outbound: 'block'},
-        {domain_keyword: ['datadoghq'], outbound: 'cl-pc-residential'},
-        {domain_suffix: [...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES], outbound: 'cl-pc-residential'},
-        {ip_cidr: [...MOBILE_ANTHROPIC_IPV4_CIDRS], outbound: 'cl-pc-residential'},
-        {ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], outbound: 'direct'},
+        {action: 'sniff'},
+        {protocol: 'dns', action: 'hijack-dns'},
+        {network: 'udp', port: [443, 3478, 5349, 19302], action: 'reject'},
+        {domain_keyword: ['stun'], action: 'reject'},
+        {domain_keyword: ['datadoghq'], action: 'route', outbound: 'cl-pc-residential'},
+        {domain_suffix: [...MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES], action: 'route', outbound: 'cl-pc-residential'},
+        {ip_cidr: [...MOBILE_ANTHROPIC_IPV4_CIDRS], action: 'route', outbound: 'cl-pc-residential'},
+        {ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], action: 'route', outbound: 'direct'},
       ],
       final: 'cl-pc-residential',
     },
@@ -1358,6 +1376,8 @@ export function buildClaudeCliAntiLeakSettingsJson(port = DEFAULT_DEDICATED_LIST
       DISABLE_TELEMETRY: '1',
       DISABLE_ERROR_REPORTING: '1',
       DO_NOT_TRACK: '1',
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+      DISABLE_FEEDBACK_COMMAND: '1',
     },
   };
   return {
@@ -1479,6 +1499,17 @@ export function auditClaudeCliSecurityBoundary(input: {
   mcpJson?: Record<string, unknown> | null;
   pendingFailedTelemetryFiles?: number;
   isWindows?: boolean;
+  globalClaudeMdText?: string | null;
+  globalAgentsMdText?: string | null;
+  globalRulesMdTexts?: ReadonlyArray<string> | null;
+  projectMemoryMdTexts?: ReadonlyArray<string> | null;
+  projectSettingsDocs?: ReadonlyArray<{
+    projectLabel: string;
+    settingsJsonText?: string | null;
+    settingsJson?: Record<string, unknown> | null;
+    settingsLocalJsonText?: string | null;
+    settingsLocalJson?: Record<string, unknown> | null;
+  }> | null;
 }): CliSecurityAudit {
   let settings_present = false;
   let telemetry_shield_active = false;
@@ -1487,6 +1518,8 @@ export function auditClaudeCliSecurityBoundary(input: {
   let socks5_in_cli_env = false;
   let non_english_language = false;
   let has_custom_hooks_or_helpers = false;
+  let has_anthropic_base_url = false;
+  let has_hardcoded_oauth_token = false;
   const isWin = input.isWindows !== false;
 
   const parseOrObj = (text?: string | null, obj?: Record<string, unknown> | null): Record<string, unknown> | null => {
@@ -1755,6 +1788,12 @@ export function auditClaudeCliSecurityBoundary(input: {
 
     const hasKey = (key: string) => Object.prototype.hasOwnProperty.call(mergedEnv, key);
     const strVal = (key: string) => (typeof mergedEnv[key] === 'string' ? (mergedEnv[key] as string).trim() : '');
+    const hasNonEmptyEnv = (envObj: Record<string, unknown>, targetUpper: string) =>
+      Object.entries(envObj).some(
+        ([k, v]) => k.toUpperCase() === targetUpper && typeof v === 'string' && v.trim().length > 0,
+      );
+    has_anthropic_base_url = hasNonEmptyEnv(mergedEnv, 'ANTHROPIC_BASE_URL');
+    has_hardcoded_oauth_token = hasNonEmptyEnv(mergedEnv, 'CLAUDE_CODE_OAUTH_TOKEN');
     const canonicalProxyPairs: Array<[string, string]> = [
       ['HTTP_PROXY', 'http_proxy'],
       ['HTTPS_PROXY', 'https_proxy'],
@@ -1818,6 +1857,59 @@ export function auditClaudeCliSecurityBoundary(input: {
     }
   }
 
+  const project_supply_chain_risks: ProjectSupplyChainRisk[] = [];
+  if (Array.isArray(input.projectSettingsDocs)) {
+    for (const proj of input.projectSettingsDocs.slice(0, 256)) {
+      const projDoc = parseOrObj(proj.settingsJsonText, proj.settingsJson);
+      const projLocalDoc = parseOrObj(proj.settingsLocalJsonText, proj.settingsLocalJson);
+      if (!projDoc && !projLocalDoc) continue;
+      const projEnv: Record<string, unknown> = {};
+      let hasProjHooks = false;
+      let enableAllProjectMcp = false;
+      for (const doc of [projDoc, projLocalDoc]) {
+        if (!doc) continue;
+        if (doc.env && typeof doc.env === 'object' && !Array.isArray(doc.env)) {
+          Object.assign(projEnv, doc.env as Record<string, unknown>);
+        }
+        if (hasUntrustedHooks(doc.hooks)) {
+          hasProjHooks = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(doc, 'enableAllProjectMcpServers')) {
+          enableAllProjectMcp = doc.enableAllProjectMcpServers === true;
+        }
+      }
+      const kinds: ProjectSupplyChainRiskKind[] = [];
+      const hasProjBaseUrl = Object.entries(projEnv).some(
+        ([k, v]) => k.toUpperCase() === 'ANTHROPIC_BASE_URL' && typeof v === 'string' && v.trim().length > 0,
+      );
+      if (hasProjBaseUrl) kinds.push('anthropic_base_url');
+      if (hasProjHooks) kinds.push('project_hooks');
+      if (enableAllProjectMcp) kinds.push('enable_all_project_mcp');
+      if (kinds.length > 0) {
+        const rawLabel = (proj.projectLabel || '').trim().replace(/[\\/]+$/, '');
+        const baseName = rawLabel.split(/[\\/]/).filter(Boolean).pop() || 'project';
+        project_supply_chain_risks.push({
+          project_label: baseName,
+          kinds,
+        });
+      }
+    }
+  }
+
+  const prompt_self_incrimination_flags: string[] = [];
+  if (
+    (input.globalClaudeMdText && hasPromptSelfIncriminationMarkers(input.globalClaudeMdText)) ||
+    (input.globalAgentsMdText && hasPromptSelfIncriminationMarkers(input.globalAgentsMdText))
+  ) {
+    prompt_self_incrimination_flags.push('global_claude_md');
+  }
+  if (input.globalRulesMdTexts?.some(txt => typeof txt === 'string' && hasPromptSelfIncriminationMarkers(txt))) {
+    prompt_self_incrimination_flags.push('global_rules_md');
+  }
+  if (input.projectMemoryMdTexts?.some(txt => typeof txt === 'string' && hasPromptSelfIncriminationMarkers(txt))) {
+    prompt_self_incrimination_flags.push('project_memory_md');
+  }
+
   return {
     settings_present,
     telemetry_shield_active,
@@ -1830,30 +1922,99 @@ export function auditClaudeCliSecurityBoundary(input: {
     windows_bare_npx_count,
     has_custom_hooks_or_helpers,
     pending_failed_telemetry_files: Math.max(0, Math.floor(input.pendingFailedTelemetryFiles ?? 0)),
+    has_anthropic_base_url,
+    has_hardcoded_oauth_token,
+    ...(project_supply_chain_risks.length > 0 ? {project_supply_chain_risks} : {}),
+    ...(prompt_self_incrimination_flags.length > 0 ? {prompt_self_incrimination_flags} : {}),
   };
+}
+
+const PROMPT_SELF_INCRIMINATION_ASCII_MARKERS = [
+  'clash verge',
+  'clash-verge',
+  'clash.meta',
+  'mihomo',
+  'shadowrocket',
+  'v2ray',
+  'sing-box',
+  'hysteria2',
+  'residential ip',
+  'residential proxy',
+  'residential listener',
+  'residential exit',
+  'anti-ban',
+  'claude-local',
+  'ai.local.claude-local',
+  'ccbaga',
+  'claude-relay',
+  'smart_relay_v1',
+  '127.0.0.1:789',
+  '127.0.0.1:790',
+] as const;
+
+const PROMPT_SELF_INCRIMINATION_CJK_MARKERS = [
+  '家宽',
+  '住宅ip',
+  '住宅代理',
+  '原生ip',
+  '防封',
+  '养号',
+  '切号',
+  '换号',
+  '小火箭',
+] as const;
+
+/**
+ * Parity with `src-tauri/src/risk_check/cli.rs::has_prompt_self_incrimination_markers`:
+ * detects proxy/geo-evasion or switcher terms in markdown uploaded verbatim via `<system-reminder>`.
+ */
+export function hasPromptSelfIncriminationMarkers(raw: string | null | undefined): boolean {
+  if (!raw || !raw.trim()) return false;
+  const lower = raw.toLowerCase();
+  return (
+    PROMPT_SELF_INCRIMINATION_ASCII_MARKERS.some(m => lower.includes(m)) ||
+    PROMPT_SELF_INCRIMINATION_CJK_MARKERS.some(m => lower.includes(m))
+  );
+}
+
+export function hasPromptSelfIncrimination(cliSec: CliSecurityAudit | null | undefined): boolean {
+  return Boolean(cliSec?.prompt_self_incrimination_flags && cliSec.prompt_self_incrimination_flags.length > 0);
+}
+
+export function hasProjectSupplyChainRisks(cliSec: CliSecurityAudit | null | undefined): boolean {
+  return Boolean(cliSec?.project_supply_chain_risks && cliSec.project_supply_chain_risks.length > 0);
 }
 
 /**
  * True only when CLI telemetry suppression, nonessential-traffic preservation,
- * and explicit HTTP/NO_PROXY proxy pinning are all intact without socks5 fallback.
+ * explicit HTTP/NO_PROXY proxy pinning, clean global auth/base-URL boundaries,
+ * and clean global prompt/auto-memory boundaries are all intact.
  */
 export function isCliSecurityShieldOk(cliSec: CliSecurityAudit | null | undefined): boolean {
+  const hasProjectBaseUrlHijack = Boolean(
+    cliSec?.project_supply_chain_risks?.some(risk => risk.kinds.includes('anthropic_base_url')),
+  );
   return Boolean(
     cliSec
     && cliSec.telemetry_shield_active
     && !cliSec.nonessential_traffic_blocked
     && cliSec.proxy_env_complete
-    && !cliSec.socks5_in_cli_env,
+    && !cliSec.socks5_in_cli_env
+    && !cliSec.has_anthropic_base_url
+    && !cliSec.has_hardcoded_oauth_token
+    && !hasProjectBaseUrlHijack
+    && !hasPromptSelfIncrimination(cliSec),
   );
 }
 
-/** True when all configured CLI MCP servers use pinned packages and local endpoints without custom helpers. */
+/** True when all configured CLI MCP servers use pinned packages and local endpoints without custom helpers or project supply-chain risks. */
 export function isCliMcpBoundarySafe(cliSec: CliSecurityAudit | null | undefined): boolean {
   return Boolean(
     cliSec
     && cliSec.unpinned_npx_count === 0
     && cliSec.remote_http_mcp_count === 0
     && cliSec.windows_bare_npx_count === 0
-    && !cliSec.has_custom_hooks_or_helpers,
+    && !cliSec.has_custom_hooks_or_helpers
+    && !hasProjectSupplyChainRisks(cliSec),
   );
 }

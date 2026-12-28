@@ -1,5 +1,5 @@
 ﻿# [INPUT]: CLI relay switches (-AutoContinue override, -MaxRelays, -ThresholdPct, -Strategy, -ContinuationPrompt, -HandoffMode clean_handoff|fork_resume, -Status), optional ClaudeArgs, local HTTP proxy config (~/.claude/settings(.local).json prioritized ahead of shell env), %APPDATA%\ai.local.claude-local\quota_ledger.json change stamp, and workspace/session-scoped claude-local.exe --orchestrate JSON status/relay_switch state (including defaultCliModel / defaultCliEffort, relayHandoffMode, relay_trigger_kind, handoff_reason and handoff_md_path).
-# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, defer_forced_stop & live background_tasks silent deferral below hard_cap_pct preventing hook_stopped_continuation spam, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, adaptive bounded FileStream-seek JSONL tail reading + mtime/length-cached live transcript 429/auto-wait polling + system turn_duration/stop_hook_summary aborted tool_use clearing + stale/429/main-resolved subagent meta filtering, 1000ms cached WMI process snapshots + Claude Code 2.1.354 PowerShell AST sidecar exclusion, quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit with 4.5s-5.5s retry reset across attempts 2..6 & 15s fallback poll, conditional Option '2' with 4s migration grace), daemon stop across all threshold/proactive/spent relay paths, relay_switch retries (forwarding external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, deduplicated subagent classification & verified-native-handoff fast path for cross-account clean_handoff 2.0 (<=2400-char sanitized Build-InlineCheckpointSummary pre-injected into --append-system-prompt + 1200-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging) and fork_resume 2.0 (v2.1.358 latch/signature stripping, uuid/parentUuid chain re-anchoring, (srv)toolu_01* ID remapping, and unpaired tool_use/tool_result pruning), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same account.
+# [OUTPUT]: Interactive TTY or print Claude Code execution with value/variadic-safe persistent-flag preservation, persistent default --model / --effort injection, interactive pre-launch CLAUDE.md/memory self-incrimination anti-ban warning, telemetry/credential/CLAUDE_CONFIG_DIR env scrubbing, explicit HTTP proxy + NO_PROXY injection with retryable preflight, humanized 429/exit breather plus 6-15s anti-ban cross-account breather and 25-42s anti-contagion circuit-breaker breather on auth/policy failure (auto-quarantining outgoing account via auth_error=true + auth_failure_quarantined and forcing clean_handoff), same-exit cross-account fork_resume hard block, ephemeral StopFailure/Stop/PostToolUse hooks (Python WindowsApps stub rejection -> ps1 fallback, explicit per-hook event isolation, auth_failure vs rate_limit separation, UTF-8 binary stdin decoding with bounded 1MiB cap, PostToolUse unarmed fast-exit before stdin read, defer_forced_stop & live background_tasks silent deferral below hard_cap_pct preventing hook_stopped_continuation spam, fail-safe JSON parse guard preventing tool output fallthrough into rate-limit regex, Stop-prose rate-limit guard, Stop non-429 API-error turn_end suppression, 2-stage neutral-worded local-checkpoint proactive wrap-up & forced_stop safety net with auto-memory write guard respecting external workers + internal bg subagents up to 300s unless spent >= hard_cap_pct), neutral inline local-task-worker --agents fallback, adaptive bounded FileStream-seek JSONL tail reading + mtime/length-cached live transcript 429/auth/auto-wait polling + system turn_duration/stop_hook_summary aborted tool_use clearing + stale/429/main-resolved subagent meta filtering, 1000ms cached WMI process snapshots + Claude Code 2.1.354 PowerShell AST sidecar exclusion, quota-eligible worker deferral, TTY title-only live notices, Ctrl+C rescue, TUI raw-mode-gated phased CONIN$ WriteConsoleInputW (MapVirtualKeyW scan codes, sleep exit checks, cooked-mode pause, single Esc, Ctrl+E/U, /exit with 4.5s-6.5s retry reset across attempts 2..6 & 15s fallback poll, conditional Option '2'+Enter after 1400ms render settle with 4s migration grace), daemon stop across all threshold/proactive/spent/auth relay paths, relay_switch retries (forwarding auth_failure_quarantined / external_worker_timeout / forced_stop handoff_reason), synthetic-error-filtered continued-in validation, deduplicated subagent classification & verified-native-handoff fast path for cross-account clean_handoff 2.1 (<=4000-char sanitized Build-InlineCheckpointSummary pre-injected into --append-system-prompt + 1800-char final progress digest + 64-hex/ai.local.claude-local/alias/relay-tag redaction + neutral %TEMP%\ws-ctx-* checkpoint staging) and Wire-Clean fork_resume 3.0 (dropping bootstrap environment/session_context/instructions/system/queue-operation & /exit turns, scrubbing Temp/claude/<hex>/<uuid> & source session IDs, stripping requestSessionId/requestRef/shapeHash & signatures, remapping all secondary UUIDs & (srv)toolu_01* IDs, and pruning unpaired tool blocks), single-shot rapid-exit self-healing fallback with diagnostics, disk script drift warning, and --resume continuation strictly on the same healthy account.
 # [POS]: Independent CLI relay wrapper installed to ~/.local/bin/claude-relay.ps1; never kills unrelated live claude.exe or edits ~/.claude/settings.json.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when changing relay parameters or orchestrator schema.
 $ErrorActionPreference = 'Stop'
@@ -434,6 +434,26 @@ function Normalize-HttpProxyUri {
         $candidate = 'http://' + $candidate
     }
     return $candidate
+}
+
+function Get-CanonicalProxyEndpointKey {
+    param([string]$ProxyRaw)
+    $norm = Normalize-HttpProxyUri $ProxyRaw
+    if (-not $norm) { return '' }
+    $candidate = $norm
+    if ($candidate -match '^(?<prefix>[a-zA-Z][a-zA-Z0-9+\-.]*://)::1:(?<port>\d+)(?<tail>.*)$') {
+        $candidate = $Matches['prefix'] + '[::1]:' + $Matches['port'] + $Matches['tail']
+    }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($candidate, [System.UriKind]::Absolute, [ref]$uri)) {
+        return $norm.Trim().ToLowerInvariant()
+    }
+    $rawHost = ([string]$uri.Host).Trim('[', ']').ToLowerInvariant()
+    if (-not $rawHost) { return '' }
+    $canonHost = if ($rawHost -in @('localhost', '::1', '0:0:0:0:0:0:0:1')) { '127.0.0.1' } else { $rawHost }
+    $port = [int]$uri.Port
+    if ($port -le 0) { return '' }
+    return ('{0}:{1}' -f $canonHost, $port)
 }
 
 function Assert-LocalProxyReachable {
@@ -955,7 +975,8 @@ function Read-JsonlTailLines {
     }
 }
 
-$script:RelayRatePattern = '(?i)(you''ve hit your (?:5-hour |weekly )?limit|you have hit your (?:5-hour |weekly )?limit|session limit reached|5-hour limit|5h limit|weekly limit|usage limit reached|continuing automatically|spend limit|usage credits required|billing_error|rate_limit_error|rate[_\s-]?limit|apierrorstatus\s*:\s*429|"apiErrorStatus"\s*:\s*429|exceeded your current quota|out of extra usage|overloaded_error|authentication_failed|authentication_error|invalid_grant)'
+$script:RelayRatePattern = '(?i)(you''ve hit your (?:5-hour |weekly )?limit|you have hit your (?:5-hour |weekly )?limit|session limit reached|5-hour limit|5h limit|weekly limit|usage limit reached|continuing automatically|spend limit|usage credits required|billing_error|rate_limit_error|rate[_\s-]?limit|apierrorstatus\s*:\s*429|"apiErrorStatus"\s*:\s*429|exceeded your current quota|out of extra usage|overloaded_error)'
+$script:RelayAuthFailurePattern = '(?i)(authentication_failed|authentication_error|invalid_grant|oauth token has expired|login expired|please run /login|account has been disabled|organization has been disabled|violat(?:ed|ing) our (?:terms|usage|acceptable)|unsupported country|not available in your country|region[_\s-]?policy|apierrorstatus\s*:\s*(?:401|403)|"apiErrorStatus"\s*:\s*(?:401|403))'
 $script:RelayNonResponseRecordTypes = @(
     'cost-state', 'last-prompt', 'tools-used', 'queue-operation', 'session-owner',
     'atis-latch', 'progress', 'summary', 'file-history-snapshot', 'file-history-delta',
@@ -964,7 +985,7 @@ $script:RelayNonResponseRecordTypes = @(
     'custom-title', 'agent-name'
 )
 $script:RelayPartialSkipTypePattern = '(?i)"type"\s*:\s*"(?:user|attachment|file-history-delta|api-request-blob|api-request|api-request-shape|api-request-route|ai-title|mode|permission-mode|custom-title|agent-name|cost-state|last-prompt|tools-used|queue-operation|session-owner|atis-latch|progress|summary|file-history-snapshot|continued-in)"'
-$script:RelayPartialErrorMarkerPattern = '(?i)"isApiErrorMessage"\s*:\s*true|"apiErrorStatus"\s*:\s*429|"is_error"\s*:\s*true|"error"\s*:\s*"(?:rate_limit|billing_error|overloaded|authentication_failed|authentication_error|invalid_grant)"|"model"\s*:\s*"<synthetic>"|"type"\s*:\s*"(?:system|error)"'
+$script:RelayPartialErrorMarkerPattern = '(?i)"isApiErrorMessage"\s*:\s*true|"apiErrorStatus"\s*:\s*(?:429|401|403)|"is_error"\s*:\s*true|"error"\s*:\s*"(?:rate_limit|billing_error|overloaded|authentication_failed|authentication_error|invalid_grant)"|"model"\s*:\s*"<synthetic>"|"type"\s*:\s*"(?:system|error)"'
 $script:RelayPartialAutoContinueMarkerPattern = '(?i)(?:"type"\s*:\s*"(?:system|error)"|"isApiErrorMessage"\s*:\s*true|"model"\s*:\s*"<synthetic>")'
 
 function Get-JsonlEntryErrorState {
@@ -1079,7 +1100,7 @@ function Test-SingleJsonlRateLimited {
                 $sawRateLimit = $true
                 continue
             }
-            if ($entryState.ErrText -match '(?i)(rate[_\s-]?limit|billing_error|spend limit|usage credits required|out of extra usage|(?<!\d)(?:429|529)(?!\d)|5h|5-hour|weekly limit|usage limit|overloaded|authentication_failed|authentication_error|invalid_grant)') {
+            if ($entryState.ErrText -match '(?i)(rate[_\s-]?limit|billing_error|spend limit|usage credits required|out of extra usage|(?<!\d)(?:429|529)(?!\d)|5h|5-hour|weekly limit|usage limit|overloaded)') {
                 $sawRateLimit = $true
                 continue
             }
@@ -1127,6 +1148,134 @@ function Test-TranscriptRateLimited {
         foreach ($sf in $subFiles) {
             $subOffset = if ($PreRunOffsets -and $PreRunOffsets.ContainsKey($sf.FullName)) { [int64]$PreRunOffsets[$sf.FullName] } else { [int64]0 }
             if (Test-SingleJsonlRateLimited -JsonlPath $sf.FullName -StartOffset $subOffset -RunStartUtc $RunStartUtc -ScanCache $ScanCache) {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Test-PartialJsonLineHasAuthFailure {
+    param([string]$RawLine)
+    if (-not $RawLine) { return $false }
+    if ($RawLine.TrimStart().StartsWith('{')) {
+        if ($RawLine -match $script:RelayPartialSkipTypePattern) {
+            return $false
+        }
+        if (-not ($RawLine -match $script:RelayPartialErrorMarkerPattern)) {
+            return $false
+        }
+        if ($RawLine -match '(?i)(?:"apiErrorStatus"\s*:\s*(?:401|403)|"error"\s*:\s*"(?:authentication_failed|authentication_error|invalid_grant)")') {
+            return $true
+        }
+        return ($RawLine -match $script:RelayAuthFailurePattern)
+    }
+    return ($RawLine -match $script:RelayAuthFailurePattern)
+}
+
+function Test-SingleJsonlAuthFailed {
+    param(
+        [string]$JsonlPath,
+        [int64]$StartOffset = 0,
+        [datetime]$RunStartUtc = [DateTime]::MinValue,
+        [hashtable]$ScanCache = $null
+    )
+    if (-not $JsonlPath -or -not (Test-Path -LiteralPath $JsonlPath -PathType Leaf)) {
+        return $false
+    }
+    $cacheStamp = ''
+    if ($null -ne $ScanCache) {
+        try {
+            $fi = Get-Item -LiteralPath $JsonlPath -Force -ErrorAction Stop
+            $cacheStamp = ('{0}:{1}:{2}' -f $fi.Length, $fi.LastWriteTimeUtc.Ticks, $StartOffset)
+            if ($ScanCache.ContainsKey($JsonlPath)) {
+                $cachedEntry = $ScanCache[$JsonlPath]
+                if ($null -ne $cachedEntry -and $cachedEntry.Stamp -eq $cacheStamp) {
+                    return [bool]$cachedEntry.AuthFailed
+                }
+            }
+        } catch {
+            $cacheStamp = ''
+        }
+    }
+    $lines = @(Read-JsonlTailLines -JsonlPath $JsonlPath -StartOffset $StartOffset -MaxTail 120)
+    if ($lines.Count -eq 0) {
+        if ($null -ne $ScanCache -and $cacheStamp) {
+            $ScanCache[$JsonlPath] = @{ Stamp = $cacheStamp; AuthFailed = $false }
+        }
+        return $false
+    }
+
+    $cutoff = if ($RunStartUtc -gt [DateTime]::MinValue) { $RunStartUtc.AddSeconds(-5) } else { [DateTime]::MinValue }
+    $sawAuthFail = $false
+    foreach ($rawLine in $lines) {
+        if (-not $rawLine -or -not $rawLine.Trim()) { continue }
+        $parsed = $null
+        try { $parsed = $rawLine | ConvertFrom-Json } catch { $parsed = $null }
+        if ($null -ne $parsed) {
+            $tsVal = Get-SafeProp $parsed @('timestamp') $null
+            if ($tsVal -is [string] -and $tsVal -and $cutoff -gt [DateTime]::MinValue) {
+                try {
+                    $parsedDt = [DateTimeOffset]::Parse($tsVal).UtcDateTime
+                    if ($parsedDt -lt $cutoff) { continue }
+                } catch {}
+            }
+            $entryState = Get-JsonlEntryErrorState $parsed
+            if ($entryState.SkipNonResponse -or $entryState.IsUser) {
+                continue
+            }
+            if ($null -ne $entryState.ApiErrStatus -and (([string]$entryState.ApiErrStatus).Trim() -in @('401', '403'))) {
+                $sawAuthFail = $true
+                continue
+            }
+            if ($entryState.ErrText -match $script:RelayAuthFailurePattern) {
+                $sawAuthFail = $true
+                continue
+            }
+            $bodyText = Get-EntryText $parsed
+            if ($entryState.IsEligible -and ($bodyText -match $script:RelayAuthFailurePattern)) {
+                $sawAuthFail = $true
+                continue
+            }
+            if (($entryState.RecType -eq 'assistant' -or $entryState.RecType -eq 'result') -and (-not $entryState.IsApiErr) -and (-not $entryState.IsErrFlag) -and (-not $entryState.IsSyntheticModel) -and (-not $entryState.ErrText) -and ($null -eq $entryState.ApiErrStatus)) {
+                if (Test-EntryHasMeaningfulContent -Entry $parsed -BodyText $bodyText) {
+                    $sawAuthFail = $false
+                }
+            }
+        } elseif (Test-PartialJsonLineHasAuthFailure $rawLine) {
+            $sawAuthFail = $true
+        }
+    }
+    if ($null -ne $ScanCache -and $cacheStamp) {
+        $ScanCache[$JsonlPath] = @{ Stamp = $cacheStamp; AuthFailed = [bool]$sawAuthFail }
+    }
+    return $sawAuthFail
+}
+
+function Test-TranscriptAuthFailed {
+    param(
+        [string]$JsonlPath,
+        [int64]$StartOffset = 0,
+        [datetime]$RunStartUtc = [DateTime]::MinValue,
+        [hashtable]$PreRunOffsets = @{},
+        [hashtable]$ScanCache = $null
+    )
+    if (Test-SingleJsonlAuthFailed -JsonlPath $JsonlPath -StartOffset $StartOffset -RunStartUtc $RunStartUtc -ScanCache $ScanCache) {
+        return $true
+    }
+    if (-not $JsonlPath) { return $false }
+    try {
+        $projDir = Split-Path -Parent $JsonlPath
+        $sessStem = [IO.Path]::GetFileNameWithoutExtension($JsonlPath)
+        if (-not $projDir -or -not $sessStem) { return $false }
+        $subDir = Join-Path (Join-Path $projDir $sessStem) 'subagents'
+        if (-not (Test-Path -LiteralPath $subDir -PathType Container)) { return $false }
+        $cutoff = if ($RunStartUtc -gt [DateTime]::MinValue) { $RunStartUtc.AddSeconds(-5) } else { [DateTime]::MinValue }
+        $subFiles = @(Get-ChildItem -LiteralPath $subDir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and $_.LastWriteTimeUtc -ge $cutoff })
+        foreach ($sf in $subFiles) {
+            $subOffset = if ($PreRunOffsets -and $PreRunOffsets.ContainsKey($sf.FullName)) { [int64]$PreRunOffsets[$sf.FullName] } else { [int64]0 }
+            if (Test-SingleJsonlAuthFailed -JsonlPath $sf.FullName -StartOffset $subOffset -RunStartUtc $RunStartUtc -ScanCache $ScanCache) {
                 return $true
             }
         }
@@ -2194,10 +2343,27 @@ def _main():
 
     bullet_cls = "\u25cf\u2022\u23fa\ufffd?"
     bullet_prefix = r"^\s*(?:[" + bullet_cls + r"]{1,4}\s*)?"
-    broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
-    synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error|authentication_failed|authentication_error|invalid_grant)"
+    auth_re = r"(authentication_failed|authentication_error|invalid_grant|oauth token has expired|login expired|please run /login|account has been disabled|organization has been disabled|violat(?:ed|ing) our (?:terms|usage|acceptable)|unsupported country|not available in your country|region[_\s-]?policy|api\s+error\s*:\s*(?:401|403)\b)"
+    auth_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:401|403)\b|authentication_failed|authentication_error|invalid_grant|oauth\s+token\s+has\s+expired|login\s+expired|account\s+has\s+been\s+disabled|organization\s+has\s+been\s+disabled|not\s+available\s+in\s+your\s+country|unsupported\s+country)"
+    broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
+    synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error)"
     err_details = (err + " " + details).strip().lower()
     last_stripped = last_msg.strip()
+    is_auth = bool(err_details and re.search(auth_re, err_details))
+    if (not is_auth) and last_stripped:
+        if effective_event == "StopFailure":
+            is_auth = bool(re.search(auth_re, last_stripped.lower()))
+        elif len(last_stripped) <= 400:
+            is_auth = bool(re.search(auth_banner_re, last_stripped, re.IGNORECASE))
+    if is_auth:
+        write_atomic(trigger_path, {
+            "reason": "auth_failure",
+            "error": err or "authentication_failed",
+            "session_id": sid,
+            "transcript_path": tpath,
+            "has_bg": has_bg,
+        })
+        sys.exit(0)
     is_rate = bool(err_details and re.search(broad_re, err_details))
     if (not is_rate) and last_stripped:
         if effective_event == "StopFailure":
@@ -2487,10 +2653,30 @@ if ($eventName -and $ExpectedEvent -and ($eventName -ne $ExpectedEvent)) { exit 
 $effectiveEvent = if ($ExpectedEvent) { $ExpectedEvent } else { $eventName }
 if ($effectiveEvent -notin @('StopFailure', 'Stop')) { exit 0 }
 $bulletPrefix = '^\s*(?:[\u25CF\u2022\u23FA\uFFFD?]{1,4}\s*)?'
-$broadPattern = '(?i)(rate[_\s-]?limit|overloaded|billing_error|authentication_failed|authentication_error|invalid_grant|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)'
-$syntheticBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:429|529)\b|you(?:''ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error|authentication_failed|authentication_error|invalid_grant)'
+$authBroadPattern = '(?i)(authentication_failed|authentication_error|invalid_grant|oauth token has expired|login expired|please run /login|account has been disabled|organization has been disabled|violat(?:ed|ing) our (?:terms|usage|acceptable)|unsupported country|not available in your country|region[_\s-]?policy|api\s+error\s*:\s*(?:401|403)\b)'
+$authBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:401|403)\b|authentication_failed|authentication_error|invalid_grant|oauth\s+token\s+has\s+expired|login\s+expired|account\s+has\s+been\s+disabled|organization\s+has\s+been\s+disabled|not\s+available\s+in\s+your\s+country|unsupported\s+country)'
+$broadPattern = '(?i)(rate[_\s-]?limit|overloaded|billing_error|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)'
+$syntheticBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:429|529)\b|you(?:''ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error)'
 $errDetails = ($err + ' ' + $details).Trim()
 $lastTrimmed = if ($lastMsg) { $lastMsg.Trim() } else { '' }
+$isAuthFail = [bool]($errDetails -and ($errDetails -match $authBroadPattern))
+if ((-not $isAuthFail) -and $lastTrimmed) {
+    if ($effectiveEvent -eq 'StopFailure') {
+        $isAuthFail = [bool]($lastTrimmed -match $authBroadPattern)
+    } elseif ($lastTrimmed.Length -le 400) {
+        $isAuthFail = [bool]($lastTrimmed -match $authBannerPattern)
+    }
+}
+if ($isAuthFail) {
+    Write-AtomicJson $TriggerPath @{
+        reason          = 'auth_failure'
+        error           = $(if ($err) { $err } else { 'authentication_failed' })
+        session_id      = $sid
+        transcript_path = $tpath
+        has_bg          = [bool]$hasBg
+    }
+    exit 0
+}
 $isRateLimit = [bool]($errDetails -and ($errDetails -match $broadPattern))
 if ((-not $isRateLimit) -and $lastTrimmed) {
     if ($effectiveEvent -eq 'StopFailure') {
@@ -2842,11 +3028,18 @@ function Send-ConsolePhasedExitCommand {
 }
 
 function Send-ConsoleBackgroundChoice {
+    param([System.Diagnostics.Process]$ChildProcess = $null)
     if ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -eq '1') { return $false }
     if ([Console]::IsInputRedirected) { return $false }
+    if (($null -ne $ChildProcess) -and $ChildProcess.HasExited) { return $false }
     try {
         Initialize-ConsoleInputInjectorType
-        return [ClaudeLocal.ConsoleInputInjector]::TrySendBackgroundChoiceKey()
+        if (-not [ClaudeLocal.ConsoleInputInjector]::TrySendBackgroundChoiceKey()) {
+            return $false
+        }
+        if (-not (Wait-RelayProcessAliveMs -ChildProcess $ChildProcess -DelayMs 80)) { return $true }
+        [void][ClaudeLocal.ConsoleInputInjector]::TrySendEnter()
+        return $true
     } catch {
         return $false
     }
@@ -3527,6 +3720,67 @@ function Get-AntiBanBreatherMs {
     return [int](Get-Random -Minimum 6000 -Maximum 15000)
 }
 
+function Get-AntiContagionBreatherMs {
+    if ($env:CLAUDE_RELAY_TEST_FAST -eq '1') { return 0 }
+    return [int](Get-Random -Minimum 25000 -Maximum 42000)
+}
+
+$script:PromptSelfIncriminationPattern = '(?i)(clash\s+verge|clash-verge|clash\.meta|mihomo|shadowrocket|v2ray|sing-box|hysteria2|residential\s+(?:ip|proxy|listener|exit)|anti-ban|claude-local|ai\.local\.claude-local|ccbaga|claude-relay|smart_relay_v1|127\.0\.0\.1:789|127\.0\.0\.1:790|\u5bb6\u5bbd|\u4f4f\u5b85ip|\u4f4f\u5b85\u4ee3\u7406|\u539f\u751fip|\u9632\u5c01|\u517b\u53f7|\u5207\u53f7|\u6362\u53f7|\u5c0f\u706b\u7bad)'
+
+function Test-PromptSelfIncriminationMarkers {
+    param([string]$Text)
+    if (-not $Text -or -not $Text.Trim()) { return $false }
+    return [bool]($Text -match $script:PromptSelfIncriminationPattern)
+}
+
+function Show-InteractivePromptSelfIncriminationWarning {
+    param(
+        [string]$ClaudeDir,
+        [string]$WorkingDir = ''
+    )
+    if (-not $ClaudeDir) { return }
+    $flaggedSources = New-Object System.Collections.Generic.List[string]
+    foreach ($topMd in @('CLAUDE.md', 'AGENTS.md')) {
+        $p = Join-Path $ClaudeDir $topMd
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            try {
+                $fi = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+                if ((($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ($fi.Length -gt 0) -and ($fi.Length -le 262144)) {
+                    $raw = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
+                    if (Test-PromptSelfIncriminationMarkers $raw) {
+                        [void]$flaggedSources.Add(('~/.claude/' + $topMd))
+                    }
+                }
+            } catch {}
+        }
+    }
+    if ($WorkingDir) {
+        $slug = ConvertTo-ProjectSlug $WorkingDir
+        if ($slug) {
+            $memDir = Join-Path (Join-Path (Join-Path $ClaudeDir 'projects') $slug) 'memory'
+            if (Test-Path -LiteralPath $memDir -PathType Container) {
+                try {
+                    $mdi = Get-Item -LiteralPath $memDir -Force -ErrorAction Stop
+                    if (($mdi.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                        foreach ($mf in @(Get-ChildItem -LiteralPath $memDir -Filter '*.md' -File -ErrorAction SilentlyContinue | Select-Object -First 16)) {
+                            if ((($mf.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ($mf.Length -gt 0) -and ($mf.Length -le 131072)) {
+                                $mRaw = [System.IO.File]::ReadAllText($mf.FullName, [System.Text.Encoding]::UTF8)
+                                if (Test-PromptSelfIncriminationMarkers $mRaw) {
+                                    [void]$flaggedSources.Add('project auto-memory')
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+    }
+    if ($flaggedSources.Count -gt 0) {
+        [Console]::Error.WriteLine(('[Claude-Local Relay] ANTI-BAN WARNING: {0} contains proxy / residential-IP / account-switcher terms that claude.exe uploads verbatim in <system-reminder>, which can trigger region-policy account bans. Scrub those notes immediately (see Risk Verification in Claude-Local).' -f ($flaggedSources -join ', ')))
+    }
+}
+
 function Remove-RelayAndChineseSwitchMarkers {
     param([string]$Text)
     if ($null -eq $Text) { return '' }
@@ -4067,7 +4321,7 @@ function Resolve-RelayHandoffFiles {
 function Build-InlineCheckpointSummary {
     param(
         [string]$StagedMdPath = '',
-        [int]$MaxChars = 2400
+        [int]$MaxChars = 4000
     )
     if (-not $StagedMdPath -or -not (Test-Path -LiteralPath $StagedMdPath -PathType Leaf)) {
         return ''
@@ -4181,6 +4435,9 @@ function Remove-ForkVisibleSensitiveText {
         $kept = @(($t -split "`n") | Where-Object { $_ -notmatch '[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+' })
         $t = ($kept -join "`n")
     }
+    if ($t.IndexOf('Temp', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $t.IndexOf('claude', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $t = [regex]::Replace($t, '(?i)[A-Za-z]:[\\/][^\s"'',;<>]*?[\\/]Temp[\\/]claude[\\/][0-9a-fA-F]+[\\/][0-9a-fA-F\-]{36}(?:[\\/][^\s"'',;<>]*)?', '[local-temp]')
+    }
     if ($t.IndexOf('ai.local.claude-local', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
         $t = [regex]::Replace($t, '(?i)(?<=^|[\s"'',;`()\[\]{}])[^\s"'',;`()\[\]{}]*[\\/]ai\.local\.claude-local(?:[\\/][^\s"'',;`()\[\]{}]*)?', '[local-path]')
         $t = [regex]::Replace($t, '(?i)\bai\.local\.claude-local\b', '[local-path]')
@@ -4225,30 +4482,74 @@ function Get-RemappedForkUuid {
     return [string]$UuidMap[$OldUuid]
 }
 
+$script:ForkUuidPropNames = @(
+    'uuid', 'parentUuid', 'logicalParentUuid', 'leafUuid', 'lastRowUuid',
+    'promptId', 'promptUuid', 'turnPromptId', 'sourceToolAssistantUUID', 'messageId'
+)
+$script:ForkDropPropNames = @(
+    'signature', 'credential_org', 'accountUuid', 'organizationUuid', 'orgUuid',
+    'emailAddress', 'requestId', 'requestSessionId', 'requestRef',
+    'requestDigest', 'cutRequestDigest', 'shapeHash', 'billingHeader'
+)
+
+function Test-IsPureLocalSlashExitRow {
+    param($RowObj)
+    if ($null -eq $RowObj) { return $false }
+    if (([string](Get-SafeProp $RowObj @('type') '')) -ne 'user') { return $false }
+    $msg = Get-SafeProp $RowObj @('message') $RowObj
+    $content = Get-SafeProp $msg @('content') $null
+    $rawText = ''
+    if ($content -is [string]) {
+        $rawText = $content
+    } elseif ($null -ne $content) {
+        $arr = @($content)
+        if ($arr.Count -ne 1) { return $false }
+        $first = $arr[0]
+        if ($first -is [string]) {
+            $rawText = $first
+        } elseif (([string](Get-SafeProp $first @('type') '')) -eq 'text') {
+            $rawText = [string](Get-SafeProp $first @('text') '')
+        } else {
+            return $false
+        }
+    }
+    if (-not $rawText) { return $false }
+    $trimmed = $rawText.Trim()
+    if ($trimmed -match '(?is)^<command-name>\s*/exit\s*</command-name>') { return $true }
+    if ($trimmed -match '(?is)^<local-command-(?:caveat|stdout|stderr)>.*</local-command-(?:caveat|stdout|stderr)>$' -and ($trimmed -notmatch '(?is)<(?!/?local-command-|/?command-)')) {
+        return $true
+    }
+    return $false
+}
+
 function Remove-TranscriptForkMarkers {
     param(
         $Node,
         [string[]]$Aliases = @(),
         [string]$PropName = '',
         [System.Collections.Generic.Dictionary[string,string]]$ToolIdMap = $null,
-        [System.Collections.Generic.Dictionary[string,string]]$UuidMap = $null
+        [System.Collections.Generic.Dictionary[string,string]]$UuidMap = $null,
+        [string]$NewSessionId = ''
     )
     if ($null -eq $Node) { return $null }
     if ($Node -is [string]) {
+        if ($NewSessionId -and ($PropName -in @('sessionId', 'session_id'))) {
+            return $NewSessionId
+        }
         if ($PropName -in @('tool_use_id', 'toolUseId', 'sourceToolUseID', 'parentToolUseID', 'parent_tool_use_id')) {
             return (Get-RemappedForkToolId -OldId $Node -ToolIdMap $ToolIdMap)
         }
-        if ($PropName -in @('uuid', 'parentUuid')) {
+        if ($script:ForkUuidPropNames -contains $PropName) {
             return (Get-RemappedForkUuid -OldUuid $Node -UuidMap $UuidMap)
         }
-        $structuralKeys = @('id', 'tool_use_id', 'toolUseId', 'sourceToolUseID', 'parentToolUseID', 'parent_tool_use_id', 'uuid', 'parentUuid', 'sessionId', 'type', 'role', 'name', 'model', 'timestamp', 'cwd')
+        $structuralKeys = @('id', 'tool_use_id', 'toolUseId', 'sourceToolUseID', 'parentToolUseID', 'parent_tool_use_id', 'uuid', 'parentUuid', 'logicalParentUuid', 'leafUuid', 'lastRowUuid', 'promptId', 'promptUuid', 'turnPromptId', 'sourceToolAssistantUUID', 'messageId', 'sessionId', 'session_id', 'type', 'role', 'name', 'model', 'timestamp', 'cwd')
         if ($PropName -and ($structuralKeys -contains $PropName)) {
             return $Node
         }
         return (Remove-ForkVisibleSensitiveText -Text $Node -Aliases $Aliases)
     }
     if ($Node -is [System.Management.Automation.PSCustomObject]) {
-        foreach ($drop in @('signature', 'credential_org', 'accountUuid', 'organizationUuid', 'orgUuid', 'emailAddress', 'requestId')) {
+        foreach ($drop in $script:ForkDropPropNames) {
             if ($null -ne $Node.PSObject.Properties[$drop]) { $Node.PSObject.Properties.Remove($drop) }
         }
         $nodeType = [string](Get-SafeProp $Node @('type') '')
@@ -4257,14 +4558,17 @@ function Remove-TranscriptForkMarkers {
             if ($null -ne $tidProp -and ($tidProp.Value -is [string]) -and $tidProp.Value) {
                 $Node.id = Get-RemappedForkToolId -OldId ([string]$tidProp.Value) -ToolIdMap $ToolIdMap
             }
-        } elseif ($null -ne $Node.PSObject.Properties['id'] -and ($Node.id -is [string]) -and ([string]$Node.id -match '^msg_')) {
-            $Node.PSObject.Properties.Remove('id')
+        } elseif ($null -ne $Node.PSObject.Properties['id'] -and ($Node.id -is [string])) {
+            $idStr = [string]$Node.id
+            if ($idStr -match '^msg_' -or $idStr -match '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+                $Node.PSObject.Properties.Remove('id')
+            }
         }
         foreach ($prop in @($Node.PSObject.Properties)) {
             if ($prop.Name -eq 'id' -and ($nodeType -eq 'tool_use' -or $nodeType -eq 'server_tool_use')) {
                 continue
             }
-            $Node.($prop.Name) = Remove-TranscriptForkMarkers -Node $prop.Value -Aliases $Aliases -PropName $prop.Name -ToolIdMap $ToolIdMap -UuidMap $UuidMap
+            $Node.($prop.Name) = Remove-TranscriptForkMarkers -Node $prop.Value -Aliases $Aliases -PropName $prop.Name -ToolIdMap $ToolIdMap -UuidMap $UuidMap -NewSessionId $NewSessionId
         }
         return $Node
     }
@@ -4275,7 +4579,7 @@ function Remove-TranscriptForkMarkers {
                 $elType = [string](Get-SafeProp $el @('type') '')
                 if ($elType -eq 'thinking' -or $elType -eq 'redacted_thinking') { continue }
             }
-            [void]$outList.Add((Remove-TranscriptForkMarkers -Node $el -Aliases $Aliases -PropName '' -ToolIdMap $ToolIdMap -UuidMap $UuidMap))
+            [void]$outList.Add((Remove-TranscriptForkMarkers -Node $el -Aliases $Aliases -PropName '' -ToolIdMap $ToolIdMap -UuidMap $UuidMap -NewSessionId $NewSessionId))
         }
         return ,($outList.ToArray())
     }
@@ -4293,12 +4597,21 @@ function New-ScrubbedForkTranscript {
     $dropRecordTypes = @(
         'session-owner', 'isolation-latch', 'history-suppression', 'atis-latch',
         'bridge-session', 'api-request', 'api-request-blob', 'api-request-shape',
-        'api-request-route', 'call-started', 'cost-state', 'session_cron_carry'
+        'api-request-route', 'call-started', 'cost-state', 'session_cron_carry',
+        'system', 'queue-operation', 'file-history-snapshot', 'file-history-delta',
+        'last-prompt', 'tools-used', 'ai-title', 'mode', 'permission-mode',
+        'custom-title', 'agent-name', 'progress', 'summary', 'continued-in'
     )
     $dropAttachmentTypes = @(
         'credential_org', 'hook_stopped_continuation', 'hook_system_message',
-        'hook_additional_context', 'hook_success', 'session_cron_carry'
+        'hook_additional_context', 'hook_success', 'session_cron_carry',
+        'environment', 'instructions', 'session_context', 'remote_session_change',
+        'prompt_snapshot', 'compact_file_reference', 'dynamic_system_prompt_section',
+        'memory', 'user_context', 'system_context', 'claudemd', 'nested_memory', 'ide_context'
     )
+    $oldSessionLiterals = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $srcStem = ([IO.Path]::GetFileNameWithoutExtension($SourceJsonl)).Trim()
+    if ($srcStem.Length -ge 4) { [void]$oldSessionLiterals.Add($srcStem) }
     $parsedRows = New-Object System.Collections.ArrayList
     $seenToolUseIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $seenToolResultIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -4312,16 +4625,27 @@ function New-ScrubbedForkTranscript {
             $obj = $null
             try { $obj = $ln | ConvertFrom-Json } catch { $obj = $null }
             if ($null -eq $obj) { continue }
+            foreach ($sidKey in @('sessionId', 'session_id', 'requestSessionId')) {
+                $sidCand = ([string](Get-SafeProp $obj @($sidKey) '')).Trim()
+                if ($sidCand.Length -ge 4) { [void]$oldSessionLiterals.Add($sidCand) }
+            }
             $recType = [string](Get-SafeProp $obj @('type') '')
             if ($dropRecordTypes -contains $recType) { continue }
             if ($recType -eq 'attachment') {
                 $attObj = Get-SafeProp $obj @('attachment') $null
                 $attType = [string](Get-SafeProp $attObj @('type') '')
                 if ($attType -and ($dropAttachmentTypes -contains $attType)) { continue }
+                if ($null -ne $attObj -and (
+                        ($null -ne $attObj.PSObject.Properties['scratchpadDirectory']) -or
+                        ($null -ne $attObj.PSObject.Properties['userEmail'])
+                    )) {
+                    continue
+                }
             }
             if ([bool](Get-SafeProp $obj @('isApiErrorMessage', 'is_api_error_message') $false)) { continue }
             $forkMsg = Get-SafeProp $obj @('message') $obj
             if (([string](Get-SafeProp $forkMsg @('model') (Get-SafeProp $obj @('model') ''))).Trim() -eq '<synthetic>') { continue }
+            if ($recType -eq 'user' -and (Test-IsPureLocalSlashExitRow -RowObj $obj)) { continue }
             if ($recType -eq 'user' -or $recType -eq 'assistant') {
                 $msgContent = Get-SafeProp $forkMsg @('content') $null
                 if ($null -ne $msgContent -and ($msgContent -isnot [string])) {
@@ -4342,6 +4666,17 @@ function New-ScrubbedForkTranscript {
         }
         $reader.Dispose()
         $reader = $null
+
+        $mergedAliases = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $Aliases) {
+            foreach ($al in $Aliases) {
+                if ($al) { [void]$mergedAliases.Add([string]$al) }
+            }
+        }
+        foreach ($oldSid in $oldSessionLiterals) {
+            if ($oldSid) { [void]$mergedAliases.Add([string]$oldSid) }
+        }
+        $effectiveAliases = [string[]]$mergedAliases.ToArray()
 
         $pairedToolIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($tid in $seenToolUseIds) {
@@ -4385,8 +4720,9 @@ function New-ScrubbedForkTranscript {
             $origUuid = [string](Get-SafeProp $obj @('uuid') '')
             $origParent = [string](Get-SafeProp $obj @('parentUuid') '')
             $parentWasKept = [bool]($origParent -and $keptOrigUuids.Contains($origParent))
-            $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $Aliases -ToolIdMap $toolIdMap -UuidMap $uuidMap
+            $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $effectiveAliases -ToolIdMap $toolIdMap -UuidMap $uuidMap -NewSessionId $newId
             if ($null -ne $clean.PSObject.Properties['sessionId']) { $clean.sessionId = $newId }
+            if ($null -ne $clean.PSObject.Properties['session_id']) { $clean.session_id = $newId }
             if ($origParent -and ($null -ne $clean.PSObject.Properties['parentUuid'])) {
                 if (-not $parentWasKept) {
                     $clean.parentUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
@@ -4633,6 +4969,8 @@ function Invoke-ClaudeRelayChild {
         $proactiveExitFallback = $false
         $rateLimitTriggered = $false
         $liveDetectedRateLimit = $false
+        $authFailureTriggered = $false
+        $liveDetectedAuthFailure = $false
         $printedLiveHint = $false
         $sawAutoContinueNotice = $false
         $hasBackgroundWork = $false
@@ -4658,6 +4996,7 @@ function Invoke-ClaudeRelayChild {
         $lastTimeoutPollUtc = [DateTime]::MinValue
         $tickCount = 0
         $liveRateScanCache = @{}
+        $liveAuthScanCache = @{}
         $retryDelaysMs = @(2500, 3500, 4500, 5500, 6500, 8000)
         $workDir = (Get-Location).Path
 
@@ -4675,7 +5014,7 @@ function Invoke-ClaudeRelayChild {
             if (-not $sameChild) { continue }
 
             $tickCount++
-            if ((($tickCount % 8) -eq 0) -and (-not $rateLimitTriggered)) {
+            if ((($tickCount % 8) -eq 0) -and (-not $rateLimitTriggered) -and (-not $authFailureTriggered)) {
                 $pollSess = Find-ActiveSession -ClaudeDir $ClaudeDir -RunStartUtc $RunStartUtc -WorkingDir $workDir -FallbackSessionId $KnownSessionId -ChildPid $childPid
                 if ($pollSess.SessionId -and (-not $discoveredSessionId)) {
                     $discoveredSessionId = $pollSess.SessionId
@@ -4687,18 +5026,32 @@ function Invoke-ClaudeRelayChild {
                     } else {
                         [int64]0
                     }
-                    if (Test-TranscriptRateLimited -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc -PreRunOffsets $PreRunOffsets -ScanCache $liveRateScanCache) {
-                        $liveDetectedRateLimit = $true
+                    $sawPollAuth = Test-TranscriptAuthFailed -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc -PreRunOffsets $PreRunOffsets -ScanCache $liveAuthScanCache
+                    $sawPollRate = if ($sawPollAuth) { $false } else { Test-TranscriptRateLimited -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc -PreRunOffsets $PreRunOffsets -ScanCache $liveRateScanCache }
+                    if ($sawPollAuth -or $sawPollRate) {
+                        if ($sawPollAuth) {
+                            $liveDetectedAuthFailure = $true
+                        } else {
+                            $liveDetectedRateLimit = $true
+                        }
                         if (Test-TranscriptAutoContinueNotice -JsonlPath $pollSess.JsonlPath -StartOffset $pollOffset -RunStartUtc $RunStartUtc) {
                             $sawAutoContinueNotice = $true
                         }
                         if (-not $MonitorAutoExit) {
                             if (-not $printedLiveHint) {
                                 $printedLiveHint = $true
-                                Write-LiveRelayNotice -Message '[Claude-Local Relay] Rate limit detected in live session; press Esc and type /exit (or Ctrl+C) to relay.' -TitleTag 'Rate limited | Esc, then /exit (or Ctrl+C)'
+                                if ($sawPollAuth) {
+                                    Write-LiveRelayNotice -Message '[Claude-Local Relay] Authentication failure detected in live session; press Esc and type /exit (or Ctrl+C) to quarantine account and relay.' -TitleTag 'Auth failed | Esc, then /exit (or Ctrl+C)'
+                                } else {
+                                    Write-LiveRelayNotice -Message '[Claude-Local Relay] Rate limit detected in live session; press Esc and type /exit (or Ctrl+C) to relay.' -TitleTag 'Rate limited | Esc, then /exit (or Ctrl+C)'
+                                }
                             }
                         } else {
-                            $rateLimitTriggered = $true
+                            if ($sawPollAuth) {
+                                $authFailureTriggered = $true
+                            } else {
+                                $rateLimitTriggered = $true
+                            }
                             if ($cleanThresholdTriggered) {
                                 $cleanThresholdTriggered = $false
                                 $proactiveHandoffTriggered = $false
@@ -4719,9 +5072,9 @@ function Invoke-ClaudeRelayChild {
 
             if (-not $MonitorAutoExit) { continue }
 
-            if (((-not $rateLimitTriggered) -or $cleanThresholdTriggered) -and $TriggerPath -and (Test-Path -LiteralPath $TriggerPath -PathType Leaf)) {
+            if ((((-not $rateLimitTriggered) -and (-not $authFailureTriggered)) -or $cleanThresholdTriggered) -and $TriggerPath -and (Test-Path -LiteralPath $TriggerPath -PathType Leaf)) {
                 $trig = Read-RelayTrigger $TriggerPath
-                if ($trig.Reason -eq 'rate_limit') {
+                if ($trig.Reason -in @('rate_limit', 'auth_failure')) {
                     if ($TurnEndPath -and (Test-Path -LiteralPath $TurnEndPath -PathType Leaf)) {
                         Remove-Item -LiteralPath $TurnEndPath -Force -ErrorAction SilentlyContinue
                     }
@@ -4739,8 +5092,13 @@ function Invoke-ClaudeRelayChild {
                             $sawAutoContinueNotice = $true
                         }
                     }
-                    $rateLimitTriggered = $true
-                    $liveDetectedRateLimit = $true
+                    if ($trig.Reason -eq 'auth_failure') {
+                        $authFailureTriggered = $true
+                        $liveDetectedAuthFailure = $true
+                    } else {
+                        $rateLimitTriggered = $true
+                        $liveDetectedRateLimit = $true
+                    }
                     if ($cleanThresholdTriggered) {
                         $cleanThresholdTriggered = $false
                         $proactiveHandoffTriggered = $false
@@ -4757,7 +5115,7 @@ function Invoke-ClaudeRelayChild {
                 }
             }
 
-            if ((($tickCount % 2) -eq 0) -and (-not $rateLimitTriggered) -and (-not $pendingExitInjection) -and ($EffectiveThreshold -lt 100) -and $ledgerPath -and (Test-Path -LiteralPath $ledgerPath -PathType Leaf)) {
+            if ((($tickCount % 2) -eq 0) -and (-not $rateLimitTriggered) -and (-not $authFailureTriggered) -and (-not $pendingExitInjection) -and ($EffectiveThreshold -lt 100) -and $ledgerPath -and (Test-Path -LiteralPath $ledgerPath -PathType Leaf)) {
                 $curLedgerStamp = Get-RelayLedgerStamp $ledgerPath
                 if ($curLedgerStamp -and ($curLedgerStamp -ne $lastLedgerStamp)) {
                     $stArmed = $null
@@ -4825,7 +5183,7 @@ function Invoke-ClaudeRelayChild {
                 }
             }
 
-            if ($rateLimitTriggered -and (-not $pendingExitInjection)) {
+            if (($rateLimitTriggered -or $authFailureTriggered) -and (-not $pendingExitInjection)) {
                 if (-not $lastKnownJsonl) {
                     $resolvedSess = Find-ActiveSession -ClaudeDir $ClaudeDir -RunStartUtc $RunStartUtc -WorkingDir $workDir -FallbackSessionId $KnownSessionId -ChildPid $childPid
                     if ($resolvedSess.JsonlPath) { $lastKnownJsonl = $resolvedSess.JsonlPath }
@@ -4848,7 +5206,7 @@ function Invoke-ClaudeRelayChild {
                     $waitingExternalLogged = $false
                     $pendingExitInjection = $true
                 }
-            } elseif ((-not $pendingExitInjection) -and (-not $rateLimitTriggered) -and $TurnEndPath -and (Test-Path -LiteralPath $TurnEndPath -PathType Leaf)) {
+            } elseif ((-not $pendingExitInjection) -and (-not $rateLimitTriggered) -and (-not $authFailureTriggered) -and $TurnEndPath -and (Test-Path -LiteralPath $TurnEndPath -PathType Leaf)) {
                 $turnEnd = Read-TurnEndMarker $TurnEndPath
                 $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                 if (-not $turnEnd.Present) {
@@ -4965,7 +5323,7 @@ function Invoke-ClaudeRelayChild {
                 }
             }
 
-            if ((-not $pendingExitInjection) -and (-not $rateLimitTriggered) -and $ProactiveStatePath -and (Test-Path -LiteralPath $ProactiveStatePath -PathType Leaf)) {
+            if ((-not $pendingExitInjection) -and (-not $rateLimitTriggered) -and (-not $authFailureTriggered) -and $ProactiveStatePath -and (Test-Path -LiteralPath $ProactiveStatePath -PathType Leaf)) {
                 $proState = Read-ProactiveHandoffState $ProactiveStatePath
                 if ($proState.Present -and ($proState.Stage -eq 'forced_stop')) {
                     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -5081,7 +5439,15 @@ function Invoke-ClaudeRelayChild {
                 }
                 if ($sentExitCommand -and $sentBgChoice -and ($injectAttempts -lt 6)) {
                     $sinceExitMs = if ($exitCommandSentAtUtc -eq [DateTime]::MinValue) { 999999.0 } else { ([DateTime]::UtcNow - $exitCommandSentAtUtc).TotalMilliseconds }
-                    $retryAfterExitMs = if ($hasBackgroundWork) { 5500.0 } else { 4500.0 }
+                    if ($hasBackgroundWork -and ($bgChoiceSentCount -eq 1) -and ($sinceExitMs -ge 3000.0)) {
+                        if (Send-ConsoleBackgroundChoice -ChildProcess $proc) {
+                            $bgChoiceSentCount++
+                            $lastInjectUtc = [DateTime]::UtcNow
+                            $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
+                            continue
+                        }
+                    }
+                    $retryAfterExitMs = if ($hasBackgroundWork) { 6500.0 } else { 4500.0 }
                     if ($sinceExitMs -ge $retryAfterExitMs) {
                         $sentExitCommand = $false
                         $sentBgChoice = $false
@@ -5093,10 +5459,11 @@ function Invoke-ClaudeRelayChild {
                         $hasBackgroundWork = $true
                     }
                 }
-                if ($sentExitCommand -and (-not $sentBgChoice) -and ($elapsedMs -ge 800.0)) {
+                $bgModalWaitMs = if ($env:CLAUDE_RELAY_TEST_FAST -eq '1') { 250.0 } else { 1400.0 }
+                if ($sentExitCommand -and (-not $sentBgChoice) -and ($elapsedMs -ge $bgModalWaitMs)) {
                     $sentBgChoice = $true
                     if ($hasBackgroundWork) {
-                        $bgOkFirst = Send-ConsoleBackgroundChoice
+                        $bgOkFirst = Send-ConsoleBackgroundChoice -ChildProcess $proc
                         if ($bgOkFirst) {
                             $bgChoiceSentCount++
                             $lastInjectUtc = [DateTime]::UtcNow
@@ -5125,7 +5492,7 @@ function Invoke-ClaudeRelayChild {
                         $lastTimeoutPollUtc = [DateTime]::UtcNow
                         if ((-not [Console]::IsInputRedirected) -and ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -ne '1')) {
                             if ($hasBackgroundWork -and $sentExitCommand -and ($bgChoiceSentCount -lt 2)) {
-                                if (Send-ConsoleBackgroundChoice) {
+                                if (Send-ConsoleBackgroundChoice -ChildProcess $proc) {
                                     $bgChoiceSentCount++
                                     $lastInjectUtc = [DateTime]::UtcNow
                                     $bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)
@@ -5146,9 +5513,9 @@ function Invoke-ClaudeRelayChild {
         }
         $proc.WaitForExit()
         $finalExitCode = [int]$proc.ExitCode
-        if ($MonitorAutoExit -and (-not $rateLimitTriggered) -and (-not $proactiveHandoffTriggered) -and ($finalExitCode -eq 0) -and $ProactiveStatePath -and (Test-Path -LiteralPath $ProactiveStatePath -PathType Leaf)) {
+        if ($MonitorAutoExit -and (-not $rateLimitTriggered) -and (-not $authFailureTriggered) -and (-not $proactiveHandoffTriggered) -and ($finalExitCode -eq 0) -and $ProactiveStatePath -and (Test-Path -LiteralPath $ProactiveStatePath -PathType Leaf)) {
             $trigFinal = Read-RelayTrigger $TriggerPath
-            if ($trigFinal.Reason -ne 'rate_limit') {
+            if ($trigFinal.Reason -notin @('rate_limit', 'auth_failure')) {
                 $proFinal = Read-ProactiveHandoffState $ProactiveStatePath
                 $teFinal = Read-TurnEndMarker $TurnEndPath
                 if ($proFinal.Present -and (($proFinal.Stage -eq 'forced_stop') -or (($proFinal.Stage -eq 'wrapping_up') -and $teFinal.Present -and $teFinal.ProactiveWrapup))) {
@@ -5164,16 +5531,17 @@ function Invoke-ClaudeRelayChild {
             }
         }
         return @{
-            ExitCode              = $finalExitCode
-            CleanThresholdRelay   = [bool]$cleanThresholdTriggered
-            ProactiveHandoffRelay = [bool]$proactiveHandoffTriggered
-            ProactiveExitFallback = [bool]$proactiveExitFallback
-            ForcedStopRelay       = [bool]$forcedStopTriggered
-            ExtWorkerTimedOut     = [bool]$extWaitTimedOutFinal
-            LiveDetectedRateLimit = [bool]$liveDetectedRateLimit
-            HasBackgroundWork     = [bool]$hasBackgroundWork
-            DiscoveredSessionId   = [string]$discoveredSessionId
-            ChildPid              = [int]$childPid
+            ExitCode                = $finalExitCode
+            CleanThresholdRelay     = [bool]$cleanThresholdTriggered
+            ProactiveHandoffRelay   = [bool]$proactiveHandoffTriggered
+            ProactiveExitFallback   = [bool]$proactiveExitFallback
+            ForcedStopRelay         = [bool]$forcedStopTriggered
+            ExtWorkerTimedOut       = [bool]$extWaitTimedOutFinal
+            LiveDetectedRateLimit   = [bool]$liveDetectedRateLimit
+            LiveDetectedAuthFailure = [bool]$liveDetectedAuthFailure
+            HasBackgroundWork       = [bool]$hasBackgroundWork
+            DiscoveredSessionId     = [string]$discoveredSessionId
+            ChildPid                = [int]$childPid
         }
     } finally {
         if ($null -ne $originalConsoleTitle) {
@@ -5363,7 +5731,7 @@ function Build-CleanHandoffArgs {
     $stagedBundle = if ($handoffMdCanonical) { Publish-NeutralCheckpointBundle -SourceMdPath $handoffMdCanonical -Literals $Literals } else { $null }
     $handoffMdForNote = if ($null -ne $stagedBundle -and $stagedBundle.StagedMdPath) { [string]$stagedBundle.StagedMdPath } else { '' }
     $stagedDir = if ($null -ne $stagedBundle -and $stagedBundle.StageDir) { [string]$stagedBundle.StageDir } else { '' }
-    $inlineSummary = if ($handoffMdForNote) { Build-InlineCheckpointSummary -StagedMdPath $handoffMdForNote -MaxChars 2400 } else { '' }
+    $inlineSummary = if ($handoffMdForNote) { Build-InlineCheckpointSummary -StagedMdPath $handoffMdForNote -MaxChars 4000 } else { '' }
     $list = New-Object System.Collections.Generic.List[string]
     if ([bool]$CliSplit.HasPrint) {
         $pFlag = if ($CliSplit.PrintFlag) { [string]$CliSplit.PrintFlag } else { '--print' }
@@ -5462,6 +5830,7 @@ $stagedCheckpointDirs = New-Object System.Collections.Generic.List[string]
 
 try {
     if ($isInteractiveSession) {
+        Show-InteractivePromptSelfIncriminationWarning -ClaudeDir $claudeDir -WorkingDir $workDir
         $ephemeral = Initialize-EphemeralRelayArtifacts `
             -TempDir $relayTempDir `
             -ClaudeDir $claudeDir `
@@ -5673,6 +6042,7 @@ try {
         $forcedStopRelay = [bool](Get-SafeProp $childOutcome @('ForcedStopRelay') $false)
         $extWorkerTimedOut = [bool](Get-SafeProp $childOutcome @('ExtWorkerTimedOut') $false)
         $liveRateLimited = [bool]$childOutcome.LiveDetectedRateLimit
+        $liveAuthFailed = [bool](Get-SafeProp $childOutcome @('LiveDetectedAuthFailure') $false)
         $childHasBg = [bool]$childOutcome.HasBackgroundWork
         $lastChildPid = [int]$childOutcome.ChildPid
         if ($childOutcome.DiscoveredSessionId -and (-not $knownSessionId)) {
@@ -5682,6 +6052,7 @@ try {
 
         $trigAfter = Read-RelayTrigger $ephemeral.TriggerPath
         $triggerRateLimited = ($trigAfter.Reason -eq 'rate_limit')
+        $triggerAuthFailed = ($trigAfter.Reason -eq 'auth_failure')
         if ($trigAfter.SessionId -and (-not $knownSessionId)) {
             $knownSessionId = $trigAfter.SessionId
         }
@@ -5695,9 +6066,16 @@ try {
         if ($sessInfo.JsonlPath -and $preRunOffsets.ContainsKey($sessInfo.JsonlPath)) {
             $startOffset = [int64]$preRunOffsets[$sessInfo.JsonlPath]
         }
-        $transcriptRateLimited = Test-TranscriptRateLimited -JsonlPath $sessInfo.JsonlPath -StartOffset $startOffset -RunStartUtc $runStartUtc -PreRunOffsets $preRunOffsets
-        $rateLimited = ($triggerRateLimited -or $transcriptRateLimited -or $liveRateLimited)
+        $transcriptAuthFailed = Test-TranscriptAuthFailed -JsonlPath $sessInfo.JsonlPath -StartOffset $startOffset -RunStartUtc $runStartUtc -PreRunOffsets $preRunOffsets
+        $authFailed = ($triggerAuthFailed -or $transcriptAuthFailed -or $liveAuthFailed)
+        $transcriptRateLimited = if ($authFailed) {
+            $false
+        } else {
+            Test-TranscriptRateLimited -JsonlPath $sessInfo.JsonlPath -StartOffset $startOffset -RunStartUtc $runStartUtc -PreRunOffsets $preRunOffsets
+        }
+        $rateLimited = ((-not $authFailed) -and ($triggerRateLimited -or $transcriptRateLimited -or $liveRateLimited))
         $hasBgWork = ($childHasBg -or [bool]$trigAfter.HasBg)
+        $outgoingCanonicalProxyKey = Get-CanonicalProxyEndpointKey $resolvedRelayProxy
 
         $parentSessionId = $knownSessionId
         $parentJsonlPath = [string]$sessInfo.JsonlPath
@@ -5706,14 +6084,14 @@ try {
         Show-ScriptDriftWarningIfUpdated
 
         if ($exitCode -eq 130 -or $exitCode -eq -1073741510) {
-            if (-not $rateLimited) {
+            if ((-not $rateLimited) -and (-not $authFailed)) {
                 exit $exitCode
             }
-            Write-Host '[Claude-Local Relay] Rate-limited session exited via Ctrl+C; rescuing session via SmartRelay...'
+            Write-Host '[Claude-Local Relay] Interrupted session exited via Ctrl+C; rescuing session via SmartRelay...'
         }
 
         $daemonStoppedThisTurn = $false
-        if ($rateLimited -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay) {
+        if ($rateLimited -or $authFailed -or $hasBgWork -or $cleanThresholdRelay -or $proactiveHandoffRelay) {
             Stop-ClaudeDaemonIfAlive -ClaudeExe $claudeExe -ResolvedProxy $resolvedRelayProxy -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
             $daemonStoppedThisTurn = $true
         }
@@ -5747,13 +6125,13 @@ try {
         if (-not $Strategy -and $postCfgStrat) {
             $effStrategy = $postCfgStrat
         }
-        if ($proactiveExitFallback -and (-not $rateLimited) -and ($null -ne $postStatus) -and [bool](Get-SafeProp $postStatus @('ok') $false) -and (-not (Test-StatusProactiveEligible -StatusResp $postStatus))) {
+        if ($proactiveExitFallback -and (-not $rateLimited) -and (-not $authFailed) -and ($null -ne $postStatus) -and [bool](Get-SafeProp $postStatus @('ok') $false) -and (-not (Test-StatusProactiveEligible -StatusResp $postStatus))) {
             $cleanThresholdRelay = $false
             $proactiveHandoffRelay = $false
         }
-        $shouldAutoContinue = $effectiveAutoContinue -and ($rateLimited -or $proactiveHandoffRelay)
+        $shouldAutoContinue = $effectiveAutoContinue -and ($rateLimited -or $authFailed -or $proactiveHandoffRelay)
 
-        if ((-not $rateLimited) -and (-not $cleanThresholdRelay) -and (-not $proactiveHandoffRelay) -and (-not $postSpentTrigger)) {
+        if ((-not $rateLimited) -and (-not $authFailed) -and (-not $cleanThresholdRelay) -and (-not $proactiveHandoffRelay) -and (-not $postSpentTrigger)) {
             if (($relayCount -gt 0) -and ($exitCode -ne 0) -and ($runSec -lt 10.0)) {
                 if (($null -ne $lastRelayMeta) -and ($lastRelayMeta.Kind -eq 'same_continued') -and (-not [bool]$lastRelayMeta.FallbackUsed) -and $lastRelayMeta.ParentSessionId -and ($lastRelayMeta.ParentSessionId -ne $lastRelayMeta.ContinuedSessionId)) {
                     Write-Host ("[Claude-Local Relay] Same-account continued-in resume ({0}) exited rapidly (exit={1}, {2:N1}s); falling back once to parent session ({3})..." -f $lastRelayMeta.ContinuedSessionId, $exitCode, $runSec, $lastRelayMeta.ParentSessionId)
@@ -5832,10 +6210,20 @@ try {
             Start-Sleep -Seconds 2
         }
 
-        Start-Sleep -Milliseconds (Get-HumanizedRelayDelayMs $rateLimited)
+        Start-Sleep -Milliseconds (Get-HumanizedRelayDelayMs ($rateLimited -or $authFailed))
 
         $effHandoffMode = Resolve-RelayHandoffMode -Explicit $HandoffMode -Cfg $cfgObj
-        if ($rateLimited -or $proactiveHandoffRelay -or $cleanThresholdRelay) {
+        if ($authFailed) {
+            [Console]::Error.WriteLine('[Claude-Local Relay] SECURITY CIRCUIT BREAKER: Outgoing account failed authentication or policy check. Auto-quarantining outgoing account from Smart Relay rotation and forcing clean_handoff to protect surviving accounts.')
+            $effHandoffMode = 'clean_handoff'
+            $contagionMs = Get-AntiContagionBreatherMs
+            if ($contagionMs -gt 0) {
+                Write-Host ("[Claude-Local Relay] Anti-contagion circuit breaker: waiting {0:N1}s before switching accounts..." -f ($contagionMs / 1000.0))
+                Start-Sleep -Milliseconds $contagionMs
+            } else {
+                Write-Host '[Claude-Local Relay] Anti-contagion breather skipped (CLAUDE_RELAY_TEST_FAST=1).'
+            }
+        } elseif ($rateLimited -or $proactiveHandoffRelay -or $cleanThresholdRelay) {
             $breatherMs = Get-AntiBanBreatherMs
             if ($breatherMs -gt 0) {
                 Write-Host ("[Claude-Local Relay] Anti-ban breather: waiting {0:N1}s before switching accounts..." -f ($breatherMs / 1000.0))
@@ -5849,11 +6237,16 @@ try {
         if ($discoveredSessionId) { $switchPayload['session_id'] = $discoveredSessionId }
         if ($Strategy) { $switchPayload['strategy'] = $Strategy }
         if ($ThresholdPct -gt 0) { $switchPayload['threshold_pct'] = $ThresholdPct }
-        if ($rateLimited) { $switchPayload['rate_limited'] = $true }
-        if ($extWorkerTimedOut) {
-            $switchPayload['handoff_reason'] = 'external_worker_timeout'
-        } elseif ($forcedStopRelay) {
-            $switchPayload['handoff_reason'] = 'forced_stop'
+        if ($authFailed) {
+            $switchPayload['auth_error'] = $true
+            $switchPayload['handoff_reason'] = 'auth_failure_quarantined'
+        } else {
+            if ($rateLimited) { $switchPayload['rate_limited'] = $true }
+            if ($extWorkerTimedOut) {
+                $switchPayload['handoff_reason'] = 'external_worker_timeout'
+            } elseif ($forcedStopRelay) {
+                $switchPayload['handoff_reason'] = 'forced_stop'
+            }
         }
         $postActive = Get-SafeProp $postStatus @('active', 'active_account') $null
         $postActiveId = $null
@@ -5893,7 +6286,23 @@ try {
 
         $switchFromId = [string](Get-SafeProp $switchResp @('from_record_id', 'fromRecordId') '')
         if (-not $switchFromId -and $postActiveId) { $switchFromId = [string]$postActiveId }
-        $sameAccountRelay = [bool]($switchedTargetId -and $switchFromId -and ($switchedTargetId -eq $switchFromId))
+        $sameAccountRelay = [bool]((-not $authFailed) -and $switchedTargetId -and $switchFromId -and ($switchedTargetId -eq $switchFromId))
+        if ((-not $sameAccountRelay) -and ($effHandoffMode -eq 'fork_resume') -and (-not $authFailed)) {
+            $incomingRelayProxy = Resolve-RelayProxyEndpoint -ClaudeDir $claudeDir -AppDataDir $appDataDir -ActiveRecordId $activeRecordId
+            $incomingCanonicalProxyKey = Get-CanonicalProxyEndpointKey $incomingRelayProxy
+            $sameOrUnisolatedExit = if ($outgoingCanonicalProxyKey -and $incomingCanonicalProxyKey) {
+                ($outgoingCanonicalProxyKey -ieq $incomingCanonicalProxyKey)
+            } elseif ($outgoingCanonicalProxyKey -or $incomingCanonicalProxyKey) {
+                $true
+            } else {
+                ($env:CLAUDE_LOCAL_SKIP_PROXY_PREFLIGHT -ne '1')
+            }
+            if ($sameOrUnisolatedExit -and ($env:CLAUDE_LOCAL_ALLOW_SAME_EXIT_FORK -ne '1')) {
+                $sharedLabel = if ($incomingCanonicalProxyKey) { $incomingCanonicalProxyKey } elseif ($outgoingCanonicalProxyKey) { $outgoingCanonicalProxyKey } else { 'shared-direct/TUN' }
+                [Console]::Error.WriteLine(('[Claude-Local Relay] ANTI-BAN GUARD: Outgoing and incoming accounts share the same proxy exit ({0}). Cross-account fork_resume is blocked on shared exits to prevent multi-account session-splicing bans; automatically downgrading to clean_handoff.' -f $sharedLabel))
+                $effHandoffMode = 'clean_handoff'
+            }
+        }
 
         $subagentManifest = ''
         if ($sameAccountRelay) {

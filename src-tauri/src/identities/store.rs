@@ -1,5 +1,5 @@
 // [INPUT]: SQLite 目录、用户策略、白名单源、已验收归档代次、认证加密与平台凭据桥。
-// [OUTPUT]: 有界主密钥读取、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、按可选工作区/会话范围捕获交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db` / `resolve_active_cli_http_proxy_in`）、统一 `sync_active_settings_proxy`（覆盖 `save_current`/同号快路径/`policy.settings==false`/`recover`/`recover_clean` 并剥离顶层点分代理键与写入完整 RFC1918/`.local` `NO_PROXY`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
+// [OUTPUT]: 有界主密钥读取、封禁归档账号 CLI 切入硬拦截与删卡孤儿清理、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、按可选工作区/会话范围捕获交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db` / `resolve_active_cli_http_proxy_in`）、统一 `sync_active_settings_proxy`（覆盖 `save_current`/同号快路径/`policy.settings==false`/`recover`/`recover_clean` 并剥离顶层点分代理键与写入完整 RFC1918/`.local` `NO_PROXY`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
 // [POS]: 身份的文件事务；SQLite 与文件系统由恢复日志与切换前目录快照协调，优先自动自愈回滚，极端中断保底零丢数据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -1937,6 +1937,7 @@ impl Store {
             if let Some(app_dir) = self.vault.parent() {
                 super::orchestrator::config::remove_account_entries(app_dir, id);
             }
+            super::banned::remove_record_entry(&self.vault, id);
             // 数据库提交后，这个仅由自身命名的加密文件可安全回收；失败留待下次回收。
             crate::cleaner::file_io::remove_file_retry(&trash)
                 .map_err(|_| "身份已从目录移除，但暂存文件回收失败；请重新打开面板。")?;
@@ -2032,6 +2033,12 @@ impl Store {
         self.last_handoff = None;
         if self.db.get("recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
+        }
+        if target != "empty" && super::banned::load_ids(&self.vault).contains(target) {
+            return Err(
+                "该账号已移入封禁归档区；如需切入 CLI，请先在封禁归档区将其恢复为正常账号。"
+                    .into(),
+            );
         }
         #[cfg(not(test))]
         let _ = crate::cleaner::park_if_only_background_in(self.vault.parent());

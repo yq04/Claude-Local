@@ -1,5 +1,5 @@
-// [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务及可选交接 cwd/session_id 与启动工作目录。
-// [OUTPUT]: 原生 relay_switch 切号（单次池评估去重、防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、3000ms / 150ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁且 `preferred_recovered` 切回保留健康出站备号与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
+// [INPUT]: 内嵌 claude-relay.ps1 / claude-subagent.ps1、用户主目录 ~/.local/bin 与 ~/.claude/agents、Store 净室切号事务、banned_identities.json 封禁列表及可选交接 cwd/session_id 与启动工作目录。
+// [OUTPUT]: 原生 relay_switch 切号（无条件硬排除封禁归档账号、单次池评估去重、防封交接文件路径 handoff_md_path / handoff_json_path、纯后台守护进程自动优雅挂起保活 Shell、3000ms / 150ms 进程收敛轮询、切号成功后延后提交冷却/单向防回跳锁且 `preferred_recovered` 切回保留健康出站备号与 `rate_limited` 归因）、~/.local/bin 五件套包装脚本 + ~/.claude/agents/local-task-worker.md（Haiku 5.5 + low effort + PowerShell + 单行 bash，完全中性文案并安全清理旧版 pro-pool-worker.md）原子无 BOM LF 部署（零触碰 ~/.claude/settings.json）、以及脱离 Job Object 的 `-NoProfile` Windows Terminal / PowerShell 交互终端一键拉起。
 // [POS]: orchestrator CLI 工具与主配置切号执行层；所有写盘经 private 边界并严格校验符号链接。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -167,6 +167,7 @@ pub(crate) fn relay_switch_with_reason_in(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn relay_switch_scoped_in(
     app_data_dir: &Path,
     vault: &Path,
@@ -174,6 +175,65 @@ pub(crate) fn relay_switch_scoped_in(
     strategy_override: Option<&str>,
     threshold_override: Option<u8>,
     rate_limited: Option<bool>,
+    from_record_id: Option<&str>,
+    handoff_reason_override: Option<&str>,
+    handoff_scope: HandoffScope<'_>,
+    now_sec: u64,
+    procs: &[ClaudeProcess],
+) -> RelaySwitchResult {
+    relay_switch_scoped_with_auth_in(
+        app_data_dir,
+        vault,
+        home,
+        strategy_override,
+        threshold_override,
+        rate_limited,
+        None,
+        from_record_id,
+        handoff_reason_override,
+        handoff_scope,
+        now_sec,
+        procs,
+    )
+}
+
+pub(super) fn quarantine_auth_failed_account(
+    cfg: &mut super::config::SmartRelayConfig,
+    record_id: &str,
+    now_sec: u64,
+) {
+    if !valid_id(record_id) {
+        return;
+    }
+    if !cfg.excluded_account_ids.iter().any(|x| x == record_id) {
+        cfg.excluded_account_ids.push(record_id.to_string());
+    }
+    let until = now_sec.saturating_add(18_000);
+    let prev = cfg.cooldown_until_sec.get(record_id).copied().unwrap_or(0);
+    if until > prev {
+        cfg.cooldown_until_sec.insert(record_id.to_string(), until);
+    }
+    cfg.no_return_account_id = Some(record_id.to_string());
+    cfg.no_return_until_sec = until;
+    let next_tick = cfg
+        .rotation_tick
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    cfg.rotation_tick.insert(record_id.to_string(), next_tick);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relay_switch_scoped_with_auth_in(
+    app_data_dir: &Path,
+    vault: &Path,
+    home: &Path,
+    strategy_override: Option<&str>,
+    threshold_override: Option<u8>,
+    rate_limited: Option<bool>,
+    auth_error: Option<bool>,
     from_record_id: Option<&str>,
     handoff_reason_override: Option<&str>,
     handoff_scope: HandoffScope<'_>,
@@ -293,7 +353,9 @@ pub(crate) fn relay_switch_scoped_in(
         dur
     };
 
-    let pending_rate_limit_penalty = rate_limited == Some(true) && valid_id(&effective_from);
+    let is_auth_failure = auth_error == Some(true);
+    let effective_rate_or_auth = rate_limited == Some(true) || is_auth_failure;
+    let pending_rate_limit_penalty = effective_rate_or_auth && valid_id(&effective_from);
 
     if eval.recovery.is_some() {
         return RelaySwitchResult {
@@ -317,15 +379,26 @@ pub(crate) fn relay_switch_scoped_in(
         };
     }
 
+    let banned_ids = crate::identities::banned::load_ids(vault);
     let target_id_opt = eval
         .ranked_auto_targets
         .iter()
-        .find(|id| !(pending_rate_limit_penalty && id.as_str() == effective_from.as_str()))
+        .find(|id| {
+            !banned_ids.contains(id.as_str())
+                && !(pending_rate_limit_penalty && id.as_str() == effective_from.as_str())
+        })
         .cloned();
     let Some(target_id) = target_id_opt else {
+        if is_auth_failure && valid_id(&effective_from) {
+            quarantine_auth_failed_account(&mut cfg, &effective_from, now_sec);
+            let _ = save_config(app_data_dir, &cfg);
+        }
         let mut soonest: Option<(u64, String)> = None;
         for a in &eval.accounts {
-            if a.excluded {
+            if a.excluded
+                || banned_ids.contains(&a.id)
+                || (is_auth_failure && a.id == effective_from)
+            {
                 continue;
             }
             for ts in [a.quota_5h_reset_at, a.quota_7d_reset_at]
@@ -496,7 +569,7 @@ pub(crate) fn relay_switch_scoped_in(
         }
     }
 
-    let is_preferred_return = rate_limited != Some(true)
+    let is_preferred_return = !effective_rate_or_auth
         && eval.relay_trigger_kind.as_deref() == Some("preferred_recovered")
         && eval.preferred_return_target.as_deref() == Some(target_id.as_str());
 
@@ -508,7 +581,22 @@ pub(crate) fn relay_switch_scoped_in(
         .unwrap_or(0)
         .saturating_add(1);
     cfg.rotation_tick.insert(target_id.clone(), next_tick);
-    if (pending_rate_limit_penalty || newly_archived_unsaved) && rate_limited == Some(true) && valid_id(&effective_from) {
+    if is_auth_failure && valid_id(&effective_from) {
+        quarantine_auth_failed_account(&mut cfg, &effective_from, now_sec);
+        if cfg.rate_limit_mode == "sink_to_end" {
+            let next_sink = cfg
+                .sunk_order
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            cfg.sunk_order.insert(effective_from.clone(), next_sink);
+        }
+    } else if (pending_rate_limit_penalty || newly_archived_unsaved)
+        && rate_limited == Some(true)
+        && valid_id(&effective_from)
+    {
         let dur = compute_cooldown_dur(outgoing_r5);
         cfg.cooldown_until_sec
             .insert(effective_from.clone(), now_sec + dur);
@@ -524,7 +612,7 @@ pub(crate) fn relay_switch_scoped_in(
         }
     } else if cfg.rate_limit_mode == "sink_to_end"
         && valid_id(&effective_from)
-        && rate_limited != Some(true)
+        && !effective_rate_or_auth
         && !is_preferred_return
     {
         let next_sink = cfg
@@ -540,7 +628,7 @@ pub(crate) fn relay_switch_scoped_in(
         cfg.no_return_account_id = None;
         cfg.no_return_until_sec = 0;
     }
-    if valid_id(&effective_from) && effective_from != target_id && !is_preferred_return {
+    if !is_auth_failure && valid_id(&effective_from) && effective_from != target_id && !is_preferred_return {
         if let Some(r5) = outgoing_r5 {
             cfg.no_return_account_id = Some(effective_from.clone());
             cfg.no_return_until_sec = r5;
@@ -551,7 +639,9 @@ pub(crate) fn relay_switch_scoped_in(
     }
     let _ = save_config(app_data_dir, &cfg);
 
-    let reason = if rate_limited == Some(true) {
+    let reason = if is_auth_failure {
+        "auth_failure_quarantined"
+    } else if rate_limited == Some(true) {
         "rate_limited"
     } else if is_preferred_return {
         "preferred_recovered"
@@ -567,6 +657,7 @@ pub(crate) fn relay_switch_scoped_in(
                     *r,
                     "threshold_reached"
                         | "rate_limited"
+                        | "auth_failure_quarantined"
                         | "preferred_recovered"
                         | "external_worker_timeout"
                         | "forced_stop"
@@ -574,7 +665,9 @@ pub(crate) fn relay_switch_scoped_in(
                 )
             });
         let effective_handoff_reason = explicit_reason.unwrap_or_else(|| {
-            if rate_limited == Some(true) {
+            if is_auth_failure {
+                "auth_failure_quarantined"
+            } else if rate_limited == Some(true) {
                 "rate_limited"
             } else if eval.relay_trigger_kind.as_deref() == Some("awaiting_manual_reset") {
                 "awaiting_manual_reset"

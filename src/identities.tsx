@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生身份命令、轻量实时会话存活命令（identities_live_sessions，含 cli-slots 子代理槽位、后台守护标记 background、前台交互子 Shell child_shells 与待接管任务 active_adopt_jobs）、可选编排状态/清冷却/安装与最新交接检查点命令（identities_orchestrator_* / identities_sync_browser_proxy / identities_latest_handoff / identities_install_cli_wrappers）、手动/自动订阅到期、充值日与套餐层级校准命令（manualPlan）、可恢复的原生额度批次状态/取消、5h到期自动续杯配置/状态、Ultra无上限/Fable专项池/离线刷新凭据到期元数据、智能接力池摘要与悬浮窗穿透态、保留策略、逐窗观测、隐私偏好、顶部横条卡片拖拽排序、跨页卡片定位及本地额度修订轮询。
- * [OUTPUT]: 同风格计数的166×286 CLI身份/养号工牌（语义套餐色标 Free/Pro/Max/Ultra/Team、72h临期提醒、清晰区分当前使用/CLI运行中/桌面端运行与脉冲子代理槽位状态、快速筛选与可选多行平铺、切换前三态运行中CLI引导、顶部横条拖拽排序与共享弹簧滚轮）及协调 `./identities/` 子模块（IdentityCardPrimitives、WakeupModal、SmartRelayModal、QuotaDetailsModal、IdentityActionDialogs）、跨机防关联环境交接卡复制与悬浮窗穿透态恢复。
+ * [INPUT]: 原生身份命令、封禁归档切换命令（identities_set_banned）、轻量实时会话存活命令（identities_live_sessions，含 cli-slots 子代理槽位、后台守护标记 background、前台交互子 Shell child_shells 与待接管任务 active_adopt_jobs）、可选编排状态/清冷却/安装与最新交接检查点命令（identities_orchestrator_* / identities_sync_browser_proxy / identities_latest_handoff / identities_install_cli_wrappers）、手动/自动订阅到期、充值日与套餐层级校准命令（manualPlan）、可恢复的原生额度批次状态/取消、5h到期自动续杯配置/状态、Ultra无上限/Fable专项池/离线刷新凭据到期元数据、智能接力池摘要与悬浮窗穿透态、保留策略、逐窗观测、隐私偏好、顶部横条卡片拖拽排序、跨页卡片定位及本地额度修订轮询。
+ * [OUTPUT]: 同风格计数的166×286 CLI身份/养号工牌与可折叠「已封禁 / 归档」管理区（默认折叠、跨页定位自动展开、红灰态封禁卡禁切 CLI 且保留申诉浏览器/备注编辑/恢复/彻底删除、从轮换/查额/续杯/临期提醒彻底隔离、极端活跃号封禁醒目引导，及养号转正弹窗精确目标 CLI 代理展示），并协调 `./identities/` 子模块（IdentityCardPrimitives、WakeupModal、SmartRelayModal、QuotaDetailsModal、IdentityActionDialogs）、跨机防关联环境交接卡复制与悬浮窗穿透态恢复。
  * [POS]: 身份管理 GUI 壳层；额度工作由原生任务所有，页面挂载只恢复运行中的在线批次，导航不取消工作，身份破坏性操作在批次期间锁定；后台 revision 触发的读取在原生快照内容未变时保留现有状态对象，避免整页重渲染。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -81,11 +81,13 @@ import {
   type MonitorWindowState,
 } from './floating-monitor-model';
 import {
+  canSyncNativeSmartRelay,
   clearAccountCooldown,
   evaluateSmartRelay,
   extractResetCardInfo,
   findSameExitClusterWarning,
   flushNativeSmartRelaySync,
+  formatCompactProxyEndpoint,
   formatRelayCliModelEffortArgs,
   getRelayLaunchDirs,
   getSmartRelayConfig,
@@ -109,6 +111,7 @@ import {
   canQueryLiveSessions,
   computeExpiryUrgency,
   copyTextWithClipboardFallback,
+  formatBannedDateShort,
   IdentityCard,
   IdentityName,
   IdentityQuota,
@@ -117,6 +120,7 @@ import {
   sameSlotSessions,
   sameStringArrays,
   SubscriptionAndResets,
+  type BanEditorState,
   type CardFilterKind,
   type ExpiryEditorState,
   type QuotaFeedbackEntry,
@@ -173,6 +177,8 @@ export function IdentityPanel({
   const [name, setName] = useState(t('当前身份'));
   const [rename, setRename] = useState<Identity | null>(null),
     [renameValue, setRenameValue] = useState('');
+  const [banEditor, setBanEditor] = useState<BanEditorState | null>(null);
+  const [bannedSectionOpen, setBannedSectionOpen] = useState(false);
   const [expiryEditor, setExpiryEditor] = useState<ExpiryEditorState | null>(null);
   const [deleteBrowser, setDeleteBrowser] = useState(false);
   const [deletion, setDeletion] = useState<Identity | 'current' | null>(null),
@@ -248,10 +254,12 @@ export function IdentityPanel({
   const [showCleanroomBar, setShowCleanroomBar] = useState(false);
   const warmingActivity = useCleanupActivity();
   const rail = useRef<HTMLDivElement>(null);
+  const bannedSectionRef = useRef<HTMLElement>(null);
+  const bannedRailRef = useRef<HTMLDivElement>(null);
   const reduceMotion = useReducedMotionConfig() ?? false;
-  const warmingBlocked = busy || hasActiveSync || cliBusy || residueBusy || !!review || snapshot || !!rename || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || batchBusy || loading || !state || !!returnCliBrowser;
-  const locked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || warmingModalOpen || !!returnCliBrowser;
-  const actionLocked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!expiryEditor || !!deletion || browserReview !== null || warmingModalOpen || !!returnCliBrowser;
+  const warmingBlocked = busy || hasActiveSync || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || batchBusy || loading || !state || !!returnCliBrowser;
+  const locked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || warmingModalOpen || !!returnCliBrowser;
+  const actionLocked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || warmingModalOpen || !!returnCliBrowser;
   const browserRuntime = useBrowserRuntime(state?.active_browser_slot || state?.warming_cards?.find(card => card.browser_active)?.slot, !!state && !busy);
   lockedRef.current = locked;
   busyRef.current = busy;
@@ -370,7 +378,20 @@ export function IdentityPanel({
     liveSessionsInFlightRef.current = task;
     return task;
   }
-  const batchTargetInfo = useMemo(() => buildBatchTargets(state), [state]);
+  const bannedMap = useMemo(() => state?.banned_accounts ?? {}, [state?.banned_accounts]);
+  const unbannedState = useMemo<IdentityState | null>(() => {
+    if (!state) return null;
+    if (Object.keys(bannedMap).length === 0) return state;
+    const activeIsBanned = Boolean(state.active && bannedMap[state.active]);
+    return {
+      ...state,
+      records: state.records.filter(r => !bannedMap[r.id]),
+      current: activeIsBanned ? {...state.current, present: false} : state.current,
+    };
+  }, [state, bannedMap]);
+  const unbannedStateRef = useRef<IdentityState | null>(unbannedState);
+  unbannedStateRef.current = unbannedState;
+  const batchTargetInfo = useMemo(() => buildBatchTargets(unbannedState), [unbannedState]);
   const quotaTargets = batchTargetInfo.targets;
   const currentTargetSetKey = useMemo(
     () => quotaTargets.map(target => `${target.account_id}:${target.expected_identity.toLowerCase()}`).sort().join(','),
@@ -403,7 +424,13 @@ export function IdentityPanel({
   }, [currentTargetSetKey]);
   const active = state?.records.find(row => row.id === state.active);
   const current = state?.current;
-  const rawSaved = state?.records.filter(row => !current?.present || row.id !== state.active) ?? [];
+  const activeBanEntry = current?.present && state?.active ? bannedMap[state.active] : undefined;
+  const rawSaved = state?.records.filter(row => (!current?.present || row.id !== state.active) && !bannedMap[row.id]) ?? [];
+  const bannedRecords = useMemo(
+    () => state?.records.filter(row => Boolean(bannedMap[row.id]) && (!current?.present || row.id !== state.active)) ?? [],
+    [state?.records, bannedMap, current?.present, state?.active],
+  );
+  const skippedBannedCount = bannedRecords.length + (activeBanEntry ? 1 : 0);
   const currentName = active?.name || current?.display_name || current?.email?.split('@')[0] || t('当前身份');
   const blocked = locked || hasActiveSync || batchBusy || loading || !state || !!state?.recovery;
   type IdentityRailItem =
@@ -435,7 +462,7 @@ export function IdentityPanel({
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [monitorClickThrough, setMonitorClickThrough] = useState(false);
-  const staleQuotaTargets = useMemo(() => buildStaleOrUnknownBatchTargets(state, nowSec), [state, nowSec]);
+  const staleQuotaTargets = useMemo(() => buildStaleOrUnknownBatchTargets(unbannedState, nowSec), [unbannedState, nowSec]);
   const currentQuota = useMemo(() => evaluateQuota(current, nowSec), [current, nowSec]);
   const recoveryRecord = state?.records.find(row => row.id === state.recovery);
   const targetSummary = typeof review === 'object' && review ? state?.summaries?.[review.id] : undefined;
@@ -463,11 +490,38 @@ export function IdentityPanel({
   const currentEffectiveProxy = active
     ? resolveEffectiveSlotCliProxy(active.id, current?.proxy, smartRelay.slotProxies, cliDefaultProxy)
     : (current?.proxy ? toCliHttpProxy(current.proxy) : '');
+  const warmingTargetProxy = (() => {
+    if (review !== 'empty' || !warmingPromotion) return '';
+    const promo = warmingPromotion as WarmingCard & {
+      proxy_url?: string | null;
+      proxy?: string | null;
+      proxy_local_port?: number | null;
+    };
+    const rawBrowserProxy =
+      (typeof promo.proxy_url === 'string' && promo.proxy_url.trim()) ||
+      (typeof promo.proxy === 'string' && promo.proxy.trim()) ||
+      (state?.slot_browser_proxies?.[promo.id]?.proxy ?? '').trim() ||
+      (typeof promo.proxy_local_port === 'number' &&
+      Number.isInteger(promo.proxy_local_port) &&
+      promo.proxy_local_port >= 1 &&
+      promo.proxy_local_port <= 65535
+        ? `http://127.0.0.1:${promo.proxy_local_port}`
+        : '');
+    if (promo.has_custom_proxy !== false && rawBrowserProxy) {
+      return toCliHttpProxy(rawBrowserProxy);
+    }
+    if (promo.has_custom_proxy) {
+      return '';
+    }
+    return cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '';
+  })();
   const targetEffectiveProxy =
     typeof review === 'object' && review
       ? resolveEffectiveSlotCliProxy(review.id, targetSummary?.proxy, smartRelay.slotProxies, cliDefaultProxy)
-      : review === 'empty' && !warmingPromotion
-        ? (cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')
+      : review === 'empty'
+        ? warmingPromotion
+          ? warmingTargetProxy
+          : (cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')
         : '';
   const proxyChanged =
     (typeof review === 'object' &&
@@ -478,8 +532,10 @@ export function IdentityPanel({
       !isSlotBrowserProxyAligned(currentEffectiveProxy, targetEffectiveProxy)) ||
     (review === 'empty' &&
       Boolean(warmingPromotion) &&
-      (Boolean(warmingPromotion?.has_custom_proxy) ||
-        !isSlotBrowserProxyAligned(currentEffectiveProxy, cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')));
+      (warmingTargetProxy
+        ? !isSlotBrowserProxyAligned(currentEffectiveProxy, warmingTargetProxy)
+        : Boolean(warmingPromotion?.has_custom_proxy) ||
+          !isSlotBrowserProxyAligned(currentEffectiveProxy, cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '')));
   const bestSaved = useMemo(
     () =>
       saved.reduce<{row: Identity; effectiveRem: number; inferred: boolean; awaitingReset: boolean} | null>((best, row) => {
@@ -516,7 +572,7 @@ export function IdentityPanel({
   );
   const relayAccounts = useMemo<RelayAccountInput[]>(
     () => [
-      ...(current?.present
+      ...(current?.present && !activeBanEntry
         ? [
             {
               id: state?.active || 'current',
@@ -546,13 +602,16 @@ export function IdentityPanel({
         };
       }),
     ],
-    [current, currentName, saved, state?.active, state?.summaries],
+    [current, currentName, activeBanEntry, saved, state?.active, state?.summaries],
   );
-  const relayEval = useMemo(() => evaluateSmartRelay(relayAccounts, smartRelay, nowSec), [relayAccounts, smartRelay, nowSec]);
+  const relayEval = useMemo(
+    () => evaluateSmartRelay(relayAccounts, smartRelay, nowSec, bannedMap),
+    [relayAccounts, smartRelay, nowSec, bannedMap],
+  );
   const relayPoolSummary = useMemo(() => summarizeRelayPool(relayEval.candidates, nowSec), [relayEval.candidates, nowSec]);
   const sameExitCluster = useMemo(
-    () => findSameExitClusterWarning(relayEval.candidates, smartRelay.slotProxies, cliDefaultProxy),
-    [relayEval.candidates, smartRelay.slotProxies, cliDefaultProxy],
+    () => findSameExitClusterWarning(relayEval.candidates, smartRelay.slotProxies, cliDefaultProxy, bannedMap),
+    [relayEval.candidates, smartRelay.slotProxies, cliDefaultProxy, bannedMap],
   );
   const relayTargetCand = relayEval.recommended ?? relayEval.standbyCandidate ?? null;
   const relayRecommendedSaved =
@@ -582,6 +641,7 @@ export function IdentityPanel({
     let expiring = 0;
     let live = 0;
     for (const item of identityReorder.orderedItems) {
+      if (item.kind === 'current' && activeBanEntry) continue;
       const meta = item.kind === 'current' ? current : state?.summaries?.[item.row.id];
       const cand =
         item.kind === 'current'
@@ -602,11 +662,12 @@ export function IdentityPanel({
       if (isLive) live++;
     }
     return {ready, resetCards, expiring, live};
-  }, [identityReorder.orderedItems, current, relayEval.candidates, smartRelay.enabled, state?.summaries, state?.running, state?.cli_running, state?.sessions, state?.slot_sessions, nowSec]);
+  }, [identityReorder.orderedItems, activeBanEntry, current, relayEval.candidates, smartRelay.enabled, state?.summaries, state?.running, state?.cli_running, state?.sessions, state?.slot_sessions, nowSec]);
 
   const filteredRailItems = useMemo(() => {
     if (cardFilter === 'all') return identityReorder.orderedItems;
     return identityReorder.orderedItems.filter(item => {
+      if (item.kind === 'current' && activeBanEntry) return false;
       const meta = item.kind === 'current' ? current : state?.summaries?.[item.row.id];
       if (cardFilter === 'ready') {
         const cand =
@@ -631,17 +692,22 @@ export function IdentityPanel({
       }
       return true;
     });
-  }, [cardFilter, identityReorder.orderedItems, current, relayEval.candidates, smartRelay.enabled, state?.summaries, state?.running, state?.cli_running, state?.sessions, state?.slot_sessions, nowSec]);
+  }, [cardFilter, identityReorder.orderedItems, activeBanEntry, current, relayEval.candidates, smartRelay.enabled, state?.summaries, state?.running, state?.cli_running, state?.sessions, state?.slot_sessions, nowSec]);
 
   useEffect(() => {
     if (!focusAccountRequest || !state) return;
-    if (cardFilter !== 'all') {
+    const {accountId, requestId} = focusAccountRequest;
+    const isBannedTarget = Boolean(bannedMap[accountId] && (!current?.present || accountId !== state.active));
+    if (isBannedTarget && !bannedSectionOpen) {
+      setBannedSectionOpen(true);
+      return;
+    }
+    if (!isBannedTarget && cardFilter !== 'all') {
       setCardFilter('all');
       return;
     }
-    const {accountId, requestId} = focusAccountRequest;
     const targetDomId =
-      current?.present && (accountId === 'current' || accountId === state.active)
+      !isBannedTarget && current?.present && (accountId === 'current' || accountId === state.active)
         ? CURRENT_IDENTITY_ORDER_TOKEN
         : accountId;
     setFocusedCardId(targetDomId);
@@ -650,7 +716,14 @@ export function IdentityPanel({
       if (mountedRef.current) setFocusedCardId(null);
     }, 2200);
     window.requestAnimationFrame(() => {
-      const node = rail.current?.querySelector<HTMLElement>(`[data-reorder-card-id="${targetDomId}"]`);
+      const container = isBannedTarget ? bannedRailRef.current : rail.current;
+      const node = container?.querySelector<HTMLElement>(`[data-reorder-card-id="${targetDomId}"]`);
+      if (isBannedTarget) {
+        bannedSectionRef.current?.scrollIntoView({
+          behavior: reduceMotion ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
+      }
       node?.scrollIntoView({
         behavior: reduceMotion ? 'auto' : 'smooth',
         inline: 'center',
@@ -658,7 +731,7 @@ export function IdentityPanel({
       });
     });
     onFocusAccountConsumed?.(requestId);
-  }, [focusAccountRequest, state, cardFilter, current?.present, reduceMotion, onFocusAccountConsumed]);
+  }, [focusAccountRequest, state, bannedMap, bannedSectionOpen, cardFilter, current?.present, reduceMotion, onFocusAccountConsumed]);
 
   const standbyCandId = relayRecommendedSaved?.row.id ?? null;
   const standbyCandName = relayRecommendedSaved?.row.name ?? null;
@@ -795,7 +868,7 @@ export function IdentityPanel({
       if (!frozenTarget || frozenTarget.expected_identity !== payload.expected_identity ||
           !isMatchingBatchTarget(frozenTarget, expectedFp)) return;
       connectionHistory.merge(frozenBatchTargetsRef.current, [{target: frozenTarget, result: payload.result}],
-        buildBatchTargets(stateRef.current).targets);
+        buildBatchTargets(unbannedStateRef.current).targets);
 
       const {nextSummary, updatedResultsMap} = aggregateBatchProgress(
         batchSummaryRef.current,
@@ -1033,7 +1106,7 @@ export function IdentityPanel({
 
   async function wakeupSingleAccount(accountId: string, expectedIdentity: string, isAuto = false): Promise<boolean> {
     if (actionLockedRef.current || busyRef.current || batchBusyRef.current || wakingRef.current) return false;
-    const inventory = buildBatchTargets(stateRef.current).targets;
+    const inventory = buildBatchTargets(unbannedStateRef.current).targets;
     if (!isValidQuotaTargetSubset([{account_id: accountId, expected_identity: expectedIdentity}], inventory)) {
       if (!isAuto) setQuotaFeedback('quotaOnline.accountMismatch');
       return false;
@@ -1096,7 +1169,7 @@ export function IdentityPanel({
 
   async function wakeupAllIdleAccounts(): Promise<void> {
     if (actionLockedRef.current || busyRef.current || batchBusyRef.current || wakingRef.current) return;
-    const targets = buildBatchTargets(stateRef.current).targets.filter(target => {
+    const targets = buildBatchTargets(unbannedStateRef.current).targets.filter(target => {
       const sum = target.account_id === 'current' ? stateRef.current?.current : stateRef.current?.summaries?.[target.account_id];
       const q = evaluateQuota(sum, Math.floor(Date.now() / 1000));
       return Boolean(q?.inferred5h || q?.expired5h);
@@ -1119,6 +1192,11 @@ export function IdentityPanel({
     const row = state.records.find(item => item.id === request.identityId);
     if (!row || (current?.present && request.identityId === state.active)) {
       setError(row ? '' : t('identityReview.missing'));
+      onIdentityReviewConsumed?.(request.requestId);
+      return;
+    }
+    if (state.banned_accounts?.[row.id]) {
+      setError(t('该账号已移入封禁归档区；如需切入 CLI，请先在封禁归档区将其恢复为正常账号。'));
       onIdentityReviewConsumed?.(request.requestId);
       return;
     }
@@ -1168,6 +1246,7 @@ export function IdentityPanel({
     return () => window.clearInterval(timer);
   }, [locked, loading]);
   useHorizontalRailWheelScroll(rail, reduceMotion);
+  useHorizontalRailWheelScroll(bannedRailRef, reduceMotion);
   useEffect(() => {
     onBusy?.(locked);
     return () => onBusy?.(false);
@@ -1189,7 +1268,7 @@ export function IdentityPanel({
   function adoptBatchSnapshot(batch: BatchQuotaResult, restore: boolean): void {
     if (!batch || !/^[0-9a-f]{32}$/i.test(batch.request_id) || !Array.isArray(batch.targets) || !Array.isArray(batch.results)) return;
     if (!restore && currentBatchRequestIdRef.current !== batch.request_id) return;
-    const currentTargets = buildBatchTargets(stateRef.current).targets;
+    const currentTargets = buildBatchTargets(unbannedStateRef.current).targets;
     const targetSetMatches = isValidQuotaTargetSubset(batch.targets, currentTargets);
     if (!targetSetMatches) {
       if (!restore && batch.state !== 'cancelled' && batch.state !== 'deadline_exceeded' && batch.state !== 'completed') {
@@ -1285,7 +1364,7 @@ export function IdentityPanel({
   async function refreshAllQuotas(allowBrowserFallback = true, requestedTargets?: QuotaBatchTarget[]): Promise<void> {
     if (actionLockedRef.current || busyRef.current) return;
     if (batchBusyRef.current) return; // Manual and automatic triggers share the active native batch.
-    const inventory = buildBatchTargets(stateRef.current).targets;
+    const inventory = buildBatchTargets(unbannedStateRef.current).targets;
     const targets = requestedTargets ?? inventory;
     if (requestedTargets && !isValidQuotaTargetSubset(requestedTargets, inventory)) {
       setQuotaFeedback('quotaOnline.accountMismatch');
@@ -1379,7 +1458,7 @@ export function IdentityPanel({
 
   async function openAllAccountUsagePages(): Promise<void> {
     if (actionLockedRef.current || batchBusyRef.current || busyRef.current) return;
-    const targets = buildBatchTargets(stateRef.current).targets.slice(0, 8);
+    const targets = buildBatchTargets(unbannedStateRef.current).targets.slice(0, 8);
     if (targets.length === 0) {
       setQuotaFeedback('quotaOnline.noValidTargets');
       return;
@@ -1395,7 +1474,7 @@ export function IdentityPanel({
       for (let idx = 0; idx < targets.length; idx++) {
         const target = targets[idx];
         if (!mountedRef.current) break;
-        if (!isValidQuotaTargetSubset([target], buildBatchTargets(stateRef.current).targets)) continue;
+        if (!isValidQuotaTargetSubset([target], buildBatchTargets(unbannedStateRef.current).targets)) continue;
         if (targets.length > 1) {
           setQuotaFeedback({
             key: 'browser.openingUsageProgress',
@@ -1968,6 +2047,120 @@ export function IdentityPanel({
       setBusy(false);
     }
   }
+  function syncLocalSmartRelayAfterBan(accountId: string, banned: boolean) {
+    if (canSyncNativeSmartRelay()) return;
+    const cfg = getSmartRelayConfig();
+    if (banned) {
+      const excludedAccountIds = cfg.excludedAccountIds.includes(accountId)
+        ? cfg.excludedAccountIds
+        : [...cfg.excludedAccountIds, accountId];
+      updateSmartRelayConfig({
+        excludedAccountIds,
+        ...(cfg.preferredAccountId === accountId ? {preferredAccountId: null} : {}),
+        ...(cfg.noReturnAccountId === accountId ? {noReturnAccountId: null, noReturnUntilSec: 0} : {}),
+      });
+    } else {
+      const cooldownUntilSec = {...cfg.cooldownUntilSec};
+      delete cooldownUntilSec[accountId];
+      updateSmartRelayConfig({
+        excludedAccountIds: cfg.excludedAccountIds.filter(id => id !== accountId),
+        cooldownUntilSec,
+      });
+    }
+  }
+  async function setAccountBanned(
+    accountId: string,
+    banned: boolean,
+    reason: string | null,
+    note: string | null,
+    feedbackMode?: 'ban' | 'edit_note' | 'restore',
+  ): Promise<{ok: true} | {ok: false; error: string}> {
+    if (busyRef.current || batchBusyRef.current) return {ok: false, error: ''};
+    busyRef.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await flushNativeSmartRelaySync();
+      const next = await invoke<IdentityState>('identities_set_banned', {
+        id: accountId,
+        banned,
+        reason: reason ?? null,
+        note: note ?? null,
+      });
+      if (!mountedRef.current) return {ok: true};
+      commitAuthoritativeState(next);
+      await syncNativeSmartRelayConfigIfLive();
+      syncLocalSmartRelayAfterBan(accountId, banned);
+      notifyHudIfTelemetryChanged(next, false);
+      postMonitorBusMessage({type: 'telemetry-updated'});
+      const rec = next.records.find(r => r.id === accountId) ?? stateRef.current?.records.find(r => r.id === accountId);
+      const sum = next.summaries?.[accountId] ?? stateRef.current?.summaries?.[accountId];
+      const shownName = maskDisplayName(rec?.name ?? accountId, sum?.email, prefs.privacyMask);
+      const mode = feedbackMode ?? (banned ? 'ban' : 'restore');
+      setQuotaFeedback({
+        key:
+          mode === 'edit_note'
+            ? 'identities.ban.noteSavedFeedback'
+            : mode === 'ban'
+              ? 'identities.ban.movedFeedback'
+              : 'identities.ban.restoredFeedback',
+        values: {name: shownName},
+      });
+      return {ok: true};
+    } catch (e) {
+      const msg = normalizeNativeErrorKey(e);
+      if (mountedRef.current) setError(msg);
+      return {ok: false, error: msg};
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+  function openBanEditor(
+    accountId: string,
+    label: string,
+    email: string | null,
+    mode: 'ban' | 'edit_note',
+    reason: 'manual' | 'auth_failure' = 'manual',
+  ) {
+    const existing = stateRef.current?.banned_accounts?.[accountId];
+    if (quotaDetails !== null) {
+      setSuppressQuotaRestoreFocus(true);
+    }
+    setQuotaDetails(null);
+    setBanEditor({
+      id: accountId,
+      name: label,
+      email,
+      mode,
+      reason:
+        mode === 'edit_note'
+          ? existing?.reason === 'auth_failure'
+            ? 'auth_failure'
+            : 'manual'
+          : reason,
+      note: mode === 'edit_note' ? (existing?.note ?? '') : '',
+      error: '',
+    });
+    setError('');
+  }
+  async function saveBanEditor() {
+    if (!banEditor || busyRef.current || batchBusyRef.current) return;
+    const trimmedNote = banEditor.note.trim();
+    const res = await setAccountBanned(
+      banEditor.id,
+      true,
+      banEditor.mode === 'edit_note' ? null : banEditor.reason,
+      banEditor.mode === 'edit_note' ? trimmedNote : (trimmedNote || null),
+      banEditor.mode,
+    );
+    if (!mountedRef.current) return;
+    if (res.ok) {
+      setBanEditor(null);
+    } else if (res.error) {
+      setBanEditor(prev => (prev ? {...prev, error: res.error} : prev));
+    }
+  }
   function openExpiryEditor(
     accountId: string,
     label: string,
@@ -2382,6 +2575,7 @@ export function IdentityPanel({
         currentName={currentName}
         quotaTargets={quotaTargets}
         staleQuotaTargets={staleQuotaTargets}
+        skippedBannedCount={skippedBannedCount}
         batchBusy={batchBusy}
         batchSummary={batchSummary}
         actionLocked={actionLocked}
@@ -2447,6 +2641,9 @@ export function IdentityPanel({
         }
         onSwitchCandidate={choose}
         onOpenSnapshot={openSnapshot}
+        onRequestBanAccount={(accountId, label, email, reason) =>
+          openBanEditor(accountId, label, email, 'ban', reason)
+        }
         t={t}
       />
 
@@ -2463,6 +2660,33 @@ export function IdentityPanel({
           <Button size="small" variant="secondary" disabled={locked || loading} onClick={() => void recoverNow()}>
             {t('恢复原身份')}
           </Button>
+        </div>
+      )}
+      {activeBanEntry && state?.active && (
+        <div className="identity-active-banned-alert" role="alert" data-active-banned-alert>
+          <div className="identity-active-banned-copy">
+            <strong>{t('identities.ban.activeBannedTitle')}</strong>
+            <span>{t('identities.ban.activeBannedDesc')}</span>
+          </div>
+          <div className="identity-active-banned-actions">
+            {recommendSaved ? (
+              <Button size="small" variant="secondary" disabled={blocked} onClick={() => choose(recommendSaved.row)}>
+                {t('切到最优号')}
+              </Button>
+            ) : (
+              <Button size="small" variant="secondary" disabled={blocked} onClick={() => choose('empty')}>
+                {t('新身份')}
+              </Button>
+            )}
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={blocked}
+              onClick={() => void setAccountBanned(state.active, false, null, null, 'restore')}
+            >
+              {t('identities.ban.restoreShortBtn')}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -2723,9 +2947,12 @@ export function IdentityPanel({
                       <span className="identity-account-unknown">{t(current?.unavailable ? '账号信息暂不可读' : '账号信息未识别')}</span>
                     )}
                   </div>
-                  {current?.auth_status === 'expired' && !hasRecentOnlineVerification('current', current.quota_identity) && (
+                  {(activeBanEntry || (current?.auth_status === 'expired' && !hasRecentOnlineVerification('current', current.quota_identity))) && (
                     <div className="identity-meta-line" title={prefs.privacyMask ? undefined : current?.proxy || undefined}>
-                      <span className="identity-meta-badge auth-expired">{t('identityCard.reauthRequired')}</span>
+                      {activeBanEntry && <span className="identity-meta-badge auth-expired">{t('identities.ban.badge')}</span>}
+                      {current?.auth_status === 'expired' && !hasRecentOnlineVerification('current', current.quota_identity) && (
+                        <span className="identity-meta-badge auth-expired">{t('identityCard.reauthRequired')}</span>
+                      )}
                     </div>
                   )}
                   <IdentityQuota quota={currentQuota} display={prefs.quotaDisplay} nowSec={nowSec} t={t} onOpenDetails={() => {quotaOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setSuppressQuotaRestoreFocus(false); setQuotaDetails({id: active?.id || 'current', name: currentName, expectedIdentity: current?.quota_identity || null}); setQuotaFeedback('');}} />
@@ -2842,6 +3069,14 @@ export function IdentityPanel({
                           {t('重命名')}
                         </DropdownMenu.Item>
                         <DropdownMenu.Separator className="identity-menu-separator" />
+                        <DropdownMenu.Item
+                          className="identity-menu-item"
+                          data-identity-ban-action={row.id}
+                          disabled={blocked}
+                          onSelect={() => openBanEditor(row.id, row.name, summary?.email ?? null, 'ban', 'manual')}
+                        >
+                          {t('identities.ban.moveAction')}
+                        </DropdownMenu.Item>
                         <DropdownMenu.Item className="identity-menu-item danger" disabled={blocked} onSelect={() => confirmDelete(row)}>
                           {t('删除')}
                         </DropdownMenu.Item>
@@ -2914,6 +3149,247 @@ export function IdentityPanel({
         onExpiry={card => openExpiryEditor(card.id, card.name, {...card, plan: card.stage === 'pro_ready' ? 'PRO' : 'FREE'})}
         renderName={card => <IdentityName name={card.name} email={card.email} plan={card.stage === 'pro_ready' ? 'PRO' : 'FREE'} expiry={formatSubscriptionExpiryBadge(card)} nowSec={nowSec} onEditExpiry={warmingBlocked ? undefined : () => openExpiryEditor(card.id, card.name, {...card, plan: card.stage === 'pro_ready' ? 'PRO' : 'FREE'})} privacyMask={prefs.privacyMask} saved t={t} />}
       />
+      {bannedRecords.length > 0 && (
+        <section
+          ref={bannedSectionRef}
+          className={`identity-banned-archive${bannedSectionOpen ? ' is-open' : ''}`}
+          data-banned-identities-section
+          data-open={bannedSectionOpen ? 'true' : 'false'}
+          aria-label={t('identities.ban.sectionTitle', {count: bannedRecords.length})}
+        >
+          <button
+            type="button"
+            className="identity-banned-trigger"
+            data-banned-section-toggle
+            aria-expanded={bannedSectionOpen}
+            onClick={() => setBannedSectionOpen(v => !v)}
+          >
+            <span className="identity-banned-trigger-main">
+              <span className="identity-banned-chevron" aria-hidden="true">
+                {bannedSectionOpen ? '▾' : '▸'}
+              </span>
+              <strong>{t('identities.ban.sectionTitle', {count: bannedRecords.length})}</strong>
+              <span className="identity-banned-subtitle">{t('identities.ban.sectionSubtitle')}</span>
+            </span>
+            <span className="identity-policy-mode identity-banned-count-pill" data-banned-card-count={bannedRecords.length}>
+              {bannedRecords.length}
+            </span>
+          </button>
+          {bannedSectionOpen && (
+            <div
+              className="identity-card-rail identity-banned-rail"
+              ref={bannedRailRef}
+              tabIndex={0}
+              role="region"
+              aria-label={t('identities.ban.sectionTitle', {count: bannedRecords.length})}
+            >
+              {bannedRecords.map(row => {
+                const summary = state?.summaries?.[row.id];
+                const banEntry = bannedMap[row.id];
+                const isFocusHighlighted = focusedCardId === row.id;
+                const isBrowserBound = Boolean(
+                  state?.browser.bound_ids.includes(row.id) || state?.slot_browser_proxies?.[row.id],
+                );
+                const canOpenAppealBrowser = Boolean(
+                  state?.browser.enabled && isBrowserBound && summary?.quota_identity,
+                );
+                const boundProxyRaw =
+                  smartRelay.slotProxies[row.id] ||
+                  state?.slot_browser_proxies?.[row.id]?.proxy ||
+                  summary?.proxy ||
+                  '';
+                const shownProxy = boundProxyRaw
+                  ? prefs.privacyMask
+                    ? t('identities.ban.proxyMasked')
+                    : formatCompactProxyEndpoint(boundProxyRaw) || boundProxyRaw
+                  : t('identities.ban.proxyDefault');
+                const proxyTitle = boundProxyRaw && !prefs.privacyMask ? boundProxyRaw : undefined;
+                const reasonLabel = t(
+                  banEntry?.reason === 'auth_failure'
+                    ? 'identities.ban.reasonAuth'
+                    : 'identities.ban.reasonManual',
+                );
+                const bannedDateText = formatBannedDateShort(banEntry?.banned_at, locale);
+                const rawNote = banEntry?.note?.trim() || '';
+                const noteText = rawNote
+                  ? prefs.privacyMask
+                    ? t('warming.hiddenNote')
+                    : rawNote
+                  : t('identities.ban.noNote');
+                const noteTitle = rawNote && !prefs.privacyMask ? rawNote : undefined;
+                return (
+                  <IdentityCard
+                    key={row.id}
+                    className={`identity-card identity-card-banned${isFocusHighlighted ? ' is-focus-highlight' : ''}`}
+                    label={`${maskDisplayName(row.name, summary?.email, prefs.privacyMask)} · ${t('identities.ban.badge')}`}
+                  >
+                    <div
+                      className="identity-banned-card-inner"
+                      data-reorder-card-id={row.id}
+                      data-banned-card-id={row.id}
+                    >
+                      <div className="identity-card-head">
+                        <div className="identity-avatar" aria-hidden="true">
+                          {Array.from(row.name)[0]?.toUpperCase()}
+                        </div>
+                        <span className="identity-live-badge is-banned" data-banned-badge>
+                          {t('identities.ban.badge')}
+                        </span>
+                        <DropdownMenu.Root>
+                          <DropdownMenu.Trigger asChild>
+                            <button
+                              type="button"
+                              className="identity-menu-trigger"
+                              aria-label={t('identityCard.moreActions')}
+                              disabled={busy}
+                            >
+                              ⋯
+                            </button>
+                          </DropdownMenu.Trigger>
+                          <DropdownMenu.Portal>
+                            <DropdownMenu.Content className="identity-menu-content" sideOffset={5} align="end">
+                              {isBrowserBound && (
+                                <DropdownMenu.Item
+                                  className="identity-menu-item"
+                                  data-banned-menu-appeal={row.id}
+                                  disabled={busy || batchBusy || loading || !canOpenAppealBrowser || !!state?.recovery}
+                                  onSelect={() => {
+                                    if (summary?.quota_identity) {
+                                      void openAccountBrowser(
+                                        {account_id: row.id, expected_identity: summary.quota_identity},
+                                        'claude_ai',
+                                      );
+                                    }
+                                  }}
+                                >
+                                  {t('identities.ban.openAppealBrowserMenu')}
+                                </DropdownMenu.Item>
+                              )}
+                              <DropdownMenu.Item
+                                className="identity-menu-item"
+                                data-banned-menu-edit-note={row.id}
+                                disabled={blocked}
+                                onSelect={() => openBanEditor(row.id, row.name, summary?.email ?? null, 'edit_note')}
+                              >
+                                {t('identities.ban.editNoteMenu')}
+                              </DropdownMenu.Item>
+                              <DropdownMenu.Item
+                                className="identity-menu-item"
+                                data-banned-menu-restore={row.id}
+                                disabled={blocked}
+                                onSelect={() => void setAccountBanned(row.id, false, null, null, 'restore')}
+                              >
+                                {t('identities.ban.restoreMenu')}
+                              </DropdownMenu.Item>
+                              <DropdownMenu.Item
+                                className="identity-menu-item"
+                                data-banned-menu-details={row.id}
+                                disabled={busy || loading}
+                                onSelect={() => {
+                                  quotaOpenerRef.current =
+                                    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                                  setSuppressQuotaRestoreFocus(false);
+                                  setQuotaDetails({
+                                    id: row.id,
+                                    name: row.name,
+                                    expectedIdentity: summary?.quota_identity || null,
+                                  });
+                                  setQuotaFeedback('');
+                                }}
+                              >
+                                {t('identities.ban.quotaDetailsMenu')}
+                              </DropdownMenu.Item>
+                              <DropdownMenu.Separator className="identity-menu-separator" />
+                              <DropdownMenu.Item
+                                className="identity-menu-item danger"
+                                data-banned-menu-delete={row.id}
+                                disabled={blocked}
+                                onSelect={() => confirmDelete(row)}
+                              >
+                                {t('identities.ban.deletePermanentlyMenu')}
+                              </DropdownMenu.Item>
+                            </DropdownMenu.Content>
+                          </DropdownMenu.Portal>
+                        </DropdownMenu.Root>
+                      </div>
+                      <IdentityName
+                        name={row.name}
+                        email={summary?.email}
+                        accountName={summary?.display_name}
+                        plan={summary?.plan}
+                        privacyMask={prefs.privacyMask}
+                        saved
+                        t={t}
+                      />
+                      <div className="identity-account identity-email-line saved">
+                        {summary?.email ? (
+                          <span className="identity-email" title={maskEmailAddress(summary.email, prefs.privacyMask)}>
+                            {maskEmailAddress(summary.email, prefs.privacyMask)}
+                          </span>
+                        ) : (
+                          <span className="identity-account-unknown">{t('identityCard.emailUnavailable')}</span>
+                        )}
+                      </div>
+                      <div className="identity-quota-stack identity-banned-stack">
+                        <div className="identity-quota-window identity-banned-info-window">
+                          <div className="identity-quota-copy">
+                            <strong>{reasonLabel}</strong>
+                            <span className="identity-quota-value">{bannedDateText}</span>
+                          </div>
+                          <span className="identity-banned-note" title={noteTitle}>
+                            {noteText}
+                          </span>
+                        </div>
+                        <div className="identity-quota-window identity-banned-route-window">
+                          <div className="identity-quota-copy">
+                            <strong>{t('identities.ban.proxyLabel')}</strong>
+                            <span className="identity-quota-value" title={proxyTitle}>
+                              {shownProxy}
+                            </span>
+                          </div>
+                          <span className="identity-banned-isolation">
+                            {t(isBrowserBound ? 'identities.ban.appealProfileReady' : 'identities.ban.cliSwitchBlocked')}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="identity-card-footer">
+                        {canOpenAppealBrowser ? (
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            data-banned-appeal-browser={row.id}
+                            disabled={busy || batchBusy || loading || !!state?.recovery}
+                            onClick={() => {
+                              if (summary?.quota_identity) {
+                                void openAccountBrowser(
+                                  {account_id: row.id, expected_identity: summary.quota_identity},
+                                  'claude_ai',
+                                );
+                              }
+                            }}
+                          >
+                            {t('identities.ban.appealBrowserBtn')}
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            data-banned-restore={row.id}
+                            disabled={blocked}
+                            onClick={() => void setAccountBanned(row.id, false, null, null, 'restore')}
+                          >
+                            {t('identities.ban.restoreShortBtn')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </IdentityCard>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
       <Disclosure
         className="identity-policy"
         triggerClassName="identity-policy-trigger"
@@ -2974,6 +3450,11 @@ export function IdentityPanel({
           void syncSubscription(accountId, expectedIdentity, verifyReset)
         }
         onOpenExpiryEditor={openExpiryEditor}
+        onOpenBanEditor={openBanEditor}
+        onRestoreBanned={accountId => {
+          setQuotaDetails(null);
+          void setAccountBanned(accountId, false, null, null, 'restore');
+        }}
         t={t}
       />
 
@@ -3043,6 +3524,9 @@ export function IdentityPanel({
           setError('');
         }}
         onSaveName={saveName}
+        banEditor={banEditor}
+        setBanEditor={setBanEditor}
+        onSaveBanEditor={saveBanEditor}
         expiryEditor={expiryEditor}
         setExpiryEditor={setExpiryEditor}
         onSaveSubscriptionExpiry={saveSubscriptionExpiry}

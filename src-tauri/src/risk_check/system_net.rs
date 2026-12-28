@@ -1,9 +1,9 @@
-// [INPUT]: Windows `ipconfig /all` UTF-8 输出或非 Windows 内核 UDP 路由探测结果。
-// [OUTPUT]: 过滤校园网大内网/WSL/Hyper-V 虚拟交换机/Fake-IP/公网 WAN 后的 RFC1918 私有局域网候选及 TUN/明文 DNS 状态布尔值。
-// [POS]: risk_check 子模块：本机网络接口与 TUN/DNS 只读检查，供风控快照与伴生浏览器断流急停守护复用。
+// [INPUT]: Windows `ipconfig /all` UTF-8 输出、Win32 非 Unicode 系统区域/代码页（`GetSystemDefaultLocaleName`/`GetACP`）或非 Windows 内核 UDP 路由探测结果。
+// [OUTPUT]: 过滤校园网大内网/WSL/Hyper-V 虚拟交换机/Fake-IP/公网 WAN 后的 RFC1918 私有局域网候选、TUN/明文 DNS（含非 TUN 公网 IPv6 DNS）状态、双栈公网 IPv6 状态（`global_ipv6_active`）及非英语系统区域布尔值。
+// [POS]: risk_check 子模块：本机网络接口、系统区域代码页与 TUN/DNS 只读检查，供风控快照与伴生浏览器断流急停守护复用。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::SystemNetworkAudit;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub fn is_valid_rfc1918_lan_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -76,6 +76,53 @@ fn extract_first_ipv4(text: &str) -> Option<Ipv4Addr> {
     None
 }
 
+fn is_link_local_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_ula_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_site_local_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfec0
+}
+
+fn is_tun_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0xfdfe && s[1] == 0xdcba
+}
+
+fn is_global_routable_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local_ipv6(ip)
+        || is_ula_ipv6(ip)
+        || is_site_local_ipv6(ip)
+    {
+        return false;
+    }
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+fn extract_first_ipv6(text: &str) -> Option<Ipv6Addr> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let head = trimmed
+        .split(|c: char| c.is_whitespace() || c == '(' || c == '（')
+        .next()
+        .unwrap_or("");
+    let without_zone = head.split('%').next().unwrap_or("");
+    let clean = without_zone.trim_matches(|c| c == '[' || c == ']');
+    if !clean.contains(':') {
+        return None;
+    }
+    clean.parse::<Ipv6Addr>().ok()
+}
+
 fn is_shared_campus_or_enterprise_dns_suffix(raw: &str) -> bool {
     let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if s.is_empty() || !s.contains('.') {
@@ -116,8 +163,10 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
         disconnected: bool,
         shared_campus_suffix: bool,
         ipv4s: Vec<Ipv4Addr>,
+        ipv6s: Vec<Ipv6Addr>,
         has_gateway: bool,
         dns_ipv4s: Vec<Ipv4Addr>,
+        dns_ipv6s: Vec<Ipv6Addr>,
         has_tun_ipv6_dns: bool,
     }
 
@@ -151,6 +200,25 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
         let line = trimmed.trim();
         let lower = line.to_lowercase();
 
+        // Handle indented IPv6 continuation lines before `split_once(':')` because
+        // raw IPv6 addresses contain colons and would otherwise terminate continuation state.
+        if (in_dns_continuation || in_gateway_continuation) && extract_first_ipv6(line).is_some() {
+            if in_dns_continuation {
+                if lower.contains("fdfe:dcba") {
+                    block.has_tun_ipv6_dns = true;
+                }
+                if let Some(ip6) = extract_first_ipv6(line) {
+                    if is_tun_ipv6(ip6) {
+                        block.has_tun_ipv6_dns = true;
+                    }
+                    block.dns_ipv6s.push(ip6);
+                }
+            } else if in_gateway_continuation {
+                block.has_gateway = true;
+            }
+            continue;
+        }
+
         if let Some((left, right)) = line.split_once(':').or_else(|| line.split_once('：')) {
             let key = left.to_lowercase();
             let val = right.trim();
@@ -168,6 +236,13 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
             } else if key.contains("description") || key.contains("描述") {
                 block.header.push(' ');
                 block.header.push_str(&val.to_lowercase());
+            } else if key.contains("ipv6 address") || key.contains("ipv6 地址") {
+                if let Some(ip6) = extract_first_ipv6(val) {
+                    if is_tun_ipv6(ip6) {
+                        block.has_tun_ipv6_dns = true;
+                    }
+                    block.ipv6s.push(ip6);
+                }
             } else if key.contains("ipv4 address")
                 || key.contains("ip address")
                 || key.contains("ipv4 地址")
@@ -177,7 +252,10 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
                     block.ipv4s.push(ip);
                 }
             } else if key.contains("default gateway") || key.contains("默认网关") {
-                if extract_first_ipv4(val).is_some() || (!val.is_empty() && val.contains(':')) {
+                if extract_first_ipv4(val).is_some()
+                    || extract_first_ipv6(val).is_some()
+                    || (!val.is_empty() && val.contains(':'))
+                {
                     block.has_gateway = true;
                 }
                 in_gateway_continuation = true;
@@ -187,6 +265,11 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
                 }
                 if let Some(ip) = extract_first_ipv4(val) {
                     block.dns_ipv4s.push(ip);
+                } else if let Some(ip6) = extract_first_ipv6(val) {
+                    if is_tun_ipv6(ip6) {
+                        block.has_tun_ipv6_dns = true;
+                    }
+                    block.dns_ipv6s.push(ip6);
                 }
                 in_dns_continuation = true;
             }
@@ -214,7 +297,9 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
         let is_tun = is_tun_adapter_name(&block.header)
             || block.has_tun_ipv6_dns
             || block.ipv4s.iter().copied().any(is_fake_ip_or_tun_ipv4)
-            || block.dns_ipv4s.iter().copied().any(is_fake_ip_or_tun_ipv4);
+            || block.dns_ipv4s.iter().copied().any(is_fake_ip_or_tun_ipv4)
+            || block.ipv6s.iter().copied().any(is_tun_ipv6)
+            || block.dns_ipv6s.iter().copied().any(is_tun_ipv6);
 
         if is_tun {
             audit.tun_adapter_active = true;
@@ -228,6 +313,10 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
         let is_hotspot = is_windows_mobile_hotspot_adapter(&block.header, &block.ipv4s);
         if block.shared_campus_suffix && (block.has_gateway || !block.ipv4s.is_empty()) {
             audit.public_wan_detected = true;
+        }
+
+        if block.ipv6s.iter().copied().any(is_global_routable_ipv6) {
+            audit.global_ipv6_active = true;
         }
 
         if block.has_gateway || is_hotspot {
@@ -248,6 +337,11 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
                 audit.secondary_plaintext_dns_active = true;
             }
         }
+        for dns6 in &block.dns_ipv6s {
+            if is_global_routable_ipv6(*dns6) {
+                audit.secondary_plaintext_dns_active = true;
+            }
+        }
     }
 
     // 优先将常见家庭路由器 192.168.x.x 排在最前
@@ -257,7 +351,36 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
     audit
 }
 
+pub(crate) fn is_non_english_windows_system_locale_tag(locale_tag: &str, acp: u32) -> bool {
+    if acp != 0 && !matches!(acp, 437 | 850 | 1252 | 28591 | 65001) {
+        return true;
+    }
+    let norm = locale_tag.trim().to_ascii_lowercase();
+    !norm.is_empty() && norm != "en" && !norm.starts_with("en-") && !norm.starts_with("en_")
+}
+
+#[cfg(target_os = "windows")]
+fn detect_non_english_system_locale() -> bool {
+    use windows_sys::Win32::Globalization::{GetACP, GetSystemDefaultLocaleName};
+    let acp = unsafe { GetACP() };
+    let mut buf = [0u16; 85];
+    let count = unsafe { GetSystemDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    let tag = if count > 1 {
+        String::from_utf16_lossy(&buf[..count as usize - 1])
+    } else {
+        String::new()
+    };
+    is_non_english_windows_system_locale_tag(&tag, acp)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_non_english_system_locale() -> bool {
+    let _ = is_non_english_windows_system_locale_tag("", 0);
+    false
+}
+
 pub(super) fn inspect_system_network() -> SystemNetworkAudit {
+    let non_english_system_locale = detect_non_english_system_locale();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -270,13 +393,18 @@ pub(super) fn inspect_system_network() -> SystemNetworkAudit {
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
-                return parse_windows_ipconfig_utf8(&text);
+                let mut audit = parse_windows_ipconfig_utf8(&text);
+                audit.non_english_system_locale = non_english_system_locale;
+                return audit;
             }
         }
     }
 
     // 非 Windows 或命令不可用时的纯内核路由表回退探测（不发任何真实线上包）
-    let mut audit = SystemNetworkAudit::default();
+    let mut audit = SystemNetworkAudit {
+        non_english_system_locale,
+        ..Default::default()
+    };
     for probe_target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(probe_target).is_ok() {

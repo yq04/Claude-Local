@@ -1,5 +1,5 @@
 // [INPUT]: Bounded Claude Code usage JSONL (both `~/.claude/projects` and active/idle `cli-slots/<record_id>/projects`), identity HMAC keys, private SQLite ledger and optional IANA display timezone.
-// [OUTPUT]: Conserved scoped aggregates, per-account model/effort breakdowns, proven session/activity counts, live HMAC identity registration, historical-only fallback, live subagent slot usage attribution and account-isolated HUD telemetry (15s incremental project-ingest throttle).
+// [OUTPUT]: Conserved scoped aggregates (100% preserving banned-account historical tokens/sessions/costs with `banned` badge flag), per-account model/effort breakdowns, proven session/activity counts, live HMAC identity registration, historical-only fallback, live subagent slot usage attribution and account-isolated HUD telemetry (15s incremental project-ingest throttle).
 // [POS]: Read-only Claude source consumer and pre-switch collection boundary; never writes credentials, Claude configuration, archives or quota ledgers.
 // [PROTOCOL]: Complete-line offsets, zero-open unchanged cursor fast path (no per-file owner query before skip), damaged-cursor caching with warning replay, write-free empty scans, bounded prefix/tail hashes, validated in-process snapshot cache, and v3 object/string cursor effort context live only in the usage ledger; identity database user_version remains 3. See identities/CLAUDE.md.
 use super::{catalog, private};
@@ -71,6 +71,8 @@ pub struct UsageAccountSummary {
     pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slot_active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
     pub totals: UsageTotals,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<UsageModel>,
@@ -3005,10 +3007,12 @@ fn snapshot_cache_key(
     let ledger_stamp = file_stamp(ledger)?;
     let catalog_stamp =
         file_stamp(&vault.join("identities.sqlite")).unwrap_or_else(|| "none".into());
+    let banned_stamp =
+        file_stamp(&vault.join(super::banned::FILE_NAME)).unwrap_or_else(|| "none".into());
     let live = live_account_key(vault, home).unwrap_or_default();
     Some(hex_hash(
         format!(
-            "{}\0{ledger_stamp}\0{catalog_stamp}\0{live}\0{period}\0{}\0{offset}\0{}\0{}\0{}",
+            "{}\0{ledger_stamp}\0{catalog_stamp}\0{banned_stamp}\0{live}\0{period}\0{}\0{offset}\0{}\0{}\0{}",
             ledger.to_string_lossy(),
             account_id.unwrap_or("*"),
             fallback_name.unwrap_or(""),
@@ -3356,6 +3360,7 @@ fn aggregate_snapshot(
     let mut raw_accounts: Vec<_> = account_map.into_values().collect();
     raw_accounts.extend(unbound_accounts);
     let manual_subs = super::subscription::read_store(vault);
+    let banned_ids = super::banned::load_ids(vault);
     let ledger_root = super::profile::read_ledger_root(vault);
     let web_metadata_root = super::online::read_metadata_root(vault);
     let active_slot_ids: HashSet<String> = vault
@@ -3443,6 +3448,7 @@ fn aggregate_snapshot(
                 sum.plan
             });
             let slot_active = active_slot_ids.contains(&acc.id);
+            let banned = banned_ids.contains(&acc.id);
             UsageAccountSummary {
                 id: acc.id,
                 name: acc.name,
@@ -3450,6 +3456,7 @@ fn aggregate_snapshot(
                 current: acc.current,
                 plan,
                 slot_active,
+                banned,
                 totals: acc.totals,
                 models: build_usage_models(acc_models, acc_efforts),
             }

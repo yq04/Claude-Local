@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Sanitized identity card summaries, quota evaluation models, subscription metadata, privacy preferences and card drag-reorder props.
- * [OUTPUT]: Shared card rail & modal UI primitives (`QuotaWindow`, `IdentityQuota`, `SubscriptionAndResets`, `IdentityName`, `IdentityCard`) and shared identity UI types/comparators.
+ * [OUTPUT]: Shared card rail & modal UI primitives (`QuotaWindow`, `IdentityQuota`, `SubscriptionAndResets`, `IdentityName`, `IdentityCard`), banned-account date/editor helpers (`BanEditorState`, `formatBannedDateShort`), and shared identity UI types/comparators.
  * [POS]: Pure presentation primitives & types under `src/identities/`; preserves `166x286` card geometry, accessibility attributes and zero-transform drag styling.
  * [PROTOCOL]: Update this header and `src/CLAUDE.md` when changing primitives or shared identity panel types.
  */
@@ -25,6 +25,27 @@ export type QuotaFeedbackEntry =
   | string
   | {key: string; values?: Record<string, string | number>}
   | {render: (tr: TranslateFn) => string};
+
+export interface BanEditorState {
+  id: string;
+  name: string;
+  email: string | null;
+  mode: 'ban' | 'edit_note';
+  reason: 'manual' | 'auth_failure';
+  note: string;
+  error: string;
+}
+
+export function formatBannedDateShort(epochSec: number | null | undefined, locale: string): string {
+  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) return '—';
+  const dt = new Date(epochSec * 1000);
+  if (!Number.isFinite(dt.getTime())) return '—';
+  return dt.toLocaleDateString(locale === 'zh' ? 'zh-CN' : 'en-US', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+}
 
 export interface ExpiryEditorState {
   accountId: string;

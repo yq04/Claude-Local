@@ -443,14 +443,21 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
   };
 
   const unattributedCount = snapshot?.unattributed_count ?? 0;
+  const bannedAccountIds = useMemo(
+    () => new Set((snapshot?.available_accounts ?? []).filter(acc => acc.banned).map(acc => acc.id)),
+    [snapshot?.available_accounts],
+  );
 
   const accountOptions = useMemo(() => {
     const opts = [{value: 'all', label: t('logs.allAccounts')}];
     for (const acc of snapshot?.available_accounts ?? []) {
       const display = maskDisplayName(acc.name, acc.email ?? null, prefs.privacyMask);
+      const suffixes: string[] = [];
+      if (acc.current) suffixes.push(t('usage.current'));
+      if (acc.banned) suffixes.push(t('identities.ban.badge'));
       opts.push({
         value: acc.id,
-        label: acc.current ? `${display} · ${t('usage.current')}` : display,
+        label: suffixes.length > 0 ? `${display} · ${suffixes.join(' · ')}` : display,
       });
     }
     if (snapshot?.has_unattributed || unattributedCount > 0 || accountId === 'unattributed') {
@@ -1022,6 +1029,9 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
                       const displayAccount = entry.account_name
                         ? maskDisplayName(entry.account_name, entry.account_email ?? null, prefs.privacyMask)
                         : null;
+                      const isAccountBanned = Boolean(
+                        entry.account_banned || (entry.account_id && bannedAccountIds.has(entry.account_id)),
+                      );
                       const rowTzBadge = formatTimezoneBadge(activeTz, entry.ts_ms);
                       const fullTimeTooltip = `${formatLogTimeFull(entry.ts_ms, locale === 'en' ? 'en' : 'zh', activeTz, !isLegacyTiming)} ${rowTzBadge}${isLegacyTiming ? ` · ${t('logs.legacyTimingHint')}` : ''}`;
                       return (
@@ -1076,6 +1086,11 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
                                       data-plan-tier={normalizePlanSlug(entry.account_plan)}
                                     >
                                       {entry.account_plan}
+                                    </span>
+                                  )}
+                                  {isAccountBanned && (
+                                    <span className="usage-banned-pill" data-logs-account-banned>
+                                      {t('identities.ban.badge')}
                                     </span>
                                   )}
                                 </span>
@@ -1446,6 +1461,12 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
                         )
                       : t('logs.unattributed')}
                   </strong>
+                  {(selectedEntry.account_banned ||
+                    (selectedEntry.account_id && bannedAccountIds.has(selectedEntry.account_id))) && (
+                    <span className="usage-banned-pill" data-logs-detail-account-banned>
+                      {t('identities.ban.badge')}
+                    </span>
+                  )}
                   {selectedEntry.account_id && onFocusAccount && (
                     <button
                       type="button"

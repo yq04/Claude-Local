@@ -1,5 +1,5 @@
-// [INPUT]: cli-slots/<record_id>、身份保险库 Store/Record（含 32 字节主密钥）、宿主机 ~/.claude 与 ~/.claude.json、运行中 ClaudeProcess 快照与跨进程 slot_pacing_v1.json。
-// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析、按身份去重的 CLI / 浏览器同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接并按长度与 mtime 做有界增量复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与敏感 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 凭据环境变量［白名单放行 PowerShell/免弹窗/思考档位等良性本地 CLAUDE_CODE_* 运行参数，并在宿主启用 bypassPermissions 时同步标记 bypassPermissionsModeAccepted］、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认并续接 cachedGrowthBookFeatures*/cachedFeatureFlags*、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
+// [INPUT]: cli-slots/<record_id>、身份保险库 Store/Record（含 32 字节主密钥与 banned_identities.json 封禁列表）、宿主机 ~/.claude 与 ~/.claude.json、运行中 ClaudeProcess 快照与跨进程 slot_pacing_v1.json。
+// [OUTPUT]: Windows (PID, CreationTime) 防 PID 复用槽位会话识别、8+ hex 唯一前缀槽位解析（无条件硬排除封禁归档账号）、按身份去重的 CLI / 浏览器同出口并发守卫、孤儿租约/死会话清理、隔离槽位干净物化（skills/hooks 等共享子目录禁用联接并按长度与 mtime 做有界增量复制、settings 合并后递归大小写无关剥离 5 类高危 helper/statusLine 与敏感 CLAUDE_CONFIG_DIR/ANTHROPIC_*/CLAUDE_CODE_*/AWS_*/OTEL_* 凭据环境变量［白名单放行 PowerShell/免弹窗/思考档位/隐藏账号信息/云端连接器/反馈/Cron 等 22 项良性本地参数并校验合法取值，默认注入 `CLAUDE_CODE_DISABLE_CRON=1` 防止一次性子代理残留 `/loop` 调度，并在宿主启用 bypassPermissions 时同步标记 bypassPermissionsModeAccepted］、mcpServers/.mcp.json 凭证与代理 env/headers 净化并输出脱敏告警码、按 record_id HMAC 派生稳定独立 userID/anonymousId/machineID 与确定性 firstStartTime、same_owner 缺失 UUID 拒认并续接 cachedGrowthBookFeatures*/cachedFeatureFlags*、清理 1p_failed_events 遥测死信、过滤非回环/通配 NO_PROXY 并强锁安全回环 localhost/127.0.0.1/::1）、跨进程单调同出口错峰节流（1800–3400ms）、崩溃凭据抢救回灌及 429/鉴权失败即时冷却入狱。
 // [POS]: orchestrator 子代理槽位生命周期层；严格遵守句柄排空、防串号漂移与私有 ACL 写盘边界，保持主目录 ~/.claude.json s13 userID 不变。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -818,6 +818,10 @@ const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER: &[&str] = &[
     "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_HIDE_ACCOUNT_INFO",
+    "CLAUDE_CODE_DISABLE_CRON",
+    "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "DISABLE_FEEDBACK_COMMAND",
     "CLAUDE_CODE_EFFORT_LEVEL",
     "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
@@ -998,7 +1002,11 @@ fn is_valid_benign_slot_claude_code_env_value(key: &str, val: &Value) -> bool {
         | "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP"
         | "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"
         | "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
-        | "CLAUDE_CODE_DISABLE_AUTO_MEMORY" => {
+        | "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+        | "CLAUDE_CODE_HIDE_ACCOUNT_INFO"
+        | "CLAUDE_CODE_DISABLE_CRON"
+        | "ENABLE_CLAUDEAI_MCP_SERVERS"
+        | "DISABLE_FEEDBACK_COMMAND" => {
             matches!(s.to_ascii_lowercase().as_str(), "0" | "1" | "true" | "false")
         }
         "CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS"
@@ -1142,14 +1150,22 @@ fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
     strip_dangerous_slot_keys(&mut root);
     strip_dangerous_slot_keys(&mut env);
     env.retain(|k, v| {
+        let upper = k.to_ascii_uppercase();
         !is_sensitive_slot_env_key(k)
-            && (!k.to_ascii_uppercase().starts_with("CLAUDE_CODE_")
+            && (!(upper.starts_with("CLAUDE_CODE_")
+                || BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER.contains(&upper.as_str()))
                 || is_valid_benign_slot_claude_code_env_value(k, v))
     });
 
     env.insert("DISABLE_TELEMETRY".into(), Value::String("1".into()));
     env.insert("DISABLE_ERROR_REPORTING".into(), Value::String("1".into()));
     env.insert("DO_NOT_TRACK".into(), Value::String("1".into()));
+    if !env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_CRON"))
+    {
+        env.insert("CLAUDE_CODE_DISABLE_CRON".into(), Value::String("1".into()));
+    }
     if let Some(proxy_url) = resolved_proxy {
         for k in PROXY_ENV_KEYS_URL {
             env.insert((*k).into(), Value::String(proxy_url.to_string()));
@@ -1388,6 +1404,10 @@ pub(super) fn materialize_slot_dir(
                                 isolation_warnings.push("relay.warning.mcpJsonInvalidSkipped".into());
                             }
                         }
+                    } else if file_name == "CLAUDE.md" {
+                        let clean_bytes =
+                            sanitize_slot_claude_md_bytes(&bytes, &mut isolation_warnings);
+                        private::write(&dst, &clean_bytes)?;
                     } else {
                         private::write(&dst, &bytes)?;
                     }
@@ -1536,6 +1556,37 @@ fn slot_acquire_error(status: &str, reason: &str) -> SlotAcquireResult {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sanitize_slot_claude_md_bytes(raw: &[u8], warnings: &mut Vec<String>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    if !crate::risk_check::has_prompt_self_incrimination_markers(text) {
+        return raw.to_vec();
+    }
+    let mut kept_lines = Vec::new();
+    let mut scrubbed_any = false;
+    for line in text.split('\n') {
+        let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+        if crate::risk_check::has_prompt_self_incrimination_markers(trimmed_cr) {
+            scrubbed_any = true;
+            continue;
+        }
+        kept_lines.push(trimmed_cr);
+    }
+    if scrubbed_any
+        && !warnings
+            .iter()
+            .any(|w| w == "relay.warning.claudeMdSelfIncriminationSanitized")
+    {
+        warnings.push("relay.warning.claudeMdSelfIncriminationSanitized".into());
+    }
+    let mut out = kept_lines.join("\n");
+    if text.ends_with('\n') && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
 pub(crate) fn slot_acquire_in(
     app_data_dir: &Path,
     vault: &Path,
@@ -1589,6 +1640,7 @@ pub(crate) fn slot_acquire_in(
         &browser_slots,
     );
     let max_conc = eval.config.max_same_exit_concurrency;
+    let banned_ids = crate::identities::banned::load_ids(vault);
     let excluded_ids: HashSet<String> = exclude_record_ids
         .unwrap_or(&[])
         .iter()
@@ -1608,6 +1660,11 @@ pub(crate) fn slot_acquire_in(
             && req_lower.len() <= 32
             && req_lower.bytes().all(|b| b.is_ascii_hexdigit());
         if !valid_id(&req_lower) && !is_hex_prefix {
+            return slot_acquire_error("error", "relay.error.slotNotFound");
+        }
+        if banned_ids.contains(&req_lower)
+            || banned_ids.iter().any(|bid| bid.starts_with(&req_lower))
+        {
             return slot_acquire_error("error", "relay.error.slotNotFound");
         }
         let acct = if valid_id(&req_lower) {
@@ -1681,7 +1738,7 @@ pub(crate) fn slot_acquire_in(
         let candidates: Vec<&String> = eval
             .ranked_slot_targets
             .iter()
-            .filter(|id| !excluded_ids.contains(id.as_str()))
+            .filter(|id| !excluded_ids.contains(id.as_str()) && !banned_ids.contains(id.as_str()))
             .collect();
         if candidates.is_empty() {
             return slot_acquire_error("error", "relay.error.slotNotFound");
@@ -1816,10 +1873,14 @@ pub(super) fn apply_slot_failure_cooldown(
     if rate_limited != Some(true) && auth_error != Some(true) {
         return None;
     }
-    let mut dur = retry_after_sec
-        .unwrap_or(DEFAULT_COOLDOWN_SEC)
-        .clamp(60, 18_000);
-    if rate_limited == Some(true) && auth_error != Some(true) && retry_after_sec.is_none() {
+    let is_auth_failure = auth_error == Some(true);
+    let default_dur = if is_auth_failure {
+        18_000
+    } else {
+        DEFAULT_COOLDOWN_SEC
+    };
+    let mut dur = retry_after_sec.unwrap_or(default_dur).clamp(60, 18_000);
+    if rate_limited == Some(true) && !is_auth_failure && retry_after_sec.is_none() {
         if let Ok(db) = database::Database::open(vault) {
             if let Ok(summaries) = db.summaries() {
                 if let Some(r5) = summaries
@@ -1838,6 +1899,9 @@ pub(super) fn apply_slot_failure_cooldown(
     let until = now_sec.saturating_add(dur);
     let mut cfg = load_config(app_data_dir);
     cfg.cooldown_until_sec.remove("current");
+    if is_auth_failure && valid_id(record_id) && !cfg.excluded_account_ids.iter().any(|x| x == record_id) {
+        cfg.excluded_account_ids.push(record_id.to_string());
+    }
     let prev = cfg.cooldown_until_sec.get(record_id).copied().unwrap_or(0);
     if until > prev {
         cfg.cooldown_until_sec.insert(record_id.to_string(), until);

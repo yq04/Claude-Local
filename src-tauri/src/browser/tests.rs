@@ -3019,8 +3019,8 @@ fn p1_2_exit_baseline_persistence_and_proxy_migration_guard() {
     assert!(!ok_assess.requires_confirmation);
     assert!(ok_assess.reasons.is_empty());
 
-    // The shared purity classifier supplies the primary reason alongside migration differences.
-    let bad_target = network::Exit {
+    // Same-country non-residential/broadcast/different-ASN/different-city target requires NO confirmation (purity is diagnostic-only).
+    let same_country_other_asn = network::Exit {
         ip: "198.51.100.79".into(),
         country: "US".into(),
         city: "Los Angeles".into(),
@@ -3034,19 +3034,29 @@ fn p1_2_exit_baseline_persistence_and_proxy_migration_guard() {
         rir: Some("RIPE".into()),
         ..Default::default()
     };
-    let risky = evaluate_proxy_migration_guard(Some(&loaded), &bad_target);
-    assert!(risky.requires_confirmation);
-    for reason in [
-        "exit_broadcast",
-        "cross_asn",
-        "cross_city",
-    ] {
-        assert!(
-            risky.reasons.iter().any(|r| r == reason),
-            "missing guard reason {reason}: {:?}",
-            risky.reasons
-        );
-    }
+    let same_country_assess = evaluate_proxy_migration_guard(Some(&loaded), &same_country_other_asn);
+    assert!(!same_country_assess.requires_confirmation);
+    assert!(same_country_assess.reasons.is_empty());
+
+    // Restricted exit country and cross-country switches STILL flag confirmation / hard rejection.
+    let hk_target = network::Exit {
+        country: "HK".into(),
+        ..same_country_other_asn.clone()
+    };
+    let hk_assess = evaluate_proxy_migration_guard(Some(&loaded), &hk_target);
+    assert!(hk_assess.requires_confirmation);
+    assert!(hk_assess.reasons.iter().any(|r| r == "exit_unsupported_country"));
+    assert!(hk_assess.reasons.iter().any(|r| r == "cross_country"));
+
+    let jp_target = network::Exit {
+        country: "JP".into(),
+        city: "Tokyo".into(),
+        timezone: "Asia/Tokyo".into(),
+        ..same_country_other_asn
+    };
+    let jp_assess = evaluate_proxy_migration_guard(Some(&loaded), &jp_target);
+    assert!(jp_assess.requires_confirmation);
+    assert_eq!(jp_assess.reasons, vec!["cross_country"]);
 
     workspaces::clear_slot_exit_baseline(&root, &scope).unwrap();
     assert!(workspaces::load_slot_exit_baseline(&root, &scope).is_none());

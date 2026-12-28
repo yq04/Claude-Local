@@ -202,10 +202,13 @@
 .usage-account-title-text { font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .usage-account-name:hover .usage-account-title-text { color: var(--local-accent-ink); }
 .usage-account-title-row > em,
+.usage-account-title-row > .usage-banned-pill,
 .usage-account-title-row > .identity-plan-pill,
 .usage-account-title-row > .usage-roi-pill,
 .usage-account-title-row > .usage-slot-pill { flex-shrink: 0; }
 .usage-account-title-row > em { color: var(--local-accent-ink); font-size: 9.5px; font-style: normal; font-weight: 600; line-height: 1.3; background: var(--local-accent-soft); border-radius: 999px; padding: 1px 5px; white-space: nowrap; }
+.usage-banned-pill { display: inline-flex; align-items: center; flex-shrink: 0; font-size: 9px; font-weight: 650; line-height: 1.25; padding: 1px 4.5px; border-radius: 4px; white-space: nowrap; background: rgba(185, 28, 28, 0.11); color: #991b1b; border: 1px solid rgba(185, 28, 28, 0.28); }
+:root.dark .usage-banned-pill { background: rgba(248, 113, 113, 0.16); color: #fca5a5; border-color: rgba(248, 113, 113, 0.34); }
 .usage-account-title-row > .usage-roi-pill,
 .usage-account-title-row > .usage-slot-pill { font-size: 9.5px; padding: 1px 5px; }
 .usage-account-email { display: block; max-width: 100%; color: var(--usage-secondary); font-size: 11.5px; font-weight: 400; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

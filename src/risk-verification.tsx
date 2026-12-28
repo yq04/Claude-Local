@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/MCP 供应链审计与 Mihomo Sift/Hexagon/Telemetry 规则标志 has_sift_rules / has_telemetry_rules）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
- * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]` 与项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
+ * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/MCP 与项目供应链 CVE-2025-59536/CVE-2026-21852 审计、物理网卡公网 IPv6 标志 global_ipv6_active 及 Mihomo Sift/Hexagon/Telemetry 规则标志 has_sift_rules / has_telemetry_rules）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
+ * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]`、物理网卡原生公网 IPv6 旁路告警 `[data-risk-global-ipv6]`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `[data-risk-project-supply-chain-alert]`、项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
  * [POS]: 风控验证主页面；零上游凭据读取、零临时口令落盘、严格拦截非 RFC1918 内网暴露，所有修复通过可审计 AI 提示词或用户显式下载完成。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -27,6 +27,8 @@ import {
   evaluateRiskChecks,
   compareProbeExits,
   getDedicatedListenerPorts,
+  hasProjectSupplyChainRisks,
+  hasPromptSelfIncrimination,
   isCliMcpBoundarySafe,
   isCliSecurityShieldOk,
   isCurrentRiskProbe,
@@ -53,6 +55,11 @@ const MOBILE_CLIENTS: readonly {id: MobileClientId; label: string}[] = [
 ];
 
 const CHECKLIST_STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6'] as const;
+const PROJECT_SUPPLY_CHAIN_KIND_KEYS: Record<string, string> = {
+  anthropic_base_url: 'risk.cliSecurity.projectSupplyChainKind.anthropic_base_url',
+  project_hooks: 'risk.cliSecurity.projectSupplyChainKind.project_hooks',
+  enable_all_project_mcp: 'risk.cliSecurity.projectSupplyChainKind.enable_all_project_mcp',
+};
 const MATRIX_COPY_IDS = new Set(['desktop-fix', 'desktop-yaml', 'cli-settings-json']);
 const MOBILE_COPY_IDS = new Set([
   'open-bridge',
@@ -437,16 +444,19 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     : t('risk.telemetry.uninspected');
   const unpinnedMcpCount = cliSec ? Math.max(cliSec.unpinned_npx_count, cliSec.windows_bare_npx_count) : 0;
   const remoteMcpCount = cliSec ? cliSec.remote_http_mcp_count : 0;
+  const projectSupplyChainCount = cliSec?.project_supply_chain_risks?.length ?? 0;
   const mcpAuditFull = !cliSec
     ? t('risk.telemetry.uninspected')
     : cliMcpOk
       ? t('risk.cliSecurity.mcpOk')
-      : unpinnedMcpCount === 0 && remoteMcpCount === 0 && cliSec.has_custom_hooks_or_helpers
-        ? t('risk.cliSecurity.mcpCustomHooks')
-        : t('risk.cliSecurity.mcpWarn', {
-            unpinned: unpinnedMcpCount,
-            remote: remoteMcpCount,
-          });
+      : unpinnedMcpCount === 0 && remoteMcpCount === 0 && projectSupplyChainCount > 0 && !cliSec.has_custom_hooks_or_helpers
+        ? t('risk.cliSecurity.mcpProjectSupplyChain', {count: projectSupplyChainCount})
+        : unpinnedMcpCount === 0 && remoteMcpCount === 0 && cliSec.has_custom_hooks_or_helpers
+          ? t('risk.cliSecurity.mcpCustomHooks')
+          : t('risk.cliSecurity.mcpWarn', {
+              unpinned: unpinnedMcpCount,
+              remote: remoteMcpCount,
+            });
 
   const showMatrixFeedback =
     (copiedId !== '' && MATRIX_COPY_IDS.has(copiedId)) ||
@@ -571,6 +581,15 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                   {local.mihomo.has_sift_rules ? t('risk.cliSecurity.siftRulesOk') : t('risk.cliSecurity.siftRulesMissing')}
                 </small>
               )}
+              {local?.system.global_ipv6_active && (
+                <small
+                  className="is-warn"
+                  data-risk-global-ipv6="active"
+                  title={t('risk.check.mihomoDnsLeak.globalIpv6Active')}
+                >
+                  {t('risk.system.globalIpv6Warn')}
+                </small>
+              )}
             </div>
 
             <div className="env-telemetry-cell risk-telemetry-cell">
@@ -615,6 +634,24 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                 ) : (
                   <small>—</small>
                 )}
+                {cliSec?.has_anthropic_base_url && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-cli-base-url="set"
+                    title={t('risk.cliSecurity.anthropicBaseUrlHint')}
+                  >
+                    {t('risk.cliSecurity.anthropicBaseUrlWarn')}
+                  </span>
+                )}
+                {cliSec?.has_hardcoded_oauth_token && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-cli-oauth-token="hardcoded"
+                    title={t('risk.cliSecurity.hardcodedOauthTokenHint')}
+                  >
+                    {t('risk.cliSecurity.hardcodedOauthTokenWarn')}
+                  </span>
+                )}
                 {cliSec?.project_proxy_conflicts && cliSec.project_proxy_conflicts.length > 0 && (
                   <span
                     className="risk-inline-warn"
@@ -624,10 +661,61 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                     {t('risk.cliSecurity.projectProxyConflictsWarn', {count: cliSec.project_proxy_conflicts.length})}
                   </span>
                 )}
+                {(cliSec?.has_anthropic_base_url || cliSec?.has_hardcoded_oauth_token) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-cli-global-supply-chain-alert>
+              {cliSec.has_anthropic_base_url && (
+                <>
+                  <strong>{t('risk.cliSecurity.anthropicBaseUrlWarn')}</strong>
+                  <p>{t('risk.cliSecurity.anthropicBaseUrlHint')}</p>
+                </>
+              )}
+              {cliSec.has_hardcoded_oauth_token && (
+                <>
+                  <strong>{t('risk.cliSecurity.hardcodedOauthTokenWarn')}</strong>
+                  <p>{t('risk.cliSecurity.hardcodedOauthTokenHint')}</p>
+                </>
+              )}
+            </div>
+          )}
+
+          {hasProjectSupplyChainRisks(cliSec) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-project-supply-chain-alert>
+              <strong>{t('risk.cliSecurity.projectSupplyChainTitle')}</strong>
+              <p>
+                {(cliSec?.project_supply_chain_risks ?? [])
+                  .map(risk => {
+                    const kindLabels = risk.kinds
+                      .map(kind => {
+                        const key = PROJECT_SUPPLY_CHAIN_KIND_KEYS[kind];
+                        return key ? t(key) : kind;
+                      })
+                      .join(' / ');
+                    return `${risk.project_label}/.claude/settings(.local).json [${kindLabels}]`;
+                  })
+                  .join(' · ')}{' '}
+                — {t('risk.cliSecurity.projectSupplyChainHint')}
+              </p>
+            </div>
+          )}
+
+          {hasPromptSelfIncrimination(cliSec) && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-prompt-self-incrimination={cliSec?.prompt_self_incrimination_flags?.join(',')}
+                    title={t('risk.cliSecurity.promptSelfIncriminationHint')}
+                  >
+                    {t('risk.cliSecurity.promptSelfIncriminationWarn')}
+                  </span>
+                )}
               </div>
               {cliSec?.non_english_language && (
                 <small data-risk-cli-language="non-english" title={t('risk.cliSecurity.languageWarnHint')}>
                   {t('risk.cliSecurity.languageWarnHint')}
+                </small>
+              )}
+              {local?.system.non_english_system_locale && (
+                <small data-risk-system-locale="non-english" title={t('risk.cliSecurity.systemLocaleWarnHint')}>
+                  {t('risk.cliSecurity.systemLocaleWarnHint')}
                 </small>
               )}
             </div>
@@ -640,6 +728,17 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
               <strong data-risk-mcp-audit={cliSec ? (cliMcpOk ? 'ok' : 'warn') : undefined} title={mcpAuditFull}>
                 {cliSec ? stripTelemetryPrefix(mcpAuditFull) : mcpAuditFull}
               </strong>
+              {projectSupplyChainCount > 0 && (
+                <div className="risk-cell-tags">
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-project-supply-chain={projectSupplyChainCount}
+                    title={t('risk.cliSecurity.projectSupplyChainHint')}
+                  >
+                    {t('risk.cliSecurity.projectSupplyChainWarn', {count: projectSupplyChainCount})}
+                  </span>
+                </div>
+              )}
               <small title={t('risk.telemetry.mcpDetail')}>{t('risk.telemetry.mcpDetail')}</small>
             </div>
           </div>
@@ -662,6 +761,59 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                 {cliSec.project_proxy_conflicts
                   .map(c => `${c.project_label}/.claude/${c.file_name} [${c.reason}]`)
                   .join(' · ')}
+              </p>
+            </div>
+          )}
+
+          {(cliSec?.has_anthropic_base_url || cliSec?.has_hardcoded_oauth_token) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-cli-global-supply-chain-alert>
+              {cliSec.has_anthropic_base_url && (
+                <>
+                  <strong>{t('risk.cliSecurity.anthropicBaseUrlWarn')}</strong>
+                  <p>{t('risk.cliSecurity.anthropicBaseUrlHint')}</p>
+                </>
+              )}
+              {cliSec.has_hardcoded_oauth_token && (
+                <>
+                  <strong>{t('risk.cliSecurity.hardcodedOauthTokenWarn')}</strong>
+                  <p>{t('risk.cliSecurity.hardcodedOauthTokenHint')}</p>
+                </>
+              )}
+            </div>
+          )}
+
+          {hasProjectSupplyChainRisks(cliSec) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-project-supply-chain-alert>
+              <strong>{t('risk.cliSecurity.projectSupplyChainTitle')}</strong>
+              <p>
+                {(cliSec?.project_supply_chain_risks ?? [])
+                  .map(risk => {
+                    const kindLabels = risk.kinds
+                      .map(kind => {
+                        const key = PROJECT_SUPPLY_CHAIN_KIND_KEYS[kind];
+                        return key ? t(key) : kind;
+                      })
+                      .join(' / ');
+                    return `${risk.project_label}/.claude/settings(.local).json [${kindLabels}]`;
+                  })
+                  .join(' · ')}{' '}
+                — {t('risk.cliSecurity.projectSupplyChainHint')}
+              </p>
+            </div>
+          )}
+
+          {hasPromptSelfIncrimination(cliSec) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-prompt-self-incrimination-alert>
+              <strong>{t('risk.cliSecurity.promptSelfIncriminationTitle')}</strong>
+              <p>
+                {(cliSec?.prompt_self_incrimination_flags ?? [])
+                  .map(flag => {
+                    const scopeKey = `risk.cliSecurity.promptSelfIncriminationScope.${flag}`;
+                    const translated = t(scopeKey);
+                    return translated !== scopeKey ? translated : flag;
+                  })
+                  .join(' · ')}{' '}
+                — {t('risk.cliSecurity.promptSelfIncriminationHint')}
               </p>
             </div>
           )}

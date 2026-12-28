@@ -1,5 +1,5 @@
-/* [INPUT]: Identity/warming shared count headers, readable saved-profile email, selected-slot/runtime/cli-slot states, short onboarding, expiry, quota, wakeup, smart-relay, Claude CLI and residue sub-panel states.
- * [OUTPUT]: Accessible ⋯ dropdown menu, compact .identity-slot-live-pill badge with live pulse dot, semantic data-plan-tier (Free/Pro/Max/Ultra/Team) pills + right-hand MM/DD subscription expiry urgency tag, manual plan calibration & recharge/expiry editor dialog, uniform 28px header action groups (`gap: 8px 12px`) with @container identity-page divider hiding & mobile wrapping, aligned sub-panel `.identity-section-head` (`padding: 12px 18px`) & 18px horizontal child alignment, single-scroll auto-wakeup & 2-zone smart-relay dialogs, unified 5-layer `.identity-quota-details` / `.quota-details*` redesign (with burn-rate ETA, KYC pills, 2-button right-aligned footer, and Dark/Glass high-contrast parity), card filter chips + optional multi-row grid toggle, and non-disruptive live-CLI switch callout without changing 166×286 card geometry.
+/* [INPUT]: Identity/warming shared count headers, readable saved-profile email, selected-slot/runtime/cli-slot states, banned/archived collapsible section & cards, short onboarding, expiry, quota, wakeup, smart-relay, Claude CLI and residue sub-panel states.
+ * [OUTPUT]: Accessible ⋯ dropdown menu, compact .identity-slot-live-pill badge with live pulse dot, semantic data-plan-tier (Free/Pro/Max/Ultra/Team) pills + right-hand MM/DD subscription expiry urgency tag, collapsible `.identity-banned-archive` section & red-gray 166×286 `.identity-card-banned` card + lightweight `.identity-ban-dialog`, manual plan calibration & recharge/expiry editor dialog, uniform 28px header action groups (`gap: 8px 12px`) with @container identity-page divider hiding & mobile wrapping, aligned sub-panel `.identity-section-head` (`padding: 12px 18px`) & 18px horizontal child alignment, single-scroll auto-wakeup & 2-zone smart-relay dialogs, unified 5-layer `.identity-quota-details` / `.quota-details*` redesign (with burn-rate ETA, KYC pills, banned status callout, 2-button right-aligned footer, and Dark/Glass high-contrast parity), card filter chips + optional multi-row grid toggle, and non-disruptive live-CLI switch callout without changing 166×286 card geometry.
  * [POS]: Identity productivity presentation including consolidated QuotaDetails styles; the 166×286 badge remains owned by style.css.
  * [PROTOCOL]: Keep additions local to identity workbench controls; never touch 166×286 `.identity-card` geometry or no-transform transition rules.
  */
@@ -2628,4 +2628,331 @@ html[data-window-hidden="true"] *::after {
   .quota-details-windows {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ----- 已封禁 / 归档管理区与 166×286 封禁卡片（零 transform transition，严守固定工牌几何） ----- */
+.identity-active-banned-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 0 20px 14px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, #dc2626 38%, var(--landing-line));
+  background: color-mix(in srgb, #dc2626 10%, var(--panel));
+  color: color-mix(in srgb, #991b1b 88%, var(--foreground));
+}
+:root.dark .identity-active-banned-alert {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: color-mix(in srgb, #ef4444 15%, var(--panel));
+  color: #fecaca;
+}
+.identity-active-banned-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.identity-active-banned-copy strong {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.identity-active-banned-copy span {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+.identity-active-banned-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.identity-banned-archive {
+  margin: 0 20px 14px;
+  border: 1px solid var(--landing-line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+}
+.identity-banned-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition: background-color 140ms ease;
+}
+.identity-banned-trigger:hover {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+.identity-banned-trigger:focus-visible {
+  outline: 2px solid var(--local-accent);
+  outline-offset: -2px;
+}
+.identity-banned-trigger-main {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.identity-banned-chevron {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.identity-banned-trigger-main strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--foreground);
+}
+.identity-banned-subtitle {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.identity-banned-count-pill {
+  float: none;
+  flex-shrink: 0;
+  background: rgba(185, 28, 28, 0.1);
+  color: #991b1b;
+  border-color: rgba(185, 28, 28, 0.25);
+}
+:root.dark .identity-banned-count-pill {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.34);
+}
+.identity-banned-rail {
+  border-top: 1px solid var(--landing-line);
+  padding-top: 12px;
+  background: color-mix(in srgb, var(--muted) 26%, transparent);
+}
+
+.identity-card.identity-card-banned {
+  background: linear-gradient(160deg, #faf8f7 8%, #f3efee 66%, #ebe6e5 100%);
+  border-color: #d6c9c7;
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+:root.dark .identity-card.identity-card-banned {
+  background: linear-gradient(160deg, #242126 8%, #1d1b20 68%, #17161a 100%);
+  border-color: #46373b;
+}
+.identity-card.identity-card-banned::before {
+  background: #b94a48;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.24);
+}
+:root.dark .identity-card.identity-card-banned::before {
+  background: #c86464;
+}
+.identity-card.identity-card-banned .identity-avatar {
+  background: rgba(185, 28, 28, 0.08);
+  border-color: rgba(185, 28, 28, 0.22);
+  color: #881313;
+}
+:root.dark .identity-card.identity-card-banned .identity-avatar {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.3);
+  color: #fca5a5;
+}
+.identity-banned-card-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.identity-live-badge.is-banned {
+  background: rgba(185, 28, 28, 0.12);
+  color: #991b1b;
+  font-size: 10px;
+  font-weight: 600;
+}
+:root.dark .identity-live-badge.is-banned {
+  background: rgba(248, 113, 113, 0.18);
+  color: #fca5a5;
+}
+.identity-banned-stack {
+  margin-top: 8px;
+  gap: 6px;
+}
+.identity-banned-info-window,
+.identity-banned-route-window {
+  min-height: 58px;
+  padding: 5px;
+  gap: 4px;
+}
+.identity-banned-info-window .identity-quota-copy,
+.identity-banned-route-window .identity-quota-copy {
+  font-size: 11px;
+}
+.identity-banned-info-window .identity-quota-copy > strong,
+.identity-banned-route-window .identity-quota-copy > strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.identity-banned-info-window .identity-quota-value,
+.identity-banned-route-window .identity-quota-value {
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.5px;
+  color: var(--identity-muted);
+}
+.identity-banned-note,
+.identity-banned-isolation {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--identity-muted);
+}
+.identity-card-banned .identity-card-footer > button {
+  height: 28px;
+}
+
+.identity-ban-editor {
+  display: grid;
+  gap: 12px;
+}
+.identity-ban-target {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--landing-line);
+  background: color-mix(in srgb, var(--muted) 48%, transparent);
+  font-size: 12px;
+  min-width: 0;
+}
+.identity-ban-target > strong {
+  font-weight: 600;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity-ban-target > span {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity-ban-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.identity-ban-field > label {
+  font-weight: 550;
+  color: var(--foreground);
+}
+.identity-ban-presets {
+  gap: 5px;
+}
+.identity-banned-delete-note {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, #dc2626 30%, var(--landing-line));
+  background: color-mix(in srgb, #dc2626 8%, var(--panel));
+  color: color-mix(in srgb, #991b1b 84%, var(--foreground)) !important;
+  font-size: 11.5px !important;
+  line-height: 1.5 !important;
+}
+:root.dark .identity-banned-delete-note {
+  border-color: rgba(248, 113, 113, 0.34);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca !important;
+}
+
+.identity-banned-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  background: var(--identity-danger-bg, rgba(220, 38, 38, 0.12));
+  color: var(--identity-danger, #b91c1c);
+}
+.quota-details-banned-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--identity-danger) 28%, var(--identity-border));
+  background: var(--identity-danger-bg);
+}
+.quota-details-banned-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.quota-details-banned-copy strong {
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--identity-danger);
+  overflow-wrap: anywhere;
+}
+.quota-details-banned-copy span {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+.quota-details-banned-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.identity-ban-inline-trigger {
+  color: #991b1b;
+  border-color: rgba(185, 28, 28, 0.28);
+  background: rgba(185, 28, 28, 0.08);
+}
+:root.dark .identity-ban-inline-trigger {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.34);
+  background: rgba(248, 113, 113, 0.14);
+}
+.identity-relay-ban-btn {
+  color: #991b1b !important;
+  border-color: rgba(185, 28, 28, 0.32) !important;
+  background: rgba(185, 28, 28, 0.09) !important;
+}
+:root.dark .identity-relay-ban-btn {
+  color: #fca5a5 !important;
+  border-color: rgba(248, 113, 113, 0.36) !important;
+  background: rgba(248, 113, 113, 0.15) !important;
+}
+.identity-wakeup-banned-note {
+  padding-top: 4px;
+  color: var(--muted-foreground);
 }

@@ -1,5 +1,5 @@
-// [INPUT]: vault（records/summaries/web_metadata/manual_subscriptions）、SmartRelayConfig、cli-slots 实时会话与当前时间锚点。
-// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、槽位锁 > 全局 `proxy_baseline` > 历史身份代理的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
+// [INPUT]: vault（records/summaries/web_metadata/manual_subscriptions/banned_identities）、SmartRelayConfig、cli-slots 实时会话与当前时间锚点。
+// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（无条件硬排除封禁归档账号、Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、槽位锁 > 全局 `proxy_baseline` > 历史身份代理的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
 // [POS]: orchestrator 纯计算与状态投影层；只读聚合身份与配额状态，不修改归档或槽位凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -992,14 +992,20 @@ fn evaluate_pool_with_context(
     let effective_strategy = config.strategy.clone();
 
     let db = database::Database::open(vault)?;
-    let records: Vec<database::Record> = db.records()?.into_iter().filter(|r| !r.empty).collect();
+    let banned_ids = crate::identities::banned::load_ids(vault);
+    let all_records: Vec<database::Record> =
+        db.records()?.into_iter().filter(|r| !r.empty).collect();
     let active = catalog::current_id(vault, home, &db)?.unwrap_or_else(|| "current".into());
     let recovery = db.get("recovery")?;
-    let (summaries, current) = hydrate_summaries(vault, home, &db, &records, &active, now_sec)?;
-    let active_record_name = records
+    let active_record_name = all_records
         .iter()
         .find(|r| r.id == active)
         .map(|r| r.name.clone());
+    let records: Vec<database::Record> = all_records
+        .into_iter()
+        .filter(|r| !banned_ids.contains(&r.id))
+        .collect();
+    let (summaries, current) = hydrate_summaries(vault, home, &db, &records, &active, now_sec)?;
 
     let slot_sessions = slot_sessions_by_record(app_data_dir, procs);
     let slot_pids_map: BTreeMap<String, Vec<i32>> = slot_sessions
@@ -1060,6 +1066,7 @@ fn evaluate_pool_with_context(
         .iter()
         .find(|a| a.id == active)
         .map(|a| a.name.clone())
+        .or_else(|| active_record_name.clone())
         .or_else(|| current.display_name.clone())
         .or_else(|| current.email.clone())
         .unwrap_or_else(|| active.clone());
@@ -1183,7 +1190,12 @@ fn evaluate_pool_with_context(
     );
 
     let manual_affinity = config.affinity_mode == "manual";
-    let (current_should_relay, current_trigger_kind) = if let Some((cur, cm)) = active_pair {
+    let active_is_banned = banned_ids.contains(&active);
+    let (current_should_relay, current_trigger_kind) = if active_is_banned
+        && !ranked_auto_targets.is_empty()
+    {
+        (true, Some("current_spent".to_string()))
+    } else if let Some((cur, cm)) = active_pair {
         let cur_spent_for_affinity = if config.affinity_mode == "session" {
             cm.effective_used >= session_spent_threshold
         } else {

@@ -1,5 +1,5 @@
 // [INPUT]: 平台内嵌 claude-cli.sh/ps1、用户手动更新检查、固定公开版本元数据、事务锁及真实进度通道。
-// [OUTPUT]: CLI 本地安装/运行状态、优先读取当前活跃 CLI 账号代理并注入全套 8 项大小写代理与完整 RFC1918/`.local` `NO_PROXY` 的真实最新版本对比及原安装方式一键更新；运行中拒绝修改，不结束 Claude 会话。
+// [OUTPUT]: CLI 本地安装/运行状态、优先读取当前活跃 CLI 账号代理并注入全套 8 项大小写代理、完整 RFC1918/`.local` `NO_PROXY` 与四项非阻断遥测关闭变量（`DISABLE_TELEMETRY`/`DISABLE_ERROR_REPORTING`/`DO_NOT_TRACK`/`CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY`，`read` 动作额外注入 `DISABLE_AUTOUPDATER=1` 且更新/维护动作显式移除 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`/`DISABLE_AUTOUPDATER` 防止阻断更新）的真实最新版本对比及原安装方式一键更新；运行中拒绝修改，不结束 Claude 会话。
 // [POS]: 本机程序安装边界；Windows 子进程丢弃继承的 PSModulePath，避免 PowerShell 7 模块污染 5.1；固定动作/事务锁限制修改，输出只含脱敏协议，测试替身仅在 cfg(test) 中注入。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use crate::{
@@ -227,6 +227,7 @@ fn command(action: &str) -> Result<Command, String> {
             .arg(format!("[Console]::InputEncoding = New-Object System.Text.UTF8Encoding; & ([scriptblock]::Create([Console]::In.ReadToEnd())) '{action}'"))
             .env("CC_CLI_USER_DIR", root)
             .env_remove("PSModulePath");
+        apply_cli_telemetry_env(&mut command, action);
         Ok(command)
     }
     #[cfg(not(windows))]
@@ -240,7 +241,27 @@ fn command(action: &str) -> Result<Command, String> {
             .args(["-ilc", "source /dev/stdin", "cctool-cli", action])
             .env("CC_CLI_USER_DIR", root)
             .current_dir("/");
+        apply_cli_telemetry_env(&mut command, action);
         Ok(command)
+    }
+}
+const CLI_TELEMETRY_DISABLE_ENVS: &[(&str, &str)] = &[
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DO_NOT_TRACK", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+];
+fn apply_cli_telemetry_env(cmd: &mut Command, action: &str) {
+    for (key, value) in CLI_TELEMETRY_DISABLE_ENVS {
+        cmd.env(key, value);
+    }
+    // Never propagate CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC (implies DISABLE_AUTOUPDATER=1
+    // and cuts release-channel checks, which can block `claude.exe update`).
+    cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    if action == "read" {
+        cmd.env("DISABLE_AUTOUPDATER", "1");
+    } else {
+        cmd.env_remove("DISABLE_AUTOUPDATER");
     }
 }
 #[tauri::command]
@@ -282,6 +303,10 @@ fn apply_cli_proxy_env(cmd: &mut Command, raw_proxy: &str) {
     }
     cmd.env("NO_PROXY", crate::identities::FULL_SAFE_NO_PROXY)
         .env("no_proxy", crate::identities::FULL_SAFE_NO_PROXY);
+    for (key, value) in CLI_TELEMETRY_DISABLE_ENVS {
+        cmd.env(key, value);
+    }
+    cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
 }
 
 #[tauri::command]
@@ -546,10 +571,63 @@ esac
 mod windows_tests {
     #[test]
     fn powershell_child_rebuilds_its_own_module_path() {
-        let command = super::command("read").unwrap();
-        assert!(command.get_envs().any(|(key, value)| {
+        let read_cmd = super::command("read").unwrap();
+        assert!(read_cmd.get_envs().any(|(key, value)| {
             key.to_string_lossy().eq_ignore_ascii_case("PSModulePath") && value.is_none()
         }));
+        for key in [
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DO_NOT_TRACK",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+            "DISABLE_AUTOUPDATER",
+        ] {
+            assert!(
+                read_cmd.get_envs().any(|(k, v)| {
+                    k.to_string_lossy().eq_ignore_ascii_case(key)
+                        && v.and_then(|val| val.to_str()) == Some("1")
+                }),
+                "command('read') missing telemetry/autoupdater env {key}"
+            );
+        }
+        assert!(
+            read_cmd.get_envs().any(|(k, v)| {
+                k.to_string_lossy()
+                    .eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                    && v.is_none()
+            }),
+            "command('read') must remove CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+        );
+
+        let update_cmd = super::command("update").unwrap();
+        for key in [
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DO_NOT_TRACK",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+        ] {
+            assert!(
+                update_cmd.get_envs().any(|(k, v)| {
+                    k.to_string_lossy().eq_ignore_ascii_case(key)
+                        && v.and_then(|val| val.to_str()) == Some("1")
+                }),
+                "command('update') missing telemetry disable env {key}"
+            );
+        }
+        for removed in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_AUTOUPDATER",
+        ] {
+            assert!(
+                update_cmd.get_envs().any(|(k, v)| {
+                    k.to_string_lossy().eq_ignore_ascii_case(removed) && v.is_none()
+                }),
+                "command('update') must remove {removed} to avoid blocking update"
+            );
+        }
+        assert!(super::SCRIPT.contains("SecurityProtocolType]::Tls12"));
+        assert!(super::SCRIPT.contains("[System.Net.WebRequest]::DefaultWebProxy"));
+        assert!(super::SCRIPT.contains("$reqParams['Proxy']"));
     }
 }
 
@@ -675,5 +753,21 @@ mod proxy_env_tests {
                     && val.contains("*.local")
             );
         }
+        for telemetry_key in [
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DO_NOT_TRACK",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+        ] {
+            assert_eq!(
+                envs.get(telemetry_key).map(String::as_str),
+                Some("1"),
+                "missing telemetry disable var {telemetry_key}"
+            );
+        }
+        assert!(
+            !envs.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+            "apply_cli_proxy_env must not inject CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+        );
     }
 }

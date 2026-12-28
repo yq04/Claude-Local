@@ -1,5 +1,5 @@
 // [INPUT]: Private SQLite usage ledger (`usage.sqlite`), read-only identity catalog (`identities.sqlite`), and validated filter/sort/pagination parameters.
-// [OUTPUT]: Paginated per-request telemetry (`usage_request_logs_read`) with millisecond timestamps, end-to-end duration, effective output TPS, exact API-equivalent USD cost & cache savings, filtered aggregate KPIs (weighted TPS, avg/P95 duration) and dynamic filter option lists.
+// [OUTPUT]: Paginated per-request telemetry (`usage_request_logs_read`) with millisecond timestamps, end-to-end duration, effective output TPS, exact API-equivalent USD cost & cache savings, filtered aggregate KPIs (weighted TPS, avg/P95 duration) and dynamic filter option lists (retaining 100% of banned-account request logs with `banned` badge flag).
 // [POS]: Read-only per-request log query child of identities::usage; never exposes raw prompts, paths, request IDs or credentials.
 // [PROTOCOL]: Update this header and identities/CLAUDE.md when query parameters or response fields change.
 use super::{
@@ -104,6 +104,8 @@ pub struct RequestLogsAccountOption {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     pub current: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
     pub requests: u64,
 }
 
@@ -829,15 +831,20 @@ pub(in crate::identities) fn read_request_logs_at(
         Vec::new()
     };
 
+    let banned_ids = crate::identities::banned::load_ids(vault);
     let mut available_accounts: Vec<RequestLogsAccountOption> = accounts_by_id
         .into_values()
-        .map(|(acc, plan)| RequestLogsAccountOption {
-            requests: account_counts.get(&acc.id).copied().unwrap_or(0),
-            id: acc.id,
-            name: acc.name,
-            email: acc.email,
-            plan,
-            current: acc.current,
+        .map(|(acc, plan)| {
+            let banned = banned_ids.contains(&acc.id);
+            RequestLogsAccountOption {
+                requests: account_counts.get(&acc.id).copied().unwrap_or(0),
+                id: acc.id,
+                name: acc.name,
+                email: acc.email,
+                plan,
+                current: acc.current,
+                banned,
+            }
         })
         .collect();
     available_accounts.sort_by(|a, b| {

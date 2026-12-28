@@ -32,6 +32,7 @@ export interface WakeupModalProps {
   currentName: string;
   quotaTargets: QuotaBatchTarget[];
   staleQuotaTargets: QuotaBatchTarget[];
+  skippedBannedCount?: number;
   batchBusy: boolean;
   batchSummary: BatchProgressSummary;
   actionLocked: boolean;
@@ -71,6 +72,7 @@ export function WakeupModal({
   currentName,
   quotaTargets,
   staleQuotaTargets,
+  skippedBannedCount = 0,
   batchBusy,
   batchSummary,
   actionLocked,
@@ -298,6 +300,11 @@ export function WakeupModal({
             </div>
 
             <p className="identity-wakeup-antiban">{t('wakeup.antiBanNote')}</p>
+            {skippedBannedCount > 0 && (
+              <p className="identity-wakeup-antiban identity-wakeup-banned-note" data-wakeup-banned-skipped={skippedBannedCount}>
+                {t('wakeup.skippedBannedNote', {count: skippedBannedCount})}
+              </p>
+            )}
 
             {wakeupAccountRows.length > 0 && (
               <div className="identity-wakeup-account-list">

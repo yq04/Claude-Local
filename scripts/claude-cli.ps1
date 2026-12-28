@@ -1,11 +1,30 @@
-# [INPUT]: 固定 read/update/兼容维护动作、当前用户根目录与原生/npm/bun/WinGet 程序位置。
-# [OUTPUT]: 来源/版本和真实完成协议；原方式更新，WinGet 精确无更新码仍核验版本，不卸载、不修改个人资料。
+# [INPUT]: 固定 read/update/兼容维护动作、当前用户根目录、HTTP(S) 代理环境变量与原生/npm/bun/WinGet 程序位置。
+# [OUTPUT]: 来源/版本和真实完成协议；原方式更新，WinGet 精确无更新码仍核验版本，入口启用 TLS 1.2 并按活跃代理环境变量配置进程级 `[System.Net.WebRequest]::DefaultWebProxy` 与原生安装器下载 `-Proxy`（保障 PowerShell 5.1 下载及 `& $installer` 内部 `Invoke-RestMethod` 全程走代理），不卸载、不修改个人资料。
 # [POS]: Windows CLI 程序边界；包管理器仅按 PATH 外部程序发现，拒绝链接目录/自定义启动器，保留配置、技能、会话和项目。
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 param([ValidateSet('read','update','uninstall','reinstall')][string]$action='read')
 $ErrorActionPreference='Stop'
 $env:PSModulePath=(Join-Path $PSHOME 'Modules')+';'+$env:PSModulePath
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
+function ResolveCliHttpProxy {
+    foreach ($rawProxy in @($env:HTTPS_PROXY,$env:HTTP_PROXY,$env:https_proxy,$env:http_proxy)) {
+        if ($rawProxy -and $rawProxy.Trim()) {
+            $candidate=$rawProxy.Trim()
+            if ($candidate -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $candidate="http://$candidate" }
+            if ($candidate -match '^https?://') { return $candidate }
+        }
+    }
+    return ''
+}
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+$cliHttpProxy=ResolveCliHttpProxy
+if ($cliHttpProxy) {
+    try {
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($cliHttpProxy, $true)
+    } catch {}
+}
 $root=$env:CC_CLI_USER_DIR
 if (-not $root) { $root=$env:USERPROFILE }
 $root=[IO.Path]::GetFullPath($root)
@@ -56,7 +75,16 @@ function CleanNativeLeftovers {
 }
 function NativeInstaller {
     try {
-        $content=(Invoke-WebRequest -UseBasicParsing -Uri 'https://claude.ai/install.ps1' -TimeoutSec 60).Content
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
+        $reqParams=@{UseBasicParsing=$true;Uri='https://claude.ai/install.ps1';TimeoutSec=60}
+        $proxyUrl=ResolveCliHttpProxy
+        if ($proxyUrl) {
+            try { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($proxyUrl, $true) } catch {}
+            $reqParams['Proxy']=$proxyUrl
+        }
+        $content=(Invoke-WebRequest @reqParams).Content
     } catch { Fail 'Claude Code 官方安装器下载失败，请检查网络后重试。' }
     try {
         if (-not $content -or $content.Length -gt 1048576) { throw 'Invalid installer size' }

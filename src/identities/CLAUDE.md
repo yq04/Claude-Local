@@ -10,3 +10,4 @@ IdentityActionDialogs.tsx: 受控渲染 7 类身份操作确认与编辑弹窗�
 
 Track A Smart Relay：CLI 表单增加同出口活动身份数选择，范围 1–5，默认 1，复用 108px 标签网格与 26px 按钮。额度预览对齐原生 reset_harvest 的有限期、72 小时临期及后续排序层级，并沿用 current_spent 与 awaiting_manual_reset 的区分。覆盖见 src/smart-relay-model.test.ts。
 2.47（`SmartRelayModal.tsx` 防回切锁定可视化与解除对齐）：解除冷却统一调用 `clearAccountCooldown(acc.id, true)` 对齐原生 `clear_cooldown_in`，对处于 `noReturnAccountId` 锁定期的账号展示 `relay.noReturnBadge` 胶囊与 `relay.clearNoReturn` 一键解锁按钮，并移除 `installCliWrappers` 冗余三元表达式。
+2.50（封禁/归档账号弹窗交互与养号转正代理提示）：`IdentityCardPrimitives.tsx` 新增 `BanEditorState` 与 `formatBannedDateShort`；`IdentityActionDialogs.tsx` 新增轻量无双滚封禁/备注编辑弹窗、封禁卡彻底删除补充提示，并放开养号转正确认窗 `shownTargetProxy` 展示目标 CLI 代理；`QuotaDetailsModal.tsx` 在主体增补封禁状态条/恢复与备注按钮及正常已保存卡行内「移入封禁区」入口（保持页脚 2 按钮契约不变）；`SmartRelayModal.tsx` 对认证熔断隔离账号提供「移入封禁区」直达入口并向同出口/锁代理计算透传 `state?.banned_accounts`；`WakeupModal.tsx` 按需展示已自动跳过的封禁归档账号只读计数提示。

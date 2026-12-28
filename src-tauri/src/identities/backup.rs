@@ -1,6 +1,6 @@
-// [INPUT]: 固定 app_data_dir 下的身份保险库（含可选 warming_cards.json 与 manual_subscriptions.json）、SQLite online backup、ring PBKDF2/AES-GCM 与用户明确选择的备份文件。
-// [OUTPUT]: 口令认证加密备份、脱敏预览/验收（含养号卡槽位/种子与手动订阅强校验）及保留源的全新私有恢复副本；独占暂存目录在失败/展开时回收，成功清理异常显式诊断。
-// [POS]: 身份数据管理边界；只封装 identities.sqlite、key.bin、数据库引用的 .baga 归档及可选养号卡/手动订阅元数据，不触碰工作区/浏览器/Claude 配置。
+// [INPUT]: 固定 app_data_dir 下的身份保险库（含可选 warming_cards.json、manual_subscriptions.json 与 banned_identities.json）、SQLite online backup、ring PBKDF2/AES-GCM 与用户明确选择的备份文件。
+// [OUTPUT]: 口令认证加密备份、脱敏预览/验收（含养号卡槽位/种子、手动订阅与封禁归档侧车强校验，向后兼容无侧车的旧备份包）及保留源的全新私有恢复副本；独占暂存目录在失败/展开时回收，成功清理异常显式诊断。
+// [POS]: 身份数据管理边界；只封装 identities.sqlite、key.bin、数据库引用的 .baga 归档及可选养号卡/手动订阅/封禁归档元数据，不触碰工作区/浏览器/Claude 配置。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{codec, private};
 use ring::pbkdf2;
@@ -416,7 +416,7 @@ fn collect_files(
     catalog: &Catalog,
     snapshot: &Path,
 ) -> Result<Vec<(String, PathBuf, u64, String)>, String> {
-    let mut files = Vec::with_capacity(catalog.archives.len() + 4);
+    let mut files = Vec::with_capacity(catalog.archives.len() + 5);
     files.push((
         "identity-vault/identities.sqlite".into(),
         snapshot.to_path_buf(),
@@ -434,6 +434,11 @@ fn collect_files(
     if fs::symlink_metadata(&sub_path).is_ok_and(|meta| meta.is_file()) {
         super::subscription::read_store_checked(vault)?;
         files.push(("identity-vault/manual_subscriptions.json".into(), sub_path));
+    }
+    let banned_path = vault.join(super::banned::FILE_NAME);
+    if fs::symlink_metadata(&banned_path).is_ok_and(|meta| meta.is_file()) {
+        super::banned::read_store_checked(vault)?;
+        files.push(("identity-vault/banned_identities.json".into(), banned_path));
     }
     let mut total = 0u64;
     let mut checked = Vec::with_capacity(files.len());
@@ -487,7 +492,11 @@ fn rescue_files(
         }
     }
     let mut candidates = vec![db.clone(), key.clone(), wal.clone()];
-    for optional_name in [super::warming::FILE_NAME, super::subscription::FILE_NAME] {
+    for optional_name in [
+        super::warming::FILE_NAME,
+        super::subscription::FILE_NAME,
+        super::banned::FILE_NAME,
+    ] {
         let optional_path = vault.join(optional_name);
         if fs::symlink_metadata(&optional_path)
             .is_ok_and(|meta| meta.is_file() && !crate::cleaner::linked(&meta))
@@ -506,7 +515,7 @@ fn rescue_files(
             continue;
         }
         archive_candidates += 1;
-        if archive_candidates > MAX_MEMBERS - 5 {
+        if archive_candidates > MAX_MEMBERS - 6 {
             return Err("身份归档数量超过救援副本上限。".into());
         }
         candidates.push(entry.path());
@@ -830,6 +839,7 @@ fn verify_staged(
     let optional_allowed = [
         "identity-vault/warming_cards.json",
         "identity-vault/manual_subscriptions.json",
+        "identity-vault/banned_identities.json",
     ];
     let mut got = std::collections::BTreeSet::new();
     let mut total = 0u64;
@@ -896,6 +906,9 @@ fn verify_staged(
     if got.contains("identity-vault/manual_subscriptions.json") {
         super::subscription::read_store_checked(&vault)?;
     }
+    if got.contains("identity-vault/banned_identities.json") {
+        super::banned::read_store_checked(&vault)?;
+    }
     Ok((catalog, manifest))
 }
 fn verify_rescue_staged(root: &Path) -> Result<Manifest, String> {
@@ -936,6 +949,7 @@ fn verify_rescue_staged(root: &Path) -> Result<Manifest, String> {
                 | "key.bin"
                 | "warming_cards.json"
                 | "manual_subscriptions.json"
+                | "banned_identities.json"
         ) && !archive_filename(relative)
         {
             return Err("加密救援包包含不允许的证据文件。".into());
@@ -1435,6 +1449,7 @@ pub(super) fn restore_from_archive(
                     name.ends_with(".baga")
                         || *name == super::warming::FILE_NAME
                         || *name == super::subscription::FILE_NAME
+                        || *name == super::banned::FILE_NAME
                 })
             {
                 copy_private(&stage.join(rel), &copy_vault.join(name))?;

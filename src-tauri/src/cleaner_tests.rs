@@ -323,21 +323,58 @@ fn s13_account_cleanup_preserves_device_and_client_state() {
         "userID":"device-user", "machineID":"device-machine", "anonymousId":"device-anonymous",
         "remoteControlMachineId":"device-remote", "numStartups":42, "firstStartTime":"old",
         "tipsHistory":{"keep":1}, "cachedExperimentData":{"keep":true},
-        "cachedStatsigGates":{"keep":true}, "groveConfigCache":{"foreign":{"keep":true}},
-        "metricsStatusCacheByPrincipal":{"foreign":{"keep":true}},
+        "cachedGrowthBookFeatures":{"flag":true}, "cachedGrowthBookFeaturesAt":1700000000123u64,
+        "cachedGrowthBookFeaturesTimestamp":1700000000000u64, "cachedStatsigGates":{"gate":true},
+        "cachedDynamicConfigs":{"cfg":1}, "groveConfigCache":{"foreign":{"keep":true}},
+        "metricsStatusCacheByPrincipal":{"foreign":{"keep":true}}, "summonSidKey":"sid-1",
         "projects":{"keep":{}}, "mcpServers":{"keep":{}}, "theme":"dark"});
+    let expected_removed = [
+        "oauthAccount",
+        "primaryApiKey",
+        "customApiKeyResponses",
+        "cachedGrowthBookFeatures",
+        "cachedGrowthBookFeaturesAt",
+        "cachedGrowthBookFeaturesTimestamp",
+        "cachedStatsigGates",
+        "cachedDynamicConfigs",
+        "groveConfigCache",
+        "metricsStatusCacheByPrincipal",
+        "summonSidKey",
+    ];
     let (after, removed) =
         config::transform(&before.to_string(), config::EditKind::Account).unwrap();
     let after: serde_json::Value = serde_json::from_str(&after).unwrap();
-    for key in ["oauthAccount", "primaryApiKey", "customApiKeyResponses"] {
-        assert!(after.get(key).is_none());
-        assert!(removed.iter().any(|k| k == key));
+    for key in expected_removed {
+        assert!(after.get(key).is_none(), "expected {key} removed");
+        assert!(removed.iter().any(|k| k == key), "missing {key} in removed");
     }
     for (key, value) in before.as_object().unwrap() {
-        if !["oauthAccount", "primaryApiKey", "customApiKeyResponses"].contains(&key.as_str()) {
+        if !expected_removed.contains(&key.as_str()) {
             assert_eq!(after.get(key), Some(value), "preserve {key}");
         }
     }
+}
+
+#[test]
+fn maintain_account_caches_report_unconditionally_clears_remote_settings() {
+    let f = Fixture::new();
+    f.file(
+        ".claude.json",
+        r#"{"oauthAccount":{"accountUuid":"acct-keep","organizationUuid":"org-keep"}}"#,
+    );
+    f.file(
+        ".claude/remote-settings.json",
+        r#"{"orgPolicy":"previous-org-policy"}"#,
+    );
+    f.file(".claude/statsig/cache.json", r#"{"gates":{}}"#);
+
+    let report = super::identity::maintain_account_caches_report(&f.0).unwrap();
+    assert!(report.caches_removed >= 2);
+    assert!(
+        !f.0.join(".claude/remote-settings.json").exists(),
+        ".claude/remote-settings.json must be unconditionally removed by maintain_account_caches_report"
+    );
+    assert!(!f.0.join(".claude/statsig").exists());
 }
 #[test]
 fn account_reset_preserves_projects_and_mcp_and_removes_only_known_account_keys() {
