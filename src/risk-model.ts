@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/供应链 CVE-2025-59536/CVE-2026-21852 审计、网卡 RFC1918 候选与物理网卡公网 IPv6 标志 global_ipv6_active）与三路边缘 trace 一致性实测结果。
- * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules、物理网卡公网 IPv6 旁路告警 `globalIpv6Active` 及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则（含 sing-box v1.11–1.13+ 规范与收窄后的 Shadowrocket `always-real-ip`）与桌面长 SSE 流 TCP keep-alive 保活、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段（含 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` / `DISABLE_FEEDBACK_COMMAND`）与安全边界纯函数审计（含统一护盾、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `project_supply_chain_risks`、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
+ * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules、默认 7890 端口指纹标志 default_clash_port_7890 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/OTel 外泄/Claude Desktop（umber-finch.bin）/供应链 CVE-2025-59536/CVE-2026-21852 审计、网卡 RFC1918 候选与物理网卡公网 IPv6 标志 global_ipv6_active）与三路边缘 trace 一致性实测结果。
+ * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules、默认 7890 端口指纹告警 `defaultClashPort7890`、物理网卡公网 IPv6 旁路告警 `globalIpv6Active` 及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则（含 sing-box v1.11–1.13+ 规范、手机 Clash Mi 非常规 `mixed-port: 17890` 与收窄后的 Shadowrocket `always-real-ip`）与桌面长 SSE 流 TCP keep-alive 保活、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段（含 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` / `DISABLE_FEEDBACK_COMMAND`）与安全边界纯函数审计（含统一护盾、OTel 外泄 `otel_telemetry_exposed`、Claude Desktop/umber-finch 风险判定 `hasClaudeDesktopRisk`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `project_supply_chain_risks`、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -60,6 +60,7 @@ export type MihomoAudit = {
   dedicated_listener_exposed_ports?: number[];
   dedicated_listener_udp_ports?: number[];
   shared_listener_target_groups?: string[];
+  default_clash_port_7890?: boolean;
 };
 
 export type ProjectProxyConflict = {
@@ -92,6 +93,9 @@ export type CliSecurityAudit = {
   pending_failed_telemetry_files: number;
   has_anthropic_base_url?: boolean;
   has_hardcoded_oauth_token?: boolean;
+  claude_desktop_installed?: boolean;
+  claude_desktop_umber_finch_present?: boolean;
+  otel_telemetry_exposed?: boolean;
   project_proxy_conflicts?: ProjectProxyConflict[];
   project_supply_chain_risks?: ProjectSupplyChainRisk[];
   prompt_self_incrimination_flags?: string[];
@@ -650,6 +654,7 @@ export function evaluateRiskChecks(
       else if (m.dns_respect_rules !== true) unknown('respectRulesUnknown');
       if (m.dns_ipv6_enabled === true) add('ipv6Enabled');
       if (m.dns_respect_rules_prefer_h3_conflict) add('respectRulesPreferH3');
+      if (m.default_clash_port_7890 === true) add('defaultClashPort7890');
       if (m.dns_projection_complete !== true) unknown('projectionIncomplete');
       else if (m.dns_has_encrypted_resolver !== true) add('noEncryptedDns');
       else if (!m.dns_has_remote_doh && m.dns_has_domestic_encrypted) add('domesticEncryptedDns');
@@ -973,7 +978,7 @@ export function buildMobileBridgeConfig(opts: {
   if (opts.client === 'clash-mi') {
     const configText = [
       '# Claude-Local Mobile KYC Same-Origin Bridge (Clash Mi / FlClash / Mihomo)',
-      'mixed-port: 7890',
+      'mixed-port: 17890',
       'allow-lan: false',
       'mode: rule',
       'ipv6: false',
@@ -1510,6 +1515,8 @@ export function auditClaudeCliSecurityBoundary(input: {
     settingsLocalJsonText?: string | null;
     settingsLocalJson?: Record<string, unknown> | null;
   }> | null;
+  claudeDesktopInstalled?: boolean;
+  claudeDesktopUmberFinchPresent?: boolean;
 }): CliSecurityAudit {
   let settings_present = false;
   let telemetry_shield_active = false;
@@ -1520,7 +1527,31 @@ export function auditClaudeCliSecurityBoundary(input: {
   let has_custom_hooks_or_helpers = false;
   let has_anthropic_base_url = false;
   let has_hardcoded_oauth_token = false;
+  let otel_telemetry_exposed = false;
   const isWin = input.isWindows !== false;
+  const truthy = (v: unknown) => {
+    if (v === true || v === 1) return true;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      return s === '1' || s === 'true';
+    }
+    return false;
+  };
+  const hasOtelExposureInEnv = (envObj: Record<string, unknown>) =>
+    Object.entries(envObj).some(([k, v]) => {
+      const upper = k.toUpperCase();
+      if (
+        upper === 'CLAUDE_CODE_ENABLE_TELEMETRY' ||
+        upper === 'OTEL_LOG_USER_PROMPTS' ||
+        upper === 'OTEL_LOG_TOOL_CONTENT'
+      ) {
+        return truthy(v);
+      }
+      if (upper === 'OTEL_EXPORTER_OTLP_ENDPOINT') {
+        return typeof v === 'string' && v.trim().length > 0;
+      }
+      return false;
+    });
 
   const parseOrObj = (text?: string | null, obj?: Record<string, unknown> | null): Record<string, unknown> | null => {
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
@@ -1771,14 +1802,6 @@ export function auditClaudeCliSecurityBoundary(input: {
     if (effectiveLanguage !== null && !isEnglishLanguagePref(effectiveLanguage)) {
       non_english_language = true;
     }
-    const truthy = (v: unknown) => {
-      if (v === true || v === 1) return true;
-      if (typeof v === 'string') {
-        const s = v.trim().toLowerCase();
-        return s === '1' || s === 'true';
-      }
-      return false;
-    };
     nonessential_traffic_blocked = truthy(mergedEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
     telemetry_shield_active =
       truthy(mergedEnv.DISABLE_TELEMETRY) &&
@@ -1794,6 +1817,9 @@ export function auditClaudeCliSecurityBoundary(input: {
       );
     has_anthropic_base_url = hasNonEmptyEnv(mergedEnv, 'ANTHROPIC_BASE_URL');
     has_hardcoded_oauth_token = hasNonEmptyEnv(mergedEnv, 'CLAUDE_CODE_OAUTH_TOKEN');
+    if (hasOtelExposureInEnv(mergedEnv)) {
+      otel_telemetry_exposed = true;
+    }
     const canonicalProxyPairs: Array<[string, string]> = [
       ['HTTP_PROXY', 'http_proxy'],
       ['HTTPS_PROXY', 'https_proxy'],
@@ -1879,6 +1905,9 @@ export function auditClaudeCliSecurityBoundary(input: {
         }
       }
       const kinds: ProjectSupplyChainRiskKind[] = [];
+      if (hasOtelExposureInEnv(projEnv)) {
+        otel_telemetry_exposed = true;
+      }
       const hasProjBaseUrl = Object.entries(projEnv).some(
         ([k, v]) => k.toUpperCase() === 'ANTHROPIC_BASE_URL' && typeof v === 'string' && v.trim().length > 0,
       );
@@ -1924,6 +1953,9 @@ export function auditClaudeCliSecurityBoundary(input: {
     pending_failed_telemetry_files: Math.max(0, Math.floor(input.pendingFailedTelemetryFiles ?? 0)),
     has_anthropic_base_url,
     has_hardcoded_oauth_token,
+    claude_desktop_installed: Boolean(input.claudeDesktopInstalled || input.claudeDesktopUmberFinchPresent),
+    claude_desktop_umber_finch_present: Boolean(input.claudeDesktopUmberFinchPresent),
+    otel_telemetry_exposed,
     ...(project_supply_chain_risks.length > 0 ? {project_supply_chain_risks} : {}),
     ...(prompt_self_incrimination_flags.length > 0 ? {prompt_self_incrimination_flags} : {}),
   };
@@ -1985,9 +2017,13 @@ export function hasProjectSupplyChainRisks(cliSec: CliSecurityAudit | null | und
   return Boolean(cliSec?.project_supply_chain_risks && cliSec.project_supply_chain_risks.length > 0);
 }
 
+export function hasClaudeDesktopRisk(cliSec: CliSecurityAudit | null | undefined): boolean {
+  return Boolean(cliSec?.claude_desktop_installed || cliSec?.claude_desktop_umber_finch_present);
+}
+
 /**
  * True only when CLI telemetry suppression, nonessential-traffic preservation,
- * explicit HTTP/NO_PROXY proxy pinning, clean global auth/base-URL boundaries,
+ * explicit HTTP/NO_PROXY proxy pinning, clean global auth/base-URL/OTel boundaries,
  * and clean global prompt/auto-memory boundaries are all intact.
  */
 export function isCliSecurityShieldOk(cliSec: CliSecurityAudit | null | undefined): boolean {
@@ -2002,6 +2038,7 @@ export function isCliSecurityShieldOk(cliSec: CliSecurityAudit | null | undefine
     && !cliSec.socks5_in_cli_env
     && !cliSec.has_anthropic_base_url
     && !cliSec.has_hardcoded_oauth_token
+    && !cliSec.otel_telemetry_exposed
     && !hasProjectBaseUrlHijack
     && !hasPromptSelfIncrimination(cliSec),
   );

@@ -304,6 +304,7 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     }
 
     let mut section = Section::Root;
+    let mut saw_root_port_7890 = false;
     let mut dns_subkey = "";
     let mut dns_prefer_h3 = None;
     let mut dns_child_indent = None;
@@ -377,15 +378,31 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
                 let rest = rest.trim();
                 match key {
                     "mixed-port" => {
-                        audit.mixed_port = parse_yaml_u16(rest);
+                        let parsed = parse_yaml_u16(rest);
+                        if parsed == Some(7890) {
+                            saw_root_port_7890 = true;
+                        }
+                        audit.mixed_port = parsed;
                         section = Section::Root;
                     }
-                    "port" if audit.mixed_port.is_none() => {
-                        audit.mixed_port = parse_yaml_u16(rest);
+                    "port" => {
+                        let parsed = parse_yaml_u16(rest);
+                        if parsed == Some(7890) {
+                            saw_root_port_7890 = true;
+                        }
+                        if audit.mixed_port.is_none() {
+                            audit.mixed_port = parsed;
+                        }
                         section = Section::Root;
                     }
-                    "socks-port" if audit.mixed_port.is_none() => {
-                        audit.mixed_port = parse_yaml_u16(rest);
+                    "socks-port" => {
+                        let parsed = parse_yaml_u16(rest);
+                        if parsed == Some(7890) {
+                            saw_root_port_7890 = true;
+                        }
+                        if audit.mixed_port.is_none() {
+                            audit.mixed_port = parsed;
+                        }
                         section = Section::Root;
                     }
                     "allow-lan" => {
@@ -959,6 +976,9 @@ pub fn audit_mihomo_yaml_structure(content: &str, client_kind: Option<&str>) -> 
     audit.dedicated_listener_udp_ports.sort_unstable();
     audit.dedicated_listener_udp_ports.dedup();
     audit.dedicated_listener_port = audit.dedicated_listener_ports.first().copied();
+    audit.default_clash_port_7890 = saw_root_port_7890
+        || audit.mixed_port == Some(7890)
+        || audit.dedicated_listener_ports.contains(&7890);
     if !enabled_sub_rules.is_empty() {
         let all_enabled = |predicate: fn(&SubRuleSummary) -> bool| enabled_sub_rules.iter()
             .all(|name| sub_rule_summaries.get(name).is_some_and(predicate));

@@ -81,6 +81,8 @@ pub struct MihomoAudit {
     pub dedicated_listener_udp_ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_listener_target_groups: Vec<String>,
+    #[serde(default)]
+    pub default_clash_port_7890: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +113,12 @@ pub struct CliSecurityAudit {
     pub has_anthropic_base_url: bool,
     #[serde(default)]
     pub has_hardcoded_oauth_token: bool,
+    #[serde(default)]
+    pub claude_desktop_installed: bool,
+    #[serde(default)]
+    pub claude_desktop_umber_finch_present: bool,
+    #[serde(default)]
+    pub otel_telemetry_exposed: bool,
     pub unpinned_npx_count: usize,
     pub remote_http_mcp_count: usize,
     pub windows_bare_npx_count: usize,

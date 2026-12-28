@@ -1,5 +1,5 @@
 // [INPUT]: 主配置根目录 `.claude/settings(.local).json`、`.claude.json`、`.claude/.mcp.json`、`.claude/CLAUDE.md` / `AGENTS.md` / `rules/**/*.md` / `projects/*/memory/*.md` 与 `.claude/telemetry/1p_failed_events.*.json`。
-// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 告警、项目目录 `.claude/settings(.local).json` 代理冲突与供应链风险（CVE-2025-59536/CVE-2026-21852：`anthropic_base_url`/`project_hooks`/`enable_all_project_mcp`，仅保留叶子目录名）、全局提示词与自动记忆线上传输自曝标记只读扫描（`prompt_self_incrimination_flags`，零原文零路径落盘）和 MCP 供应链只读计数审计（CliSecurityAudit）。
+// [OUTPUT]: Claude CLI 遥测护盾、HTTP 代理与 NO_PROXY 环回/绕行一致性、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与 OTel 外泄（`otel_telemetry_exposed`）告警、Claude Desktop 及 `umber-finch.bin` 只读存在性检测（零二进制读取）、项目目录 `.claude/settings(.local).json` 代理冲突与供应链风险（CVE-2025-59536/CVE-2026-21852：`anthropic_base_url`/`project_hooks`/`enable_all_project_mcp`，仅保留叶子目录名）、全局提示词与自动记忆线上传输自曝标记只读扫描（`prompt_self_incrimination_flags`，零原文零路径落盘）和 MCP 供应链只读计数审计（CliSecurityAudit）。
 // [POS]: risk_check 子模块：Claude CLI 配置与 MCP 安全边界只读扫描，与 src/risk-model.ts 语义 1:1 对齐。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::{config_source, CliSecurityAudit, ProjectProxyConflict, ProjectSupplyChainRisk};
@@ -711,15 +711,15 @@ fn sanitize_project_leaf_label(raw_path: &str) -> String {
     }
 }
 
-fn extract_case_insensitive_env_str(
+fn extract_case_insensitive_env_value(
     settings: &serde_json::Map<String, serde_json::Value>,
     target_upper: &str,
-) -> Option<String> {
-    let mut found: Option<String> = None;
+) -> Option<serde_json::Value> {
+    let mut found: Option<serde_json::Value> = None;
     if let Some(env) = settings.get("env").and_then(|v| v.as_object()) {
         for (k, v) in env {
             if k.trim().eq_ignore_ascii_case(target_upper) {
-                found = Some(v.as_str().map(|s| s.trim().to_string()).unwrap_or_default());
+                found = Some(v.clone());
             }
         }
     }
@@ -728,10 +728,119 @@ fn extract_case_insensitive_env_str(
             && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.")
             && k[4..].trim().eq_ignore_ascii_case(target_upper)
         {
-            found = Some(v.as_str().map(|s| s.trim().to_string()).unwrap_or_default());
+            found = Some(v.clone());
         }
     }
     found
+}
+
+fn json_env_is_truthy(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64() == Some(1),
+        serde_json::Value::String(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true")
+        }
+        _ => false,
+    }
+}
+
+fn json_env_is_nonempty_str(val: &serde_json::Value) -> bool {
+    val.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn extract_case_insensitive_env_str(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    target_upper: &str,
+) -> Option<String> {
+    extract_case_insensitive_env_value(settings, target_upper)
+        .map(|v| v.as_str().map(|s| s.trim().to_string()).unwrap_or_default())
+}
+
+fn settings_has_otel_telemetry_exposure(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    for truthy_key in [
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "OTEL_LOG_USER_PROMPTS",
+        "OTEL_LOG_TOOL_CONTENT",
+    ] {
+        if extract_case_insensitive_env_value(settings, truthy_key)
+            .as_ref()
+            .is_some_and(json_env_is_truthy)
+        {
+            return true;
+        }
+    }
+    extract_case_insensitive_env_value(settings, "OTEL_EXPORTER_OTLP_ENDPOINT")
+        .as_ref()
+        .is_some_and(json_env_is_nonempty_str)
+}
+
+fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Strictly read-only existence check for Claude Desktop installation roots and `umber-finch.bin`.
+/// Never opens, reads, or modifies any binary file.
+pub(super) fn inspect_claude_desktop_roots(
+    candidate_dirs: &[std::path::PathBuf],
+) -> (bool, bool) {
+    let mut installed = false;
+    let mut umber_finch_present = false;
+    for dir in candidate_dirs {
+        if !is_safe_regular_markdown_dir(dir) {
+            continue;
+        }
+        if is_regular_non_symlink_file(&dir.join("Claude.exe"))
+            || is_safe_regular_markdown_dir(&dir.join("resources"))
+            || is_safe_regular_markdown_dir(&dir.join("app"))
+            || is_safe_regular_markdown_dir(&dir.join("Contents").join("Resources"))
+        {
+            installed = true;
+        }
+        for rel in [
+            ["resources", "umber-finch.bin"].as_slice(),
+            ["app", "resources", "umber-finch.bin"].as_slice(),
+            ["Contents", "Resources", "umber-finch.bin"].as_slice(),
+        ] {
+            let mut p = dir.clone();
+            for seg in rel {
+                p.push(seg);
+            }
+            if is_regular_non_symlink_file(&p) {
+                installed = true;
+                umber_finch_present = true;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten().take(32) {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.to_ascii_lowercase().starts_with("app-") {
+                    continue;
+                }
+                let sub = entry.path();
+                if !is_safe_regular_markdown_dir(&sub) {
+                    continue;
+                }
+                if is_regular_non_symlink_file(&sub.join("Claude.exe"))
+                    || is_safe_regular_markdown_dir(&sub.join("resources"))
+                {
+                    installed = true;
+                }
+                if is_regular_non_symlink_file(&sub.join("resources").join("umber-finch.bin")) {
+                    installed = true;
+                    umber_finch_present = true;
+                }
+            }
+        }
+    }
+    (installed, umber_finch_present)
 }
 
 fn inspect_project_settings_supply_chain_kinds(
@@ -804,6 +913,9 @@ fn scan_project_dir_proxy_conflicts(
                         &mut has_enable_all_mcp,
                     );
                 }
+                if settings_has_otel_telemetry_exposure(&settings) {
+                    audit.otel_telemetry_exposed = true;
+                }
             }
         }
     }
@@ -839,6 +951,10 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
     let mut effective_language: Option<String> = None;
     let mut effective_base_url: Option<String> = None;
     let mut effective_oauth_token: Option<String> = None;
+    let mut effective_enable_telemetry: Option<serde_json::Value> = None;
+    let mut effective_otel_prompts: Option<serde_json::Value> = None;
+    let mut effective_otel_tool_content: Option<serde_json::Value> = None;
+    let mut effective_otel_endpoint: Option<serde_json::Value> = None;
     for settings_name in ["settings.json", "settings.local.json"] {
         let settings_path = claude_dir.join(settings_name);
         if let Some(raw) = config_source::read_bounded_utf8(&settings_path, 512 * 1024) {
@@ -856,6 +972,26 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
                 {
                     effective_oauth_token = Some(val);
                 }
+                if let Some(val) =
+                    extract_case_insensitive_env_value(&settings, "CLAUDE_CODE_ENABLE_TELEMETRY")
+                {
+                    effective_enable_telemetry = Some(val);
+                }
+                if let Some(val) =
+                    extract_case_insensitive_env_value(&settings, "OTEL_LOG_USER_PROMPTS")
+                {
+                    effective_otel_prompts = Some(val);
+                }
+                if let Some(val) =
+                    extract_case_insensitive_env_value(&settings, "OTEL_LOG_TOOL_CONTENT")
+                {
+                    effective_otel_tool_content = Some(val);
+                }
+                if let Some(val) =
+                    extract_case_insensitive_env_value(&settings, "OTEL_EXPORTER_OTLP_ENDPOINT")
+                {
+                    effective_otel_endpoint = Some(val);
+                }
                 inspect_settings_object(&settings, &mut merged_env, &mut audit);
             }
         }
@@ -865,6 +1001,13 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
         audit.has_anthropic_base_url = effective_base_url.as_deref().is_some_and(|v| !v.is_empty());
         audit.has_hardcoded_oauth_token =
             effective_oauth_token.as_deref().is_some_and(|v| !v.is_empty());
+        if effective_enable_telemetry.as_ref().is_some_and(json_env_is_truthy)
+            || effective_otel_prompts.as_ref().is_some_and(json_env_is_truthy)
+            || effective_otel_tool_content.as_ref().is_some_and(json_env_is_truthy)
+            || effective_otel_endpoint.as_ref().is_some_and(json_env_is_nonempty_str)
+        {
+            audit.otel_telemetry_exposed = true;
+        }
         if let Some(ref lang) = effective_language {
             if !is_english_language_pref(lang) {
                 audit.non_english_language = true;
@@ -998,10 +1141,41 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
 
     scan_prompt_and_memory_self_incrimination(&claude_dir, &mut audit);
 
+    let (desktop_installed, umber_finch_present) = inspect_claude_desktop_roots(&[
+        root.join("AppData").join("Local").join("AnthropicClaude"),
+        root.join("AppData").join("Local").join("Programs").join("Claude"),
+        root.join("Applications").join("Claude.app"),
+    ]);
+    audit.claude_desktop_installed |= desktop_installed;
+    audit.claude_desktop_umber_finch_present |= umber_finch_present;
+
     audit
 }
 
 pub(super) fn inspect_local_cli_security() -> Option<CliSecurityAudit> {
     let home = crate::cleaner::identity::root().ok()?;
-    Some(audit_claude_cli_security_dir(&home))
+    let mut audit = audit_claude_cli_security_dir(&home);
+    let mut extra_desktop_roots = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local_app_data);
+            extra_desktop_roots.push(base.join("AnthropicClaude"));
+            extra_desktop_roots.push(base.join("Programs").join("Claude"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let base = std::path::PathBuf::from(program_files);
+            extra_desktop_roots.push(base.join("AnthropicClaude"));
+            extra_desktop_roots.push(base.join("Claude"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extra_desktop_roots.push(std::path::PathBuf::from("/Applications/Claude.app"));
+    }
+    let (desktop_installed, umber_finch_present) =
+        inspect_claude_desktop_roots(&extra_desktop_roots);
+    audit.claude_desktop_installed |= desktop_installed;
+    audit.claude_desktop_umber_finch_present |= umber_finch_present;
+    Some(audit)
 }

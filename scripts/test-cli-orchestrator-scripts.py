@@ -169,6 +169,8 @@ elif mode == "claude":
             "DISABLE_TELEMETRY",
             "DISABLE_ERROR_REPORTING",
             "DO_NOT_TRACK",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+            "DISABLE_FEEDBACK_COMMAND",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
@@ -212,12 +214,23 @@ elif mode == "claude":
                                 pass
 
     with trace_lock():
+        relay_live_snap = {}
+        ap_env = os.environ.get("APPDATA", "")
+        if ap_env:
+            rl_dir = Path(ap_env) / "ai.local.claude-local" / "relay-live"
+            if rl_dir.is_dir():
+                for rlf in sorted(rl_dir.glob("relay-*.json")):
+                    try:
+                        relay_live_snap[rlf.name] = json.loads(rlf.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
         trace = read_trace()
         run_idx = len(trace["claude_calls"])
         trace["claude_calls"].append({
             "argv": args,
             "stdin": stdin_text,
             "env": env_snap,
+            "relay_live": relay_live_snap,
             "ephemeral_settings": settings_snapshot,
             "staged_checkpoint_path": staged_checkpoint_path,
             "staged_checkpoint_text": staged_checkpoint_text,
@@ -613,8 +626,18 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
             agents_blob = json.dumps(agents_parsed)
             for forbidden in SENSITIVE_MODEL_MARKERS:
                 self.assertNotIn(forbidden, agents_blob, f"--agents leaked {forbidden!r}: {agents_blob}")
-            self.assertEqual(call0["env"]["CLAUDE_LOCAL_RELAY_ACTIVE"], "1")
-            self.assertEqual(call0["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"], "98")
+            self.assertIsNone(call0["env"]["CLAUDE_LOCAL_RELAY_ACTIVE"])
+            self.assertIsNone(call0["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"])
+            self.assertEqual(call0["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"], "1")
+            self.assertEqual(call0["env"]["DISABLE_FEEDBACK_COMMAND"], "1")
+            self.assertEqual(call0["ephemeral_settings"]["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"], "1")
+            self.assertEqual(call0["ephemeral_settings"]["env"]["DISABLE_FEEDBACK_COMMAND"], "1")
+            rl_entries = list((call0.get("relay_live") or {}).values())
+            self.assertEqual(len(rl_entries), 1, f"expected live relay-live state file during claude run: {call0.get('relay_live')}")
+            self.assertEqual(rl_entries[0].get("schema"), 1)
+            self.assertEqual(rl_entries[0].get("threshold_pct"), 98)
+            rl_dir_after = Path(env["APPDATA"]) / "ai.local.claude-local" / "relay-live"
+            self.assertEqual(list(rl_dir_after.glob("relay-*.json")), [], "relay-live file must be cleaned up in finally")
             self.assertFalse(any(c.get("op") == "relay_switch" for c in trace["orchestrate_calls"]))
 
             # 3. Ctrl+C (130) WITHOUT rate-limit exits immediately without switching
@@ -857,7 +880,11 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
                 tr_b["claude_calls"][1]["argv"],
                 ["--resume", "sess-2222", "--settings", "{}", "--", DEFAULT_CONT_PROMPT],
             )
-            self.assertEqual(tr_b["claude_calls"][0]["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"], "95")
+            self.assertIsNone(tr_b["claude_calls"][0]["env"]["CLAUDE_LOCAL_RELAY_ACTIVE"])
+            self.assertIsNone(tr_b["claude_calls"][0]["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"])
+            rl_b_entries = list((tr_b["claude_calls"][0].get("relay_live") or {}).values())
+            self.assertEqual(len(rl_b_entries), 1)
+            self.assertEqual(rl_b_entries[0].get("threshold_pct"), 95)
 
             # Case C: config.autoContinueOnRelay=True + custom -ContinuationPrompt + anti-spin stops before MaxRelays=5
             case_c = root / "case_c"
@@ -6522,6 +6549,51 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                 iso_rows = [json.loads(ln) for ln in iso_fork_text.splitlines() if ln.strip()]
                 self.assertEqual(len(iso_rows), 2, f"expected only 2 genuine turns kept (user + assistant): {iso_rows}")
                 self.assertEqual(iso_rows[1]["parentUuid"], iso_rows[0]["uuid"], "assistant parentUuid must re-anchor across dropped /exit user row")
+
+    def test_v0_4_19_relay_live_state_replaces_product_env_and_scrubs_inherited_vars(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, work, appdata = root / "home", root / "work", root / "appdata"
+            (home / ".claude" / "agents").mkdir(parents=True)
+            (home / ".claude" / "agents" / "local-task-worker.md").write_text("installed\n", encoding="utf-8")
+            work.mkdir()
+            rl_dir = appdata / "ai.local.claude-local" / "relay-live"
+            rl_dir.mkdir(parents=True)
+            stale_file = rl_dir / "relay-11111.json"
+            stale_file.write_text('{"schema":1,"relay_pid":11111,"child_pid":11112,"threshold_pct":90,"updated_at_sec":1}', encoding="utf-8")
+            old_ts = time.time() - 30 * 3600
+            os.utime(stale_file, (old_ts, old_ts))
+
+            local_cmd, claude_cmd, trace_file, _ = _write_mock_shims(root, {
+                "orchestrate": {"status": {"ok": True, "cli_running": False, "should_relay_now": False, "config": {"spentThresholdPct": 90}}},
+                "claude_runs": [{"exit_code": 0}],
+            })
+            env = _mock_env(
+                home,
+                local_cmd,
+                claude_cmd,
+                APPDATA=str(appdata),
+                CLAUDE_LOCAL_RELAY_ACTIVE="1",
+                CLAUDE_LOCAL_RELAY_THRESHOLD="88",
+                CLAUDE_LOCAL_RELAY_CUSTOM_LEAK="secret",
+            )
+            shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+            self.assertTrue(shells, "no PowerShell executable found")
+            for ps_exe in shells:
+                res = _run_ps(ps_exe, RELAY_PS1, ["-ThresholdPct", "90"], env, work)
+                self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+                self.assertFalse(stale_file.exists(), "stale >24h relay-live file must be swept")
+                self.assertEqual(list(rl_dir.glob("relay-*.json")), [], "active relay-live file must be cleaned in finally")
+                trace = json.loads(trace_file.read_text(encoding="utf-8"))
+                call = trace["claude_calls"][-1]
+                self.assertIsNone(call["env"]["CLAUDE_LOCAL_RELAY_ACTIVE"])
+                self.assertIsNone(call["env"]["CLAUDE_LOCAL_RELAY_THRESHOLD"])
+                self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"], "1")
+                self.assertEqual(call["env"]["DISABLE_FEEDBACK_COMMAND"], "1")
+                rl_vals = list((call.get("relay_live") or {}).values())
+                self.assertEqual(len(rl_vals), 1)
+                self.assertEqual(rl_vals[0]["threshold_pct"], 90)
+                self.assertGreater(rl_vals[0]["relay_pid"], 0)
 
 
 if __name__ == "__main__":

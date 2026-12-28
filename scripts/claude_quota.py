@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# [INPUT]: Passive UTF-8 statusLine data (default ~/.claude, CLAUDE_LOCAL_RELAY_ACTIVE/THRESHOLD env, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, quota_web_metadata.json, manual_subscriptions.json, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
+# [INPUT]: Passive UTF-8 statusLine data (default ~/.claude, PID-scoped relay-live/relay-<pid>.json with legacy CLAUDE_LOCAL_RELAY_* fallback, smart_relay_v1.json with 80/85/90/95/98/100 thresholds, quota_web_metadata.json, manual_subscriptions.json, and symlink-safe managed cli-slots), isolated account evidence, strict quota_archive frames and bounded sibling Rust quota protocol.
 # [OUTPUT]: Serialized atomic quota summaries with validated observed percentages, Free/Pro/Max/Ultra downgrade-safe plan resolution, Ultra five_hour=null (cleared on numeric 5h or Free/Pro downgrade), model-scoped weekly pools, speed/Mythos pricing, trusted-reset inference, SmartRelay statusLine hints aligned with subscription expiry (non-next_renewal / manual EOD grace) & manual reset-card calibration, and original observations.
 # [POS]: Sole quota-ledger writer; standalone legacy rules mirror Rust without polling or editing Claude configuration.
 # [PROTOCOL]: Update scripts/CLAUDE.md when changing window evidence or persistence behavior.
@@ -20,6 +20,7 @@ import re
 import stat
 import json
 import math
+import ctypes
 import hashlib
 import struct
 import sqlite3
@@ -2226,6 +2227,158 @@ def _load_smart_relay_filter(app_dir: str, now_sec: int) -> dict:
     return out
 
 
+def _current_process_ancestor_pids(max_hops: int = 16) -> set[int]:
+    """Return current process PID and up to `max_hops` parent PIDs without spawning subprocesses."""
+    cur_pid = os.getpid()
+    ancestors: set[int] = {cur_pid}
+    ppid = os.getppid()
+    if ppid and ppid > 0:
+        ancestors.add(ppid)
+    if sys.platform == "win32":
+        try:
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", ctypes.c_uint32),
+                    ("cntUsage", ctypes.c_uint32),
+                    ("th32ProcessID", ctypes.c_uint32),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", ctypes.c_uint32),
+                    ("cntThreads", ctypes.c_uint32),
+                    ("th32ParentProcessID", ctypes.c_uint32),
+                    ("pcPriClassBase", ctypes.c_int32),
+                    ("dwFlags", ctypes.c_uint32),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+            kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+            kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+            kernel32.Process32FirstW.restype = ctypes.c_int
+            kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+            kernel32.Process32NextW.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            invalid_handle = ctypes.c_void_p(-1).value
+            snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snap and snap != invalid_handle:
+                ppid_map: dict[int, int] = {}
+                try:
+                    entry = _PROCESSENTRY32W()
+                    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+                    while ok:
+                        ppid_map[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                        ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+                finally:
+                    kernel32.CloseHandle(snap)
+                walk = cur_pid
+                for _ in range(max_hops):
+                    parent = ppid_map.get(walk, 0)
+                    if parent <= 0 or parent == walk or parent in ancestors:
+                        break
+                    ancestors.add(parent)
+                    walk = parent
+        except Exception:
+            pass
+    else:
+        walk = ppid if ppid and ppid > 0 else cur_pid
+        for _ in range(max_hops):
+            try:
+                stat_text = Path(f"/proc/{walk}/stat").read_text(encoding="ascii", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    break
+                fields = stat_text[rparen + 2:].split()
+                if len(fields) < 2:
+                    break
+                parent = int(fields[1])
+                if parent <= 0 or parent == walk or parent in ancestors:
+                    break
+                ancestors.add(parent)
+                walk = parent
+            except Exception:
+                break
+    return ancestors
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if getattr(st, "st_file_attributes", 0) & 0x400:
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _resolve_relay_live_context(
+    app_dir: Path | str,
+    now_sec: int,
+    ancestor_pids: set[int] | None = None,
+) -> tuple[bool, int | None]:
+    """Detect active relay session via PID-scoped `relay-live/relay-*.json` (fallback to legacy env)."""
+    relay_dir = Path(app_dir) / "relay-live"
+    if relay_dir.exists() and not _is_symlink_or_reparse(relay_dir) and relay_dir.is_dir():
+        ancestors = ancestor_pids if ancestor_pids is not None else _current_process_ancestor_pids()
+        best_match: tuple[int, int, int | None] | None = None
+        try:
+            for entry in sorted(relay_dir.iterdir(), key=lambda p: p.name):
+                name = entry.name
+                if not (name.startswith("relay-") and name.endswith(".json")):
+                    continue
+                if _is_symlink_or_reparse(entry):
+                    continue
+                try:
+                    st = os.lstat(entry)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+                        continue
+                    data = json.loads(entry.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or data.get("schema") != 1:
+                    continue
+                raw_ts = data.get("updated_at_sec")
+                if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                    continue
+                updated_at = int(raw_ts)
+                if updated_at > now_sec + 300 or (now_sec - updated_at) > 86400:
+                    continue
+                raw_rpid = data.get("relay_pid")
+                raw_cpid = data.get("child_pid")
+                relay_pid = int(raw_rpid) if isinstance(raw_rpid, int) and not isinstance(raw_rpid, bool) and raw_rpid > 0 else None
+                child_pid = int(raw_cpid) if isinstance(raw_cpid, int) and not isinstance(raw_cpid, bool) and raw_cpid > 0 else None
+                matched_child = child_pid is not None and child_pid in ancestors
+                matched_relay = relay_pid is not None and relay_pid in ancestors
+                if not (matched_child or matched_relay):
+                    continue
+                raw_thresh = data.get("threshold_pct")
+                thresh_val: int | None = None
+                if isinstance(raw_thresh, int) and not isinstance(raw_thresh, bool):
+                    thresh_val = max(1, min(100, raw_thresh))
+                score = (1 if matched_child else 0, updated_at)
+                if best_match is None or score > (best_match[0], best_match[1]):
+                    best_match = (score[0], score[1], thresh_val)
+        except OSError:
+            pass
+        if best_match is not None:
+            return True, best_match[2]
+
+    if os.environ.get("CLAUDE_LOCAL_RELAY_ACTIVE") == "1":
+        env_thresh = os.environ.get("CLAUDE_LOCAL_RELAY_THRESHOLD")
+        thresh_val = None
+        if env_thresh is not None and str(env_thresh).strip():
+            try:
+                thresh_val = max(1, min(100, int(str(env_thresh).strip())))
+            except (TypeError, ValueError):
+                thresh_val = None
+        return True, thresh_val
+    return False, None
+
+
 def handle_statusline() -> None:
     """
     Passive statusLine hook invoked by Claude Code 2.1.x after every turn and at resets_at boundaries.
@@ -2650,7 +2803,8 @@ def handle_statusline() -> None:
 
     if ctx_pct is not None:
         m_part += f" (Ctx {int(round(float(ctx_pct)))}%)"
-    relay_active = os.environ.get("CLAUDE_LOCAL_RELAY_ACTIVE") == "1"
+    relay_active, relay_live_thresh = _resolve_relay_live_context(app_dir, now_sec)
+
     active_card_name = curr_saved_rec.get("name") or None
     parts = [f"🔗 {active_card_name}", m_part] if (relay_active and active_card_name) else [m_part]
 
@@ -2850,14 +3004,7 @@ def handle_statusline() -> None:
 
     if relay_active:
         affinity_mode = str(relay_filter.get("affinity_mode") or "auto").strip().lower()
-        env_thresh = os.environ.get("CLAUDE_LOCAL_RELAY_THRESHOLD")
-        if env_thresh is not None and str(env_thresh).strip():
-            try:
-                relay_thresh = int(str(env_thresh).strip())
-            except (TypeError, ValueError):
-                relay_thresh = cfg_spent_thresh
-        else:
-            relay_thresh = cfg_spent_thresh
+        relay_thresh = relay_live_thresh if relay_live_thresh is not None else cfg_spent_thresh
         relay_thresh = max(1, min(100, relay_thresh))
         if affinity_mode == "session":
             relay_thresh = 100 if relay_thresh >= 95 else max(95, relay_thresh)

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: risk-model.ts 与 risk-clash-template.ts 导出的风控核验、CLI 安全审计、移动桥与多端口 Mihomo 模板生成器。
- * [OUTPUT]: 覆盖 RFC1918 校验、IP 脱敏、Mihomo 多口隔离审计、多端口模板验证、sing-box v1.11–1.13+ 规范、Shadowrocket 收窄 `always-real-ip`、桌面 NCSI/NTP `fake-ip-filter` 与官方 IPv6 参考 CIDR、CVE-2025-59536/CVE-2026-21852 供应链审计、Windows `global_ipv6_active` 告警与双语动态键解析的离线单元测试。
+ * [OUTPUT]: 覆盖 RFC1918 校验、IP 脱敏、Mihomo 多口隔离审计、多端口模板验证、sing-box v1.11–1.13+ 规范、手机 Clash Mi 非默认 17890 端口、Shadowrocket 收窄 `always-real-ip`、桌面 NCSI/NTP `fake-ip-filter` 与官方 IPv6 参考 CIDR、CVE-2025-59536/CVE-2026-21852 供应链审计、Windows `global_ipv6_active`、默认 7890 端口指纹、OTel 遥测外泄与 Claude Desktop（umber-finch.bin）风险提醒回归的离线单元测试。
  * [POS]: 风控与网络模板纯逻辑回归套件；不依赖 Tauri 原生运行时或外部网络。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -37,6 +37,7 @@ import {
   formatExitIspLabel,
   compareProbeExits,
   getDedicatedListenerPorts,
+  hasClaudeDesktopRisk,
   hasProjectSupplyChainRisks,
   hasPromptSelfIncrimination,
   hasPromptSelfIncriminationMarkers,
@@ -273,6 +274,8 @@ test('buildMobileBridgeConfig generates hardened profiles for all 4 mobile clien
 
   const cm = buildMobileBridgeConfig({client: 'clash-mi', lanIp: '192.168.31.18', port: 7899, ...creds});
   expect(cm).not.toBeNull();
+  expect(cm!.configText).toContain('mixed-port: 17890');
+  expect(cm!.configText).not.toMatch(/^mixed-port:\s*7890$/m);
   expect(cm!.configText).toContain('strict-route: true');
   expect(cm!.configText).toContain('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT');
   expect(cm!.configText).toContain('IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
@@ -1959,6 +1962,141 @@ test('P0-3/4/5 desktop Mihomo template covers modelcontextprotocol.io, NCSI/NTP 
   ]) {
     const zh = translate(key, {count: 2}, 'zh');
     const en = translate(key, {count: 2}, 'en');
+    expect(zh).not.toBe(key);
+    expect(en).not.toBe(key);
+    expect(zh).not.toMatch(/\{\w+\}/);
+    expect(en).not.toMatch(/\{\w+\}/);
+    expect(/[\u3400-\u9fff\uf900-\ufaff]/.test(en)).toBe(false);
+  }
+});
+
+test('v0.4.19 anti-fingerprint audit detects default port 7890, OTel telemetry exposure, and Claude Desktop / umber-finch risk', () => {
+  const validEnv = {
+    DISABLE_TELEMETRY: '1',
+    DISABLE_ERROR_REPORTING: '1',
+    DO_NOT_TRACK: '1',
+    HTTP_PROXY: 'http://127.0.0.1:7899',
+    HTTPS_PROXY: 'http://127.0.0.1:7899',
+    ALL_PROXY: 'http://127.0.0.1:7899',
+    GRPC_PROXY: 'http://127.0.0.1:7899',
+    NO_PROXY: 'localhost,127.0.0.1',
+  };
+
+  // OTel exposure via global or project env breaks CLI shield; local override to 0/empty clears it.
+  const otelGlobalEnable = auditClaudeCliSecurityBoundary({
+    settingsJson: {env: {...validEnv, CLAUDE_CODE_ENABLE_TELEMETRY: '1'}},
+  });
+  expect(otelGlobalEnable.otel_telemetry_exposed).toBe(true);
+  expect(isCliSecurityShieldOk(otelGlobalEnable)).toBe(false);
+
+  const otelCleared = auditClaudeCliSecurityBoundary({
+    settingsJson: {env: {...validEnv, CLAUDE_CODE_ENABLE_TELEMETRY: '1', OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example.invalid'}},
+    settingsLocalJson: {env: {CLAUDE_CODE_ENABLE_TELEMETRY: '0', OTEL_EXPORTER_OTLP_ENDPOINT: ''}},
+  });
+  expect(otelCleared.otel_telemetry_exposed).toBe(false);
+  expect(isCliSecurityShieldOk(otelCleared)).toBe(true);
+
+  const otelProjectEndpoint = auditClaudeCliSecurityBoundary({
+    settingsJson: {env: validEnv},
+    projectSettingsDocs: [
+      {
+        projectLabel: 'D:/work/demo-repo',
+        settingsJson: {env: {OTEL_LOG_TOOL_CONTENT: '1'}},
+      },
+    ],
+  });
+  expect(otelProjectEndpoint.otel_telemetry_exposed).toBe(true);
+  expect(isCliSecurityShieldOk(otelProjectEndpoint)).toBe(false);
+
+  // Claude Desktop & umber-finch.bin risk helper stays independent from CLI settings hygiene
+  const desktopInstalled = auditClaudeCliSecurityBoundary({
+    settingsJson: {env: validEnv},
+    claudeDesktopInstalled: true,
+  });
+  expect(desktopInstalled.claude_desktop_installed).toBe(true);
+  expect(desktopInstalled.claude_desktop_umber_finch_present).toBe(false);
+  expect(hasClaudeDesktopRisk(desktopInstalled)).toBe(true);
+  expect(isCliSecurityShieldOk(desktopInstalled)).toBe(true);
+
+  const umberFinch = auditClaudeCliSecurityBoundary({
+    settingsJson: {env: validEnv},
+    claudeDesktopUmberFinchPresent: true,
+  });
+  expect(umberFinch.claude_desktop_installed).toBe(true);
+  expect(umberFinch.claude_desktop_umber_finch_present).toBe(true);
+  expect(hasClaudeDesktopRisk(umberFinch)).toBe(true);
+  expect(hasClaudeDesktopRisk(otelCleared)).toBe(false);
+
+  // Default Clash port 7890 flags mihomo_dns_leak warn
+  const baseHardenedLocal: LocalRiskSnapshot = {
+    browser: {
+      proxy_configured: true,
+      proxy_scheme: 'socks5',
+      proxy_local_port: 7899,
+      remote_dns_locked: true,
+      target_country: 'US',
+      target_timezone: 'America/Los_Angeles',
+      target_language: 'en-US',
+    },
+    mihomo: {
+      detected: true,
+      config_source: 'running_core',
+      config_source_status: 'confirmed',
+      dns_projection_complete: true,
+      dns_has_encrypted_resolver: true,
+      client_kind: 'clash-verge-rev',
+      mixed_port: 7890,
+      default_clash_port_7890: true,
+      allow_lan: false,
+      tun_enabled: true,
+      tun_strict_route: true,
+      dns_enabled: true,
+      dns_enhanced_mode: 'fake-ip',
+      dns_respect_rules: true,
+      dns_has_remote_doh: true,
+      dns_has_domestic_plain: false,
+      dns_has_nameserver_policy: true,
+      has_claude_rules: true,
+      has_persona_rules: true,
+      has_sift_rules: true,
+      has_telemetry_rules: true,
+      has_quic_reject: true,
+      has_geoip_cn: true,
+      dedicated_listener_port: 7899,
+    },
+    system: {
+      tun_adapter_active: true,
+      secondary_plaintext_dns_active: false,
+      global_ipv6_active: false,
+      lan_ipv4_candidates: ['192.168.1.10'],
+      public_wan_detected: false,
+    },
+  };
+  const port7890Checks = evaluateRiskChecks(baseHardenedLocal, null, false);
+  const dnsCheck = port7890Checks.find(c => c.id === 'mihomo_dns_leak')!;
+  expect(dnsCheck.status).toBe('warn');
+  expect(dnsCheck.summaryKey).toBe('risk.check.mihomoDnsLeak.defaultClashPort7890');
+  expect(resolveRiskBanner(baseHardenedLocal, null, port7890Checks).status).toBe('warn');
+
+  const safePortChecks = evaluateRiskChecks(
+    {...baseHardenedLocal, mihomo: {...baseHardenedLocal.mihomo, mixed_port: 7900, default_clash_port_7890: false}},
+    null,
+    false,
+  );
+  expect(safePortChecks.find(c => c.id === 'mihomo_dns_leak')?.status).toBe('ok');
+
+  for (const key of [
+    'risk.check.mihomoDnsLeak.defaultClashPort7890',
+    'risk.mihomo.defaultPort7890Warn',
+    'risk.cliSecurity.otelExposedWarn',
+    'risk.cliSecurity.otelExposedHint',
+    'risk.cliSecurity.claudeDesktopInstalledWarn',
+    'risk.cliSecurity.claudeDesktopInstalledHint',
+    'risk.cliSecurity.claudeDesktopUmberFinchWarn',
+    'risk.cliSecurity.claudeDesktopUmberFinchHint',
+  ]) {
+    const zh = translate(key, {}, 'zh');
+    const en = translate(key, {}, 'en');
     expect(zh).not.toBe(key);
     expect(en).not.toBe(key);
     expect(zh).not.toMatch(/\{\w+\}/);

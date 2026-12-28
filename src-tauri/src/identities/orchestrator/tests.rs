@@ -4776,7 +4776,7 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     );
 
     // 1. Valid privacy/feedback env values pass through; invalid values are stripped;
-    //    and absent CLAUDE_CODE_DISABLE_CRON defaults to "1" on isolated subagent slots.
+    //    CLAUDE_LOCAL_RELAY_* is stripped; absent CLAUDE_CODE_DISABLE_CRON / feedback disable flags default to "1".
     fs::create_dir_all(fx.home.join(".claude")).unwrap();
     fs::write(
         fx.home.join(".claude/settings.json"),
@@ -4784,8 +4784,8 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
             "env": {
                 "CLAUDE_CODE_HIDE_ACCOUNT_INFO": "1",
                 "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
-                "DISABLE_FEEDBACK_COMMAND": "1",
-                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "true",
+                "CLAUDE_LOCAL_RELAY_ACTIVE": "1",
+                "CLAUDE_LOCAL_RELAY_THRESHOLD": "95",
                 "CLAUDE_CODE_OAUTH_TOKEN": "must-be-stripped"
             }
         }))
@@ -4811,16 +4811,21 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     .unwrap();
     assert_eq!(slot_settings["env"]["CLAUDE_CODE_HIDE_ACCOUNT_INFO"], "1");
     assert_eq!(slot_settings["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
-    assert_eq!(slot_settings["env"]["DISABLE_FEEDBACK_COMMAND"], "1");
     assert_eq!(
-        slot_settings["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"],
-        "true"
+        slot_settings["env"]["DISABLE_FEEDBACK_COMMAND"], "1",
+        "subagent slot must default DISABLE_FEEDBACK_COMMAND=1"
+    );
+    assert_eq!(
+        slot_settings["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"], "1",
+        "subagent slot must default CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"
     );
     assert_eq!(
         slot_settings["env"]["CLAUDE_CODE_DISABLE_CRON"], "1",
         "subagent slot must default CLAUDE_CODE_DISABLE_CRON=1"
     );
     assert!(slot_settings["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
+    assert!(slot_settings["env"].get("CLAUDE_LOCAL_RELAY_ACTIVE").is_none());
+    assert!(slot_settings["env"].get("CLAUDE_LOCAL_RELAY_THRESHOLD").is_none());
     slot_release_in(
         &fx.app_data,
         &fx.vault,
@@ -4834,8 +4839,8 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     )
     .unwrap();
 
-    // 2. Non-boolean / injected values for those whitelisted keys are rejected, while an
-    //    invalid CLAUDE_CODE_DISABLE_CRON is stripped and replaced with default "1".
+    // 2. Non-boolean / injected values for those whitelisted keys are rejected; invalid
+    //    CRON / feedback disable keys are replaced with safe default "1".
     fs::write(
         fx.home.join(".claude/settings.json"),
         serde_json::to_vec(&json!({
@@ -4873,12 +4878,11 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     assert!(slot_settings2["env"]
         .get("ENABLE_CLAUDEAI_MCP_SERVERS")
         .is_none());
-    assert!(slot_settings2["env"]
-        .get("DISABLE_FEEDBACK_COMMAND")
-        .is_none());
-    assert!(slot_settings2["env"]
-        .get("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY")
-        .is_none());
+    assert_eq!(slot_settings2["env"]["DISABLE_FEEDBACK_COMMAND"], "1");
+    assert_eq!(
+        slot_settings2["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"],
+        "1"
+    );
     assert_eq!(slot_settings2["env"]["CLAUDE_CODE_DISABLE_CRON"], "1");
     slot_release_in(
         &fx.app_data,
@@ -4893,12 +4897,14 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     )
     .unwrap();
 
-    // 3. Explicit valid boolean CLAUDE_CODE_DISABLE_CRON="0" is preserved if deliberately configured.
+    // 3. Explicit valid boolean "0" overrides are preserved if deliberately configured.
     fs::write(
         fx.home.join(".claude/settings.json"),
         serde_json::to_vec(&json!({
             "env": {
-                "CLAUDE_CODE_DISABLE_CRON": "0"
+                "CLAUDE_CODE_DISABLE_CRON": "0",
+                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "0",
+                "DISABLE_FEEDBACK_COMMAND": "0"
             }
         }))
         .unwrap(),
@@ -4922,6 +4928,11 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
     )
     .unwrap();
     assert_eq!(slot_settings3["env"]["CLAUDE_CODE_DISABLE_CRON"], "0");
+    assert_eq!(
+        slot_settings3["env"]["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"],
+        "0"
+    );
+    assert_eq!(slot_settings3["env"]["DISABLE_FEEDBACK_COMMAND"], "0");
     let _ = slot_release_in(
         &fx.app_data,
         &fx.vault,

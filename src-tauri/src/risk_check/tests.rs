@@ -2182,3 +2182,100 @@ Ethernet adapter Active-NIC:
         assert!(!first_line_parsed.global_ipv6_active);
         assert!(first_line_parsed.secondary_plaintext_dns_active);
     }
+
+    #[test]
+    fn v0_4_19_mihomo_port_7890_desktop_umber_finch_and_otel_exposure_audits() {
+        // 1. Mihomo default Clash port 7890 fingerprint detection (mixed-port, root port, and dedicated listener)
+        let clean_yaml = "mixed-port: 7900\nlisteners:\n  - name: s1\n    type: mixed\n    listen: 127.0.0.1\n    port: 7899\n    proxy: US-Res\n";
+        assert!(!audit_mihomo_yaml_structure(clean_yaml, Some("mihomo")).default_clash_port_7890);
+
+        let mixed_7890 = "mixed-port: 7890\nallow-lan: false\n";
+        assert!(audit_mihomo_yaml_structure(mixed_7890, Some("mihomo")).default_clash_port_7890);
+
+        let extra_port_7890 = "mixed-port: 7900\nport: 7890\n";
+        assert!(audit_mihomo_yaml_structure(extra_port_7890, Some("mihomo")).default_clash_port_7890);
+
+        let listener_7890 = "mixed-port: 7900\nlisteners:\n  - name: bad\n    type: mixed\n    listen: 127.0.0.1\n    port: 7890\n    proxy: US-Res\n";
+        let l_audit = audit_mihomo_yaml_structure(listener_7890, Some("mihomo"));
+        assert!(l_audit.dedicated_listener_ports.contains(&7890));
+        assert!(l_audit.default_clash_port_7890);
+
+        // 2. Claude Desktop + umber-finch.bin read-only existence check & OTel telemetry exposure
+        let base = std::env::temp_dir().join(format!(
+            "claude-local-v0419-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let proj = base.join("ws").join("otel-proj");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+
+        // Clean home: no Desktop, no OTel
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1","DO_NOT_TRACK":"1"}}"#,
+        )
+        .unwrap();
+        let clean_cli = audit_claude_cli_security_dir(&home);
+        assert!(!clean_cli.claude_desktop_installed);
+        assert!(!clean_cli.claude_desktop_umber_finch_present);
+        assert!(!clean_cli.otel_telemetry_exposed);
+
+        // Install synthetic Claude Desktop (Claude.exe without umber-finch.bin)
+        let desktop_dir = home.join("AppData/Local/AnthropicClaude");
+        std::fs::create_dir_all(desktop_dir.join("app-1.2.3/resources")).unwrap();
+        std::fs::write(desktop_dir.join("Claude.exe"), b"placeholder").unwrap();
+        let desktop_only = audit_claude_cli_security_dir(&home);
+        assert!(desktop_only.claude_desktop_installed);
+        assert!(!desktop_only.claude_desktop_umber_finch_present);
+
+        // Add synthetic umber-finch.bin under app-1.2.3/resources (existence check only, never read)
+        std::fs::write(
+            desktop_dir.join("app-1.2.3/resources/umber-finch.bin"),
+            b"synthetic",
+        )
+        .unwrap();
+        let desktop_uf = audit_claude_cli_security_dir(&home);
+        assert!(desktop_uf.claude_desktop_installed);
+        assert!(desktop_uf.claude_desktop_umber_finch_present);
+
+        // Global OTel exposure via CLAUDE_CODE_ENABLE_TELEMETRY=1, cleared by settings.local.json override
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"1","OTEL_EXPORTER_OTLP_ENDPOINT":"https://otel.example.invalid"}}"#,
+        )
+        .unwrap();
+        let otel_global = audit_claude_cli_security_dir(&home);
+        assert!(otel_global.otel_telemetry_exposed);
+        let serialized = serde_json::to_string(&otel_global).unwrap();
+        assert!(!serialized.contains("otel.example.invalid"));
+
+        std::fs::write(
+            home.join(".claude/settings.local.json"),
+            br#"{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"0","OTEL_EXPORTER_OTLP_ENDPOINT":""}}"#,
+        )
+        .unwrap();
+        assert!(!audit_claude_cli_security_dir(&home).otel_telemetry_exposed);
+
+        // Project-level OTEL_LOG_TOOL_CONTENT=1 triggers otel_telemetry_exposed
+        std::fs::write(
+            proj.join(".claude/settings.json"),
+            br#"{"env":{"OTEL_LOG_TOOL_CONTENT":"1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "projects": { proj.to_string_lossy().to_string(): {} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(audit_claude_cli_security_dir(&home).otel_telemetry_exposed);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }

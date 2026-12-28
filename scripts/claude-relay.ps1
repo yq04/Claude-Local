@@ -1963,6 +1963,8 @@ function Write-EphemeralHookSettings {
     $envMap['DISABLE_TELEMETRY'] = '1'
     $envMap['DISABLE_ERROR_REPORTING'] = '1'
     $envMap['DO_NOT_TRACK'] = '1'
+    $envMap['CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'] = '1'
+    $envMap['DISABLE_FEEDBACK_COMMAND'] = '1'
     $settingsObj['env'] = $envMap
 
     if ($HookCommand) {
@@ -4848,6 +4850,50 @@ function Get-RelayLedgerStamp {
     return ''
 }
 
+function Write-RelayLiveStateFile {
+    param(
+        [string]$AppDataDir,
+        [int]$ThresholdPct,
+        $ChildPid = $null,
+        [bool]$SweepStale = $false
+    )
+    $baseApp = if ($AppDataDir) { $AppDataDir } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'ai.local.claude-local' } else { '' }
+    if (-not $baseApp) { return '' }
+    try {
+        if (-not (Test-Path -LiteralPath $baseApp)) {
+            [void](New-Item -ItemType Directory -Path $baseApp -Force)
+        }
+        $liveDir = Join-Path $baseApp 'relay-live'
+        if (Test-Path -LiteralPath $liveDir) {
+            $dirItem = Get-Item -LiteralPath $liveDir -Force
+            if ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return '' }
+        } else {
+            [void](New-Item -ItemType Directory -Path $liveDir -Force)
+        }
+        if ($SweepStale) {
+            $cutoff = [DateTime]::UtcNow.AddHours(-24)
+            Get-ChildItem -LiteralPath $liveDir -Filter 'relay-*.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                if (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.LastWriteTimeUtc -lt $cutoff) {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $livePath = Join-Path $liveDir ("relay-{0}.json" -f $PID)
+        $nowSec = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $payload = [ordered]@{
+            schema         = 1
+            relay_pid      = [int]$PID
+            child_pid      = if ($null -ne $ChildPid -and [int]$ChildPid -gt 0) { [int]$ChildPid } else { $null }
+            threshold_pct  = [int]$ThresholdPct
+            updated_at_sec = $nowSec
+        }
+        Write-RelayAtomicJsonFile -Path $livePath -Obj $payload
+        return $livePath
+    } catch {
+        return ''
+    }
+}
+
 function Invoke-ClaudeRelayChild {
     param(
         [string]$ClaudeExe,
@@ -4886,7 +4932,9 @@ function Invoke-ClaudeRelayChild {
         'CLAUDE_CODE_USE_GATEWAY',
         'CLAUDE_CODE_SIMPLE',
         'CLAUDECODE',
-        'CLAUDE_CODE_ENTRYPOINT'
+        'CLAUDE_CODE_ENTRYPOINT',
+        'CLAUDE_LOCAL_RELAY_ACTIVE',
+        'CLAUDE_LOCAL_RELAY_THRESHOLD'
     )
     $proxyEnvKeys = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'GRPC_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'grpc_proxy')
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -4913,7 +4961,7 @@ function Invoke-ClaudeRelayChild {
     }
     foreach ($dynKey in @($psi.Environment.Keys)) {
         $dkUpper = ([string]$dynKey).ToUpperInvariant()
-        if ($dkUpper.StartsWith('ANTHROPIC_') -or $dkUpper.StartsWith('OTEL_')) {
+        if ($dkUpper.StartsWith('ANTHROPIC_') -or $dkUpper.StartsWith('OTEL_') -or $dkUpper.StartsWith('CLAUDE_LOCAL_RELAY_')) {
             $psi.Environment.Remove($dynKey) | Out-Null
         }
     }
@@ -4931,8 +4979,10 @@ function Invoke-ClaudeRelayChild {
     $psi.Environment['DISABLE_TELEMETRY'] = '1'
     $psi.Environment['DISABLE_ERROR_REPORTING'] = '1'
     $psi.Environment['DO_NOT_TRACK'] = '1'
-    $psi.Environment['CLAUDE_LOCAL_RELAY_ACTIVE'] = '1'
-    $psi.Environment['CLAUDE_LOCAL_RELAY_THRESHOLD'] = [string]$EffectiveThreshold
+    $psi.Environment['CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'] = '1'
+    $psi.Environment['DISABLE_FEEDBACK_COMMAND'] = '1'
+
+    $relayLivePath = Write-RelayLiveStateFile -AppDataDir $AppDataDir -ThresholdPct $EffectiveThreshold -ChildPid $null -SweepStale $true
 
     $cancelHandler = [ConsoleCancelEventHandler]{
         param($sender, $eventArgs)
@@ -4961,6 +5011,9 @@ function Invoke-ClaudeRelayChild {
             throw ("Failed to start claude.exe: " + $ClaudeExe)
         }
         $childPid = $proc.Id
+        if ($relayLivePath) {
+            [void](Write-RelayLiveStateFile -AppDataDir $AppDataDir -ThresholdPct $EffectiveThreshold -ChildPid $childPid -SweepStale $false)
+        }
         $childStartUtc = $null
         try { $childStartUtc = $proc.StartTime.ToUniversalTime() } catch {}
         $pendingExitInjection = $false
@@ -5544,6 +5597,9 @@ function Invoke-ClaudeRelayChild {
             ChildPid                = [int]$childPid
         }
     } finally {
+        if ($relayLivePath -and (Test-Path -LiteralPath $relayLivePath -PathType Leaf)) {
+            Remove-Item -LiteralPath $relayLivePath -Force -ErrorAction SilentlyContinue
+        }
         if ($null -ne $originalConsoleTitle) {
             try { [Console]::Title = $originalConsoleTitle } catch {}
         }

@@ -844,6 +844,7 @@ fn is_sensitive_slot_env_key(key: &str) -> bool {
         || STRIP_SLOT_SETTINGS_KEYS_LOWER.contains(&lower.as_str())
         || upper == "CLAUDE_CONFIG_DIR"
         || upper == "CLAUDECODE"
+        || upper.starts_with("CLAUDE_LOCAL_RELAY_")
         || upper.starts_with("ANTHROPIC_")
         || upper.starts_with("CLAUDE_CODE_")
         || upper.starts_with("AWS_")
@@ -1165,6 +1166,21 @@ fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
         .any(|k| k.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_CRON"))
     {
         env.insert("CLAUDE_CODE_DISABLE_CRON".into(), Value::String("1".into()));
+    }
+    if !env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"))
+    {
+        env.insert(
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".into(),
+            Value::String("1".into()),
+        );
+    }
+    if !env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("DISABLE_FEEDBACK_COMMAND"))
+    {
+        env.insert("DISABLE_FEEDBACK_COMMAND".into(), Value::String("1".into()));
     }
     if let Some(proxy_url) = resolved_proxy {
         for k in PROXY_ENV_KEYS_URL {

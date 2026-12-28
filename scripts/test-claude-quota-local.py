@@ -2662,6 +2662,123 @@ class LocalQuotaTests(unittest.TestCase):
             self.assertNotIn("5h ∞", slot_buf.getvalue())
             self.assertIn("5h --", slot_buf.getvalue())
 
+    def test_v0_4_19_statusline_reads_relay_live_state_by_ancestor_pid_and_isolates_unrelated_pids(self):
+        now = 1_800_300_000
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            appdata = root / "appdata"
+            app = appdata / "ai.local.claude-local"
+            relay_live = app / "relay-live"
+            home.mkdir(parents=True)
+            relay_live.mkdir(parents=True)
+
+            cur_acc = {"accountUuid": "uuid-cur-live", "emailAddress": "cur-live@example.invalid"}
+            peer_acc = {"accountUuid": "uuid-peer-live", "emailAddress": "peer-live@example.invalid"}
+            qi_cur = quota.quota_identity(cur_acc)
+            qi_peer = quota.quota_identity(peer_acc)
+            (home / ".claude.json").write_text(json.dumps({"oauthAccount": cur_acc}), encoding="utf-8")
+            (app / "quota_ledger.json").write_text(
+                json.dumps({
+                    "accounts": {
+                        "peer-live@example.invalid": {
+                            "account_uuid": "uuid-peer-live",
+                            "quota_identity": qi_peer,
+                            "display_name": "PeerReady",
+                            "quota_5h_used": 10,
+                            "quota_5h_reset_at": now + 3600,
+                            "quota_5h_source": "server_anchor",
+                            "quota_7d_used": 15,
+                            "quota_7d_reset_at": now + 86400,
+                            "quota_7d_source": "server_anchor",
+                            "quota_observed_at_ms": now * 1000,
+                            "auth_status": "valid",
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({"schema": 1, "enabled": True, "spentThresholdPct": 98}),
+                encoding="utf-8",
+            )
+
+            # 1. Matching child_pid in ancestor chain activates relay & overrides threshold to 90 WITHOUT CLAUDE_LOCAL_RELAY_* env!
+            (relay_live / "relay-55001.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "relay_pid": 55001,
+                    "child_pid": 55002,
+                    "threshold_pct": 90,
+                    "updated_at_sec": now - 10,
+                }),
+                encoding="utf-8",
+            )
+            # Unrelated active relay with lower threshold (80) must be ignored
+            (relay_live / "relay-99991.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "relay_pid": 99991,
+                    "child_pid": 99992,
+                    "threshold_pct": 80,
+                    "updated_at_sec": now - 2,
+                }),
+                encoding="utf-8",
+            )
+            # Stale (>24h) file matching ancestor must be ignored
+            (relay_live / "relay-55000.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "relay_pid": 55000,
+                    "child_pid": 55002,
+                    "threshold_pct": 85,
+                    "updated_at_sec": now - 90000,
+                }),
+                encoding="utf-8",
+            )
+
+            class _FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.fromtimestamp(now, tz=tz or timezone.utc)
+
+            payload_92 = {
+                "model": {"display_name": "Opus 5.6"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 92, "resets_at": now + 3600},
+                    "seven_day": {"used_percentage": 20, "resets_at": now + 86400},
+                },
+            }
+            clean_env = {"USERPROFILE": str(home), "APPDATA": str(appdata)}
+            buf = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDT), \
+                    patch.object(quota, "_current_process_ancestor_pids", return_value={os.getpid(), 55002, 55001}), \
+                    patch.dict(os.environ, clean_env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_92))), \
+                    contextlib.redirect_stdout(buf):
+                quota.handle_statusline()
+            hud = buf.getvalue().strip()
+            self.assertIn("🔄 /exit 切[PeerReady]", hud, f"expected relay hint from relay-live 90% threshold, got: {hud}")
+
+            # 2. Unrelated ancestor set -> relay-live files do NOT trigger relay hint (and 92% < 85% remaining threshold)
+            buf_unrel = io.StringIO()
+            with patch.object(quota, "datetime", _FixedDT), \
+                    patch.object(quota, "_current_process_ancestor_pids", return_value={os.getpid(), 12345}), \
+                    patch.dict(os.environ, clean_env, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload_92))), \
+                    contextlib.redirect_stdout(buf_unrel):
+                quota.handle_statusline()
+            hud_unrel = buf_unrel.getvalue().strip()
+            self.assertNotIn("🔄 /exit 切[PeerReady]", hud_unrel)
+
+            # 3. Direct helper check confirms Windows Toolhelp32 ancestor discovery includes self & parent PID
+            live_anc = quota._current_process_ancestor_pids()
+            self.assertIn(os.getpid(), live_anc)
+            if os.getppid() > 0:
+                self.assertIn(os.getppid(), live_anc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,7 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
      {cliSec.nonessential_traffic_blocked&&<>{' · '}<strong title={t('risk.cliSecurity.nonessentialBlockedHint')}>{t('risk.cliSecurity.nonessentialBlockedWarn')}</strong></>}
      {cliSec.has_anthropic_base_url&&<>{' · '}<strong data-residue-cli-base-url="set" title={t('risk.cliSecurity.anthropicBaseUrlHint')}>{t('risk.cliSecurity.anthropicBaseUrlWarn')}</strong></>}
      {cliSec.has_hardcoded_oauth_token&&<>{' · '}<strong data-residue-cli-oauth-token="hardcoded" title={t('risk.cliSecurity.hardcodedOauthTokenHint')}>{t('risk.cliSecurity.hardcodedOauthTokenWarn')}</strong></>}
+     {cliSec.otel_telemetry_exposed&&<>{' · '}<strong data-residue-cli-otel="exposed" title={t('risk.cliSecurity.otelExposedHint')}>{t('risk.cliSecurity.otelExposedWarn')}</strong></>}
      {cliSec.socks5_in_cli_env&&<>{' · '}<strong data-residue-cli-proxy="socks5" title={t('risk.cliSecurity.socks5Hint')}>{t('risk.cliSecurity.socks5Warn')}</strong></>}
      {!cliSec.socks5_in_cli_env&&!cliSec.proxy_env_complete&&<>{' · '}<strong data-residue-cli-proxy="incomplete" title={t('risk.cliSecurity.proxyEnvIncompleteHint')}>{t('risk.cliSecurity.proxyEnvIncompleteWarn')}</strong></>}
      {cliSec.non_english_language&&<>{' · '}<span data-residue-cli-language="non-english" title={t('risk.cliSecurity.languageWarnHint')}>{t('risk.cliSecurity.languageWarnHint')}</span></>}

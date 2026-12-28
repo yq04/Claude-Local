@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/MCP 与项目供应链 CVE-2025-59536/CVE-2026-21852 审计、物理网卡公网 IPv6 标志 global_ipv6_active 及 Mihomo Sift/Hexagon/Telemetry 规则标志 has_sift_rules / has_telemetry_rules）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
- * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]`、物理网卡原生公网 IPv6 旁路告警 `[data-risk-global-ipv6]`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `[data-risk-project-supply-chain-alert]`、项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
+ * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/OTel 外泄/Claude Desktop（umber-finch.bin）/MCP 与项目供应链 CVE-2025-59536/CVE-2026-21852 审计、物理网卡公网 IPv6 标志 global_ipv6_active 及 Mihomo Sift/Hexagon/Telemetry/默认 7890 端口指纹标志 has_sift_rules / has_telemetry_rules / default_clash_port_7890）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
+ * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]`、Clash 默认 7890 端口提示 `[data-risk-clash-port-7890]`、物理网卡原生公网 IPv6 旁路告警 `[data-risk-global-ipv6]`、OTel 外泄告警 `[data-risk-cli-otel]`、Claude Desktop/umber-finch 硬件指纹提醒 `[data-risk-claude-desktop]`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `[data-risk-project-supply-chain-alert]`、项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
  * [POS]: 风控验证主页面；零上游凭据读取、零临时口令落盘、严格拦截非 RFC1918 内网暴露，所有修复通过可审计 AI 提示词或用户显式下载完成。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -27,6 +27,7 @@ import {
   evaluateRiskChecks,
   compareProbeExits,
   getDedicatedListenerPorts,
+  hasClaudeDesktopRisk,
   hasProjectSupplyChainRisks,
   hasPromptSelfIncrimination,
   isCliMcpBoundarySafe,
@@ -581,6 +582,15 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                   {local.mihomo.has_sift_rules ? t('risk.cliSecurity.siftRulesOk') : t('risk.cliSecurity.siftRulesMissing')}
                 </small>
               )}
+              {local?.mihomo.default_clash_port_7890 && (
+                <small
+                  className="is-warn"
+                  data-risk-clash-port-7890="active"
+                  title={t('risk.check.mihomoDnsLeak.defaultClashPort7890')}
+                >
+                  {t('risk.mihomo.defaultPort7890Warn')}
+                </small>
+              )}
               {local?.system.global_ipv6_active && (
                 <small
                   className="is-warn"
@@ -652,6 +662,32 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                     {t('risk.cliSecurity.hardcodedOauthTokenWarn')}
                   </span>
                 )}
+                {cliSec?.otel_telemetry_exposed && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-cli-otel="exposed"
+                    title={t('risk.cliSecurity.otelExposedHint')}
+                  >
+                    {t('risk.cliSecurity.otelExposedWarn')}
+                  </span>
+                )}
+                {hasClaudeDesktopRisk(cliSec) && (
+                  <span
+                    className="risk-inline-warn"
+                    data-risk-claude-desktop={cliSec?.claude_desktop_umber_finch_present ? 'umber-finch' : 'installed'}
+                    title={t(
+                      cliSec?.claude_desktop_umber_finch_present
+                        ? 'risk.cliSecurity.claudeDesktopUmberFinchHint'
+                        : 'risk.cliSecurity.claudeDesktopInstalledHint',
+                    )}
+                  >
+                    {t(
+                      cliSec?.claude_desktop_umber_finch_present
+                        ? 'risk.cliSecurity.claudeDesktopUmberFinchWarn'
+                        : 'risk.cliSecurity.claudeDesktopInstalledWarn',
+                    )}
+                  </span>
+                )}
                 {cliSec?.project_proxy_conflicts && cliSec.project_proxy_conflicts.length > 0 && (
                   <span
                     className="risk-inline-warn"
@@ -661,44 +697,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                     {t('risk.cliSecurity.projectProxyConflictsWarn', {count: cliSec.project_proxy_conflicts.length})}
                   </span>
                 )}
-                {(cliSec?.has_anthropic_base_url || cliSec?.has_hardcoded_oauth_token) && (
-            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-cli-global-supply-chain-alert>
-              {cliSec.has_anthropic_base_url && (
-                <>
-                  <strong>{t('risk.cliSecurity.anthropicBaseUrlWarn')}</strong>
-                  <p>{t('risk.cliSecurity.anthropicBaseUrlHint')}</p>
-                </>
-              )}
-              {cliSec.has_hardcoded_oauth_token && (
-                <>
-                  <strong>{t('risk.cliSecurity.hardcodedOauthTokenWarn')}</strong>
-                  <p>{t('risk.cliSecurity.hardcodedOauthTokenHint')}</p>
-                </>
-              )}
-            </div>
-          )}
-
-          {hasProjectSupplyChainRisks(cliSec) && (
-            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-project-supply-chain-alert>
-              <strong>{t('risk.cliSecurity.projectSupplyChainTitle')}</strong>
-              <p>
-                {(cliSec?.project_supply_chain_risks ?? [])
-                  .map(risk => {
-                    const kindLabels = risk.kinds
-                      .map(kind => {
-                        const key = PROJECT_SUPPLY_CHAIN_KIND_KEYS[kind];
-                        return key ? t(key) : kind;
-                      })
-                      .join(' / ');
-                    return `${risk.project_label}/.claude/settings(.local).json [${kindLabels}]`;
-                  })
-                  .join(' · ')}{' '}
-                — {t('risk.cliSecurity.projectSupplyChainHint')}
-              </p>
-            </div>
-          )}
-
-          {hasPromptSelfIncrimination(cliSec) && (
+                {hasPromptSelfIncrimination(cliSec) && (
                   <span
                     className="risk-inline-warn"
                     data-risk-prompt-self-incrimination={cliSec?.prompt_self_incrimination_flags?.join(',')}
@@ -765,7 +764,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
             </div>
           )}
 
-          {(cliSec?.has_anthropic_base_url || cliSec?.has_hardcoded_oauth_token) && (
+          {(cliSec?.has_anthropic_base_url || cliSec?.has_hardcoded_oauth_token || cliSec?.otel_telemetry_exposed) && (
             <div role="alert" className="system-feedback error risk-inline-alert" data-risk-cli-global-supply-chain-alert>
               {cliSec.has_anthropic_base_url && (
                 <>
@@ -779,6 +778,31 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                   <p>{t('risk.cliSecurity.hardcodedOauthTokenHint')}</p>
                 </>
               )}
+              {cliSec.otel_telemetry_exposed && (
+                <>
+                  <strong>{t('risk.cliSecurity.otelExposedWarn')}</strong>
+                  <p>{t('risk.cliSecurity.otelExposedHint')}</p>
+                </>
+              )}
+            </div>
+          )}
+
+          {hasClaudeDesktopRisk(cliSec) && (
+            <div role="alert" className="system-feedback error risk-inline-alert" data-risk-claude-desktop-alert>
+              <strong>
+                {t(
+                  cliSec?.claude_desktop_umber_finch_present
+                    ? 'risk.cliSecurity.claudeDesktopUmberFinchWarn'
+                    : 'risk.cliSecurity.claudeDesktopInstalledWarn',
+                )}
+              </strong>
+              <p>
+                {t(
+                  cliSec?.claude_desktop_umber_finch_present
+                    ? 'risk.cliSecurity.claudeDesktopUmberFinchHint'
+                    : 'risk.cliSecurity.claudeDesktopInstalledHint',
+                )}
+              </p>
             </div>
           )}
 
