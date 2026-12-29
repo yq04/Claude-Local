@@ -1,19 +1,19 @@
 <!--
-[INPUT]: Immutable v0.4.19 release (Stage-1 a4fe4340818f851317a3b089fb169a8828522dae) plus verified Stage-1 pre-release tree for v0.4.20 (full-stack Phase 0 security, concurrency, anti-ban & L2 CI guardrail hardening; see docs/RELEASE_NOTES_0.4.20.md).
+[INPUT]: Immutable v0.4.20 Latest release (Stage-1 9809eeb00a146af8e496b8bc2440c5be2837057c, published 2026-12-29T03:44:33Z, local zero-interruption hot-deployment verified; see docs/RELEASE_NOTES_0.4.20.md and docs/RELEASE_VERIFICATION_0.4.20.md).
 [OUTPUT]: Lean active session handoff (<= 18 KB) covering current baseline, product/persistence hard boundaries, active blockers, Phase 0->5 roadmap, release checklist and irreducible operational redlines.
 [POS]: Root active handoff for zero-context sessions; historical v0.1.0-v0.4.19 log is archived verbatim at docs/archive/HANDOFF_v0.1_v0.4.19.md and workstation-private receipts stay strictly in gitignored .local/.
 [PROTOCOL]: Keep HANDOFF.md <= 28 KB (target <= 18 KB) and UTF-8 no-BOM + pure LF; never append chronological changelogs here — convert recurring bugs into L1-L4 machine constraints (`scripts/ci_guard.py` / tests / specs) and verify with `python scripts/ci_guard.py`.
 -->
 # Claude-Local 活动会话交接（HANDOFF.md）
 
-> **历史完整归档**：`v0.1.0` 至 `v0.4.19` 全部 58 个迭代章节、交付细节与历史文件清单已无损归档至 [`docs/archive/HANDOFF_v0.1_v0.4.19.md`](docs/archive/HANDOFF_v0.1_v0.4.19.md)（658.7 KB / 1,476 行）。  
+> **历史完整归档**：`v0.1.0` 至 `v0.4.19` 全部 58 个迭代章节、交付细节与历史文件清单已无损归档至 [`docs/archive/HANDOFF_v0.1_v0.4.19.md`](docs/archive/HANDOFF_v0.1_v0.4.19.md)（658.7 KB / 1,476 行）。
 > **本机私有交接（Git 忽略）**：工作站绝对路径、本机代理节点/Clash 覆写、外置 Magpie/子代理工具链、移动端配置与本地部署备份路径一律保存在 `.local/tasks/20261112-session-handoff/HANDOFF.local.md`，**严禁写入任何受 Git 跟踪文件**。
 
 ---
 
 ## 1. 当前基线与本轮 Phase 0 进展
 
-- **已发布不可变历史基线与 `v0.4.20` Stage-1 前导态**：历史标签 `v0.3.2`–`v0.4.19`（`v0.4.19` 固定于 `a4fe4340818f851317a3b089fb169a8828522dae`，详见 [`docs/RELEASE_VERIFICATION_0.4.19.md`](docs/RELEASE_VERIFICATION_0.4.19.md)；`v0.3.4` 跳过未发）均不可移动或覆写；当前工作区已完成 **`v0.4.20`** 全栈 Phase 0 验收与 6 文件版本递增及 [`docs/RELEASE_NOTES_0.4.20.md`](docs/RELEASE_NOTES_0.4.20.md) 准备（见 [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md)），待完成中性 NSIS 打包、本机零中断热更新、Stage-1 提交/打 tag `v0.4.20`/发布 Release 与 Stage-2 核验归档。
+- **当前已发布不可变基线（`v0.4.20` Latest）**：`v0.4.20` 已于 `2026-12-29T03:44:33Z` 发布为 GitHub Release `Latest`（非草稿、非预发布），带附注标签固定于 [`9809eeb00a146af8e496b8bc2440c5be2837057c`](https://github.com/yq04/Claude-Local/commit/9809eeb00a146af8e496b8bc2440c5be2837057c)（`103` 文件），服务端两项资产摘要与本地 `111` 文件中性 NSIS 包 100% 一致，且已完成本机零中断全量热部署（详见 [`docs/RELEASE_NOTES_0.4.20.md`](docs/RELEASE_NOTES_0.4.20.md) 与 [`docs/RELEASE_VERIFICATION_0.4.20.md`](docs/RELEASE_VERIFICATION_0.4.20.md)）。历史标签 `v0.3.2`–`v0.4.19`（`v0.4.19` 固定于 `a4fe4340818f851317a3b089fb169a8828522dae`；`v0.3.4` 跳过未发）均不可移动或覆写。
 - **接手首要命令**：任何新会话开始前先执行 `git status --short && git log -n 3 --oneline` 核对工作区；`AGENTS.md` 含本地未提交规则，**严禁**执行 `git add .`、`git commit -a`、`git reset --hard` 或暂存 `AGENTS.md` 与 `.local/`。
 - **本轮 Phase 0 已落地护栏（Harness Engineering 起步）**：
   1. 新增纯标准库 L2 静态护栏 [`scripts/ci_guard.py`](scripts/ci_guard.py)（强制守卫 UTF-8 BOM 白名单、0 CRLF、6 处版本号对齐、防封/架构禁入符号与环境变量注入、锚定隐私路径、`HANDOFF.md <= 28 KB` 体积预算、核心文档相对路径断链与 Prose-Rot 回归）。
@@ -40,7 +40,7 @@
 
 ## 3. 当前卡在哪
 
-- **无技术阻塞**：当前工作区 `v0.4.20` Phase 0 全栈验收已 100% 绿灯（`bun test` 264/264、`clippy -D warnings` 0 告警、Release Rust 533/533、9 套离线 Python 195/195、`ci_guard.py --eol-mode=index` PASS），已完成 6 文件版本号递增至 `0.4.20` 与发布文档更新，等待中性 NSIS 打包、本机零中断热部署与两段式发布。
+- **无技术阻塞**：`v0.4.20`（Phase 0 全栈排雷、防封加固与 L2 护栏）已正式发布为 `Latest` 并完成本机零中断热部署（`bun test` 264/264、`clippy -D warnings` 0 告警、Release Rust 533/533 + `local_edition_tests` 2/2、9 套离线 Python 195/195、`120/120` 布局、`111` 文件中性 NSIS 包 0 隐私发现、`missingClaudeCount == 0`、`~/.claude/settings.json` 零改动）。下一阶段进入 **Phase 1（L3 跨语言 Spec + Codegen、工具链与 `LockRank<R>`）**。
 - **遗留工作区行尾提示**：Git 索引 `i/crlf = 0`，但本机旧工作树仍有若干未触碰的历史跟踪文件在磁盘为 CRLF；CI 干净检出为纯 LF，`scripts/ci_guard.py` 默认严格检测磁盘与索引（本机排查未改文件时可配合 `--eol-mode=index` 复核索引洁净度）。
 
 ---
@@ -51,7 +51,7 @@
 
 | 阶段 | 核心目标 | 关键交付 |
 | :---: | :--- | :--- |
-| **Phase 0（当前）** | 安全止血 + L2 CI 门禁 + 消除 Prose Rot | 跨端 P0/P1 安全加固；`scripts/ci_guard.py`；补齐 `checks.yml`（`test-cli-orchestrator-scripts.py` + `clippy` + `-D warnings`）；`HANDOFF.md` 归档瘦身至 ≤ 18 KB |
+| **Phase 0（已发 `v0.4.20`）** | 安全止血 + L2 CI 门禁 + 消除 Prose Rot | 跨端 P0/P1 安全加固；`scripts/ci_guard.py`；补齐 `checks.yml`（`test-cli-orchestrator-scripts.py` + `clippy` + `-D warnings`）；`HANDOFF.md` 归档瘦身至 ≤ 18 KB |
 | **Phase 1** | L3 跨语言单一真源（Spec + Codegen）+ 工具链 | 建立 `spec/{models,routing,cli-shield,cleanroom-keys,ipc-errors,mv3-bridge}.json` + `codegen --check`；接入 Biome / Stylelint / Ruff / PSScriptAnalyzer；`build.rs` 校验 `dist/` 新鲜度；`LockRank<R>` 运行期锁序守卫 |
 | **Phase 2** | 可执行 Feature Map + 无头 `--driver` + PS 瘦身 | `feature-map.json` 覆盖 112 命令与 10 页 `data-testid`；`--driver` / `--driver-http` 沙箱真后端桥消灭纯源码 grep E2E 与假 `mockIPC`；将 `claude-relay.ps1` JSONL/脱敏/状态/限流迁入 Rust `--orchestrate`（PS 缩为 `<600` 行薄壳） |
 | **Phase 3** | L4 属性/形式化验证 + 零摩擦落地 P1 | `proptest`/`fast-check`/`hypothesis` + 4 个 TLA+ 状态机 + 真实多进程写账本压测、Failpoint 崩溃注入与 ConPTY 回归；随后低风险落地 P1（DPAPI 只读计数、SMHNR 注册表体检、Rust 版 `-Status`、仅走临时 `--settings` 的时区对齐） |
