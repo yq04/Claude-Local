@@ -1562,3 +1562,158 @@ fn banned_account_blocks_cli_switch_roundtrips_backup_preserves_usage_and_cleans
     drop(store);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn phase0_banned_corrupt_fails_closed_and_forget_cleans_browser_binding() {
+    let folder = canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("phase0-banned-forget-{}", new_id().unwrap()));
+    let app_dir = folder.join("app");
+    let vault = app_dir.join("identity-vault");
+    let home = folder.join("home");
+    private::directory(&vault).unwrap();
+    private::directory(&home.join(".claude")).unwrap();
+
+    fixture_write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"p0-u-a","organizationUuid":"p0-o-a","displayName":"P0Alpha","emailAddress":"p0a@example.invalid"}}"#,
+    )
+    .unwrap();
+    fixture_write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-p0a","refreshToken":"ref-p0a"}}"#,
+    )
+    .unwrap();
+
+    let mut store = store::Store::open(&vault, &home).unwrap();
+    store
+        .save_current("P0Alpha", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    let rec_a = store
+        .records()
+        .into_iter()
+        .find(|r| r.name == "P0Alpha")
+        .unwrap();
+
+    // Ensure browser binding exists for rec_a.
+    store.db.ensure_identity_binding(&rec_a.id).unwrap();
+    assert!(store.db.browser_for(&rec_a.id).unwrap().is_some());
+
+    // Corrupt banned_identities.json -> load_ids_strict must fail-closed and write a .corrupt.* backup!
+    let banned_path = vault.join(banned::FILE_NAME);
+    private::write(&banned_path, b"{not-valid-json").unwrap();
+    let err = banned::load_ids_strict(&vault).unwrap_err();
+    assert!(err.contains("损坏") || err.contains("无效"), "unexpected err: {err}");
+    let has_corrupt_backup = std::fs::read_dir(&vault)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+    assert!(has_corrupt_backup, "corrupt banned store must be backed up");
+    std::fs::remove_file(&banned_path).unwrap();
+
+    // Database::forget must also remove orphan browser_bindings row.
+    store.db.forget(&rec_a.id).unwrap();
+    assert!(
+        store.db.browser_for(&rec_a.id).unwrap().is_none(),
+        "Database::forget must delete orphan browser_bindings row"
+    );
+
+    // NO_PROXY trailing dot neutralization (FQDN bypass guard).
+    let (host, _) = store::parse_no_proxy_host_token("claude.ai.").unwrap();
+    assert_eq!(host, "claude.ai");
+    assert!(store::is_protected_no_proxy_host(host));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn phase0_large_history_preceding_keyed_configs_passes_stream_verification() {
+    let folder = canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("phase0-large-history-{}", new_id().unwrap()));
+    let vault = folder.join("vault");
+    let home = folder.join("home");
+    private::directory(&vault).unwrap();
+    private::directory(&home.join(".claude")).unwrap();
+
+    fixture_write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"p0-hist-u","organizationUuid":"p0-hist-o","displayName":"HistUser","emailAddress":"hist@example.invalid"}}"#,
+    )
+    .unwrap();
+    fixture_write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-hist","refreshToken":"ref-hist"}}"#,
+    )
+    .unwrap();
+    fixture_write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"HTTP_PROXY":"http://127.0.0.1:7899"}}"#,
+    )
+    .unwrap();
+    // Create a history.jsonl that sorts before settings.json alphabetically.
+    fixture_write(home.join(".claude/history.jsonl"), "{\"msg\":\"line\"}\n").unwrap();
+
+    let mut store = store::Store::open(&vault, &home).unwrap();
+    store
+        .save_current("HistCard", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    let rec = store
+        .records()
+        .into_iter()
+        .find(|r| r.name == "HistCard")
+        .unwrap();
+    let manifest = store
+        .verify_archive_stream(&rec, archive_limits::Limits::default())
+        .unwrap();
+    // Keyed JSON configs must be packed before unkeyed bulk files like history.jsonl.
+    let first_unkeyed = manifest
+        .sources
+        .iter()
+        .position(|s| s.keys.is_empty())
+        .unwrap_or(manifest.sources.len());
+    assert!(
+        manifest.sources[..first_unkeyed]
+            .iter()
+            .all(|s| !s.keys.is_empty()),
+        "keyed configs must precede unkeyed files in archive manifest"
+    );
+    assert!(
+        manifest.sources[first_unkeyed..]
+            .iter()
+            .all(|s| s.keys.is_empty()),
+        "all keyed configs must come before unkeyed bulk entries"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn phase0_adopt_sessions_discovers_nested_session_stem_subagent_jsonl() {
+    let folder = canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("phase0-adopt-subagent-{}", new_id().unwrap()));
+    let home = folder.join("home");
+    let job_dir = home.join(".claude/jobs/job12345");
+    let nested_sub = home
+        .join(".claude/projects/proj-a/session-root-uuid/subagents/sub-agent-99.jsonl");
+    private::directory(&job_dir).unwrap();
+    private::directory(nested_sub.parent().unwrap()).unwrap();
+    fixture_write(&nested_sub, "{\"role\":\"assistant\"}\n").unwrap();
+    let adopt = serde_json::json!({
+        "shells": [{ "pid": std::process::id() }],
+        "agents": [{ "status": "running", "sessionId": "sub-agent-99" }]
+    });
+    fixture_write(job_dir.join("adopt.json"), &adopt.to_string()).unwrap();
+
+    let preserved = profile::live_adopt_referenced_paths(&home);
+    let expected = canonicalize(&nested_sub).unwrap();
+    assert!(
+        preserved.contains(&expected),
+        "live_adopt_referenced_paths must protect projects/<proj>/<session_stem>/subagents/<id>.jsonl"
+    );
+
+    let _ = std::fs::remove_dir_all(folder);
+}

@@ -386,6 +386,12 @@ pub(crate) fn merge_config_preserving_runtime(
             }
         }
     }
+    if incoming.strict_slot_isolation.is_none() {
+        incoming.strict_slot_isolation = disk.strict_slot_isolation;
+    }
+    for (k, v) in &disk.extra {
+        incoming.extra.entry(k.clone()).or_insert_with(|| v.clone());
+    }
     incoming
 }
 
@@ -484,10 +490,10 @@ pub async fn identities_release_cli_slot(
     app: tauri::AppHandle,
     record_id: String,
 ) -> Result<SlotReleaseResult, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let app_dir = worker
             .path()
             .app_data_dir()
@@ -509,9 +515,7 @@ pub async fn identities_release_cli_slot(
     })
     .await
     .map_err(|_| "槽位释放被中断。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]

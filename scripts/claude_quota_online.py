@@ -173,22 +173,62 @@ def _state_path(app_data: Path) -> Path:
     return app_data / "identity-vault" / "quota_online_state.json"
 
 
-def _load_state(path: Path) -> dict:
+class StoreUnavailable(OSError):
+    """An existing local quota store cannot be used as a write base (corrupt or unreadable)."""
+
+
+def _quarantine_corrupt_file(path: Path) -> str:
+    """Atomically move a corrupt store aside as ``<name>.corrupt.<UTC>``; caller holds writer lock."""
+    if quota is not None and hasattr(quota, "quarantine_corrupt_file"):
+        return quota.quarantine_corrupt_file(path)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    base = f"{path}.corrupt.{stamp}"
+    target = base
+    suffix = 0
+    while os.path.lexists(target):
+        suffix += 1
+        target = f"{base}-{suffix}"
+    os.replace(path, target)
+    return target
+
+
+def _load_versioned_accounts_store(path: Path, label: str, *, for_write: bool = False) -> dict:
+    """Read a version=1 ``{"version": 1, "accounts": {...}}`` JSON store fail-closed.
+
+    Only FileNotFoundError yields an empty document. Any other OSError propagates.
+    On corrupt/truncated JSON or schema mismatch, callers holding the writer lock
+    (``for_write=True``) quarantine the file to ``<name>.corrupt.<UTC>`` and raise
+    StoreUnavailable without writing a replacement on this turn.
+    """
     if not _safe_parent_chain(path):
-        raise OSError("unsafe quota state directory")
+        raise OSError(f"unsafe {label} directory")
     try:
         path.lstat()
     except FileNotFoundError:
         return {"version": 1, "accounts": {}}
     if not _safe_regular_file(path):
-        raise OSError("unsafe quota state file")
+        raise OSError(f"unsafe {label} file")
+    raw = _bounded_read(path)
     try:
-        obj = json.loads(_bounded_read(path).decode("utf-8"))
-        if isinstance(obj, dict) and obj.get("version") == 1 and isinstance(obj.get("accounts"), dict):
-            return obj
-    except (OSError, ValueError):
-        pass
-    return {"version": 1, "accounts": {}}
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        if for_write:
+            _quarantine_corrupt_file(path)
+            raise StoreUnavailable(f"{label} is corrupt; quarantined and write refused") from exc
+        raise StoreUnavailable(f"{label} is corrupt") from exc
+    if not (isinstance(obj, dict) and obj.get("version") == 1 and isinstance(obj.get("accounts"), dict)):
+        if for_write:
+            _quarantine_corrupt_file(path)
+        raise StoreUnavailable(f"{label} has invalid structure")
+    return obj
+
+
+def _load_state(path: Path, *, for_write: bool = False) -> dict:
+    return _load_versioned_accounts_store(path, "quota state", for_write=for_write)
+
+
+def _load_web_metadata(path: Path, *, for_write: bool = False) -> dict:
+    return _load_versioned_accounts_store(path, "web metadata", for_write=for_write)
 
 
 def _safe_parent_chain(path: Path) -> bool:
@@ -233,7 +273,7 @@ def _state_update(app_data: Path, identity: str, mutate):
     if not app_data.is_dir():
         raise FileNotFoundError("application data directory is unavailable")
     with quota.ledger_writer_lock(str(app_data)):
-        state = _load_state(path)
+        state = _load_state(path, for_write=True)
         entry = state["accounts"].get(identity)
         if not isinstance(entry, dict):
             entry = {}
@@ -343,6 +383,85 @@ def _resolve_active_record_id(app_data: Path) -> str | None:
     return None
 
 
+_PROXY_ENV_KEYS_ALL = (
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy",
+)
+_BASELINE_PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+_BASELINE_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
+
+
+def _is_valid_baseline_proxy_authority(raw) -> bool:
+    if not isinstance(raw, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return False
+    trimmed = raw.strip()
+    if not trimmed:
+        return False
+    if "://" in trimmed:
+        scheme, after = trimmed.split("://", 1)
+        if scheme.lower() not in _BASELINE_PROXY_SCHEMES:
+            return False
+    else:
+        after = trimmed
+    after = after.rstrip("/")
+    if not after or any(ch in after for ch in "/?#\\") or "@" in after:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{after}")
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return False
+    return bool(parsed.hostname and port is not None and 1 <= port <= 65535)
+
+
+def _extract_baseline_proxy_from_env(env_map) -> str | None:
+    if not isinstance(env_map, dict):
+        return None
+    for key in _BASELINE_PROXY_KEYS:
+        raw = env_map.get(key)
+        if isinstance(raw, str) and raw.strip() and _is_valid_baseline_proxy_authority(raw):
+            return raw.strip()
+    return None
+
+
+def _read_proxy_baseline_route(app_data: Path) -> tuple[bool, str | None]:
+    """Read SQLite state.proxy_baseline matching store.rs::read_proxy_baseline_http_from_vault.
+
+    Returns (has_valid_baseline, proxy_or_none). (True, None) represents an explicit direct
+    baseline and prevents leaking an active slot override from live ~/.claude settings.
+    """
+    db_path = app_data / "identity-vault" / "identities.sqlite"
+    if not _safe_regular_file(db_path):
+        return False, None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
+        try:
+            row = conn.execute("SELECT value FROM state WHERE key='proxy_baseline'").fetchone()
+        finally:
+            conn.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return False, None
+    if not row or not isinstance(row[0], str) or not row[0].strip():
+        return False, None
+    try:
+        snap = json.loads(row[0])
+    except ValueError:
+        return False, None
+    if not isinstance(snap, dict) or not _is_valid_baseline_proxy_authority(snap.get("applied_proxy")):
+        return False, None
+    proxy = _extract_baseline_proxy_from_env(snap.get("settings_local_env"))
+    if proxy is None:
+        proxy = _extract_baseline_proxy_from_env(snap.get("settings_env"))
+    return True, proxy
+
+
+def _set_unified_proxy_env(fields: dict, proxy: str) -> dict:
+    merged = {k: v for k, v in fields.items() if k not in _PROXY_ENV_KEYS_ALL}
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "GRPC_PROXY"):
+        merged[key] = proxy
+    return merged
+
+
 def _load_smart_relay_slot_proxy(app_data: Path, account_id: str) -> str | None:
     lookup_id = _resolve_active_record_id(app_data) if account_id == "current" else account_id
     if not lookup_id or not ACCOUNT_ID_RE.fullmatch(lookup_id):
@@ -350,17 +469,23 @@ def _load_smart_relay_slot_proxy(app_data: Path, account_id: str) -> str | None:
     relay_path = app_data / "smart_relay_v1.json"
     try:
         relay_path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise RouteUnavailable("unsupported_proxy") from exc
+    if not _safe_regular_file(relay_path):
+        raise RouteUnavailable("unsupported_proxy")
     try:
         doc = json.loads(_bounded_read(relay_path).decode("utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise RouteUnavailable("unsupported_proxy") from exc
     if not isinstance(doc, dict):
+        raise RouteUnavailable("unsupported_proxy")
+    slot_proxies = doc["slotProxies"] if "slotProxies" in doc else doc.get("slot_proxies")
+    if slot_proxies is None:
         return None
-    slot_proxies = doc.get("slotProxies") or doc.get("slot_proxies")
     if not isinstance(slot_proxies, dict):
-        return None
+        raise RouteUnavailable("unsupported_proxy")
     raw = slot_proxies.get(lookup_id)
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
@@ -371,19 +496,17 @@ def _apply_route_fallback(cj: dict, app_data: Path, claude_home: Path, account_i
     fields = cj.get("_online_route")
     if not isinstance(fields, dict):
         return
-    # Match evaluator.rs::resolve_slot_proxy priority: slotProxies[id] -> account settings -> host settings.
+    # Priority: slotProxies[id] -> account settings -> SQLite state.proxy_baseline -> host settings.
     slot_proxy = _load_smart_relay_slot_proxy(app_data, account_id)
     if slot_proxy is not None:
-        merged = {
-            k: v
-            for k, v in fields.items()
-            if k not in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")
-        }
-        merged["HTTPS_PROXY"] = slot_proxy
-        cj["_online_route"] = merged
+        cj["_online_route"] = _set_unified_proxy_env(fields, slot_proxy)
         return
-    if any(k in fields and fields[k] != "" for k in (
-            "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")):
+    if any(k in fields and fields[k] != "" for k in _BASELINE_PROXY_KEYS):
+        return
+    has_baseline, baseline_proxy = _read_proxy_baseline_route(app_data)
+    if has_baseline:
+        if baseline_proxy is not None:
+            cj["_online_route"] = _set_unified_proxy_env(fields, baseline_proxy)
         return
     host_fields = {}
     host_fields.update(proxy_fields(_load_settings(claude_home / ".claude" / "settings.json")))
@@ -391,6 +514,13 @@ def _apply_route_fallback(cj: dict, app_data: Path, claude_home: Path, account_i
     if host_fields:
         merged = dict(fields)
         merged.update(host_fields)
+        selected_host = next(
+            (host_fields[k] for k in ("HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY")
+             if isinstance(host_fields.get(k), str) and host_fields[k] != ""),
+            None,
+        )
+        if selected_host is not None:
+            merged = _set_unified_proxy_env(merged, selected_host)
         cj["_online_route"] = merged
 
 
@@ -486,7 +616,17 @@ def _parse_trace_country(raw: bytes | str) -> str | None:
     return None
 
 
-def _verify_exit_country(route, allowed_countries=DEFAULT_ALLOWED_EXIT_COUNTRIES) -> tuple[bool, str | None]:
+def _parse_country_list(raw) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    return tuple(c.strip().upper() for c in raw.split(",") if c.strip())
+
+
+def _verify_exit_country(
+    route,
+    allowed_countries=DEFAULT_ALLOWED_EXIT_COUNTRIES,
+    denied_countries=(),
+) -> tuple[bool, str | None]:
     """Verify the frozen route's exit country via Cloudflare trace before sending OAuth tokens."""
     if route is None:
         raise RouteUnavailable()
@@ -507,8 +647,21 @@ def _verify_exit_country(route, allowed_countries=DEFAULT_ALLOWED_EXIT_COUNTRIES
     country = _parse_trace_country(raw)
     if not country:
         return False, None
+    denied = {c.strip().upper() for c in denied_countries if isinstance(c, str) and c.strip()}
+    if country in denied:
+        return False, country
     allowed = {c.strip().upper() for c in allowed_countries if isinstance(c, str) and c.strip()}
     return (country in allowed), country
+
+
+def _check_exit_country_policy(route, route_fields: dict) -> tuple[bool, str | None]:
+    allowed_raw = route_fields.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES")
+    allowed = _parse_country_list(allowed_raw) or DEFAULT_ALLOWED_EXIT_COUNTRIES
+    denied_raw = route_fields.get("CLAUDE_LOCAL_DENIED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_DENIED_COUNTRIES")
+    denied = _parse_country_list(denied_raw)
+    if denied:
+        return _verify_exit_country(route, allowed, denied)
+    return _verify_exit_country(route, allowed)
 
 
 def _device_id(cj: dict, identity: str, account_id: str = "current") -> str:
@@ -607,8 +760,14 @@ def parse_ratelimit_headers(headers, account_uuid: str, observed_ms: int):
             return None
         if not math.isfinite(val) or val < 0:
             return None
-        # Unified ratelimit headers report ratio in [0.0, 1.0]; convert to percentage [0.0, 100.0].
-        pct = round(val * 100.0, 4) if val <= 1.0 else val
+        # Unified ratelimit headers report ratio in [0.0, 1.0]; (1.0, 1.5] means
+        # overage ratio and clamps to 100%, while > 1.5 keeps the percentage form.
+        if val <= 1.0:
+            pct = round(val * 100.0, 4)
+        elif val <= 1.5:
+            pct = 100.0
+        else:
+            pct = val
         if pct > 100.0:
             return None
         reset = _reset_seconds(raw_reset)
@@ -930,7 +1089,7 @@ def _complete_entry(entry: dict, lease: str, now_ms: int, status: str, retry_at_
 def _finish_state(app_data: Path, identity: str, lease: str, now_ms: int, status: str, retry_at_ms=None):
     path = _state_path(app_data)
     with quota.ledger_writer_lock(str(app_data)):
-        state = _load_state(path)
+        state = _load_state(path, for_write=True)
         entry = state["accounts"].get(identity)
         if not isinstance(entry, dict):
             return None
@@ -988,18 +1147,10 @@ def _ledger_item(cj, cred, anchor, plan_tier: str | None = None, *,
 
 
 def _persist_plan_tier_metadata(app_data: Path, identity: str, plan_tier: str | None) -> None:
+    """Update plan_tier in quota_web_metadata.json (caller holds ledger_writer_lock)."""
     meta_path = app_data / "identity-vault" / "quota_web_metadata.json"
+    doc = _load_web_metadata(meta_path, for_write=True)
     if plan_tier not in ("Ultra", "Team", "Enterprise"):
-        if not meta_path.exists():
-            return
-        try:
-            if not _safe_regular_file(meta_path):
-                raise OSError("unsafe web metadata file")
-            doc = json.loads(_bounded_read(meta_path).decode("utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("accounts"), dict):
-            return
         prev = doc["accounts"].get(identity)
         if not isinstance(prev, dict) or "plan_tier" not in prev:
             return
@@ -1008,14 +1159,6 @@ def _persist_plan_tier_metadata(app_data: Path, identity: str, plan_tier: str | 
         doc["accounts"][identity] = entry
         _atomic_json(meta_path, doc)
         return
-    try:
-        if meta_path.exists() and not _safe_regular_file(meta_path):
-            raise OSError("unsafe web metadata file")
-        doc = json.loads(_bounded_read(meta_path).decode("utf-8"))
-        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("accounts"), dict):
-            doc = {"version": 1, "accounts": {}}
-    except (OSError, ValueError):
-        doc = {"version": 1, "accounts": {}}
     prev = doc["accounts"].get(identity)
     entry = dict(prev) if isinstance(prev, dict) else {}
     if entry.get("plan_tier") == plan_tier:
@@ -1033,7 +1176,10 @@ def _commit_success(app_data: Path, claude_home: Path, account_id: str,
     """Verify lease, write ledger and finish cooldown under one Python writer lock."""
     path = _state_path(app_data)
     with quota.ledger_writer_lock(str(app_data)):
-        state = _load_state(path)
+        try:
+            state = _load_state(path, for_write=True)
+        except OSError:
+            return "unavailable", None
         entry = state["accounts"].get(identity)
         if (not isinstance(entry, dict) or entry.get("lease") != lease
                 or int(entry.get("lease_until_ms") or 0) <= int(time.time() * 1000)):
@@ -1286,6 +1432,12 @@ def import_browser_snapshot(app_data: Path, claude_home: Path, account_id: str, 
                     or current_account.get("organizationUuid") != snapshot.get("organization_uuid")):
                 return _result("account_mismatch", metadata_updated=False)
 
+            # Validate both stores before writing anything so a corrupt or unreadable
+            # store fails closed (quarantined under this lock) with no partial update.
+            doc = _load_web_metadata(path, for_write=True)
+            state_path = _state_path(app_data)
+            state_doc = _load_state(state_path, for_write=True) if usage_anchor is not None else None
+
             if usage_anchor is not None:
                 eff_browser_plan = browser_plan
                 if eff_browser_plan is None and usage_anchor.get("no_five_hour") is True:
@@ -1298,8 +1450,6 @@ def import_browser_snapshot(app_data: Path, claude_home: Path, account_id: str, 
                 # A browser usage GET is a successful account observation for
                 # the shared manual-query cooldown. Do not steal an in-flight
                 # OAuth lease, and never shorten a still-active 429 retry.
-                state_path = _state_path(app_data)
-                state_doc = _load_state(state_path)
                 state_entry = state_doc["accounts"].get(identity)
                 state_entry = state_entry if isinstance(state_entry, dict) else {}
                 lease_until = state_entry.get("lease_until_ms")
@@ -1326,14 +1476,6 @@ def import_browser_snapshot(app_data: Path, claude_home: Path, account_id: str, 
                 state_doc["accounts"][identity] = state_entry
                 _atomic_json(state_path, state_doc)
 
-            try:
-                if path.exists() and not _safe_regular_file(path):
-                    raise OSError("unsafe web metadata file")
-                doc = json.loads(_bounded_read(path).decode("utf-8"))
-                if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("accounts"), dict):
-                    doc = {"version": 1, "accounts": {}}
-            except (OSError, ValueError):
-                doc = {"version": 1, "accounts": {}}
             previous = doc["accounts"].get(identity, {})
             previous = previous if isinstance(previous, dict) else {}
             entry = dict(previous)
@@ -1390,7 +1532,7 @@ def import_browser_snapshot(app_data: Path, claude_home: Path, account_id: str, 
                 outcome["updated"] = True
                 doc["accounts"][identity] = entry
                 _atomic_json(path, doc)
-    except (OSError, TimeoutError):
+    except (OSError, TimeoutError, sqlite3.Error, RuntimeError):
         return _result("unavailable", metadata_updated=False)
     result = _result("updated" if outcome["updated"] else "cached",
                      metadata_updated=outcome["metadata_updated"],
@@ -1452,9 +1594,7 @@ def run(app_data: Path, claude_home: Path, account_id: str,
         return _result("auth_required")
     route_fields = cj.get("_online_route", {}) if isinstance(cj.get("_online_route"), dict) else {}
     if os.environ.get("CLAUDE_LOCAL_VERIFY_EXIT") == "1" or route_fields.get("CLAUDE_LOCAL_VERIFY_EXIT") == "1":
-        allowed_raw = route_fields.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES")
-        allowed = tuple(c.strip() for c in allowed_raw.split(",") if c.strip()) if isinstance(allowed_raw, str) and allowed_raw.strip() else DEFAULT_ALLOWED_EXIT_COUNTRIES
-        exit_ok, exit_country = _verify_exit_country(route, allowed)
+        exit_ok, exit_country = _check_exit_country_policy(route, route_fields)
         if not exit_ok:
             try:
                 finished = _finish_state(app_data, identity, lease, int(time.time() * 1000), "route_unavailable")
@@ -1556,9 +1696,7 @@ def run_wakeup(app_data: Path, claude_home: Path, account_id: str,
         return _result("auth_required")
     route_fields = cj.get("_online_route", {}) if isinstance(cj.get("_online_route"), dict) else {}
     if os.environ.get("CLAUDE_LOCAL_VERIFY_EXIT") == "1" or route_fields.get("CLAUDE_LOCAL_VERIFY_EXIT") == "1":
-        allowed_raw = route_fields.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES")
-        allowed = tuple(c.strip() for c in allowed_raw.split(",") if c.strip()) if isinstance(allowed_raw, str) and allowed_raw.strip() else DEFAULT_ALLOWED_EXIT_COUNTRIES
-        exit_ok, exit_country = _verify_exit_country(route, allowed)
+        exit_ok, exit_country = _check_exit_country_policy(route, route_fields)
         if not exit_ok:
             try:
                 finished = _finish_state(app_data, identity, lease, int(time.time() * 1000), "route_unavailable")
@@ -1659,9 +1797,10 @@ def run_wakeup(app_data: Path, claude_home: Path, account_id: str,
         return _result("cooldown")
     actual_retry, last_observed = finished
     reason = {"auth_required": "auth_required", "rate_limited": "rate_limited"}.get(status)
+    unknown_effect = stage in ("usage", "commit") or (status == "network_error" and stage == "messages")
     return _result(status, retry_at_ms=actual_retry, last_observed_at_ms=last_observed,
                    route_mode=route[0], stage=stage, reason=reason,
-                   wakeup_effect="outcome_unknown" if status == "network_error" and stage == "messages" else None)
+                   wakeup_effect="outcome_unknown" if unknown_effect else None)
 
 
 def _finish_wakeup_failure(app_data, identity, lease, status, retry, stage, **fields):

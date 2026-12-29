@@ -1022,6 +1022,7 @@ impl WakeupOwner {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     fn prepare_dispatch(
         &self,
         candidate: &Candidate,
@@ -1619,7 +1620,7 @@ pub(crate) fn sync_banned_identity(
                 if guard.writable && !guard.stopped {
                     let before_len = guard.snapshot.targets.len();
                     guard.snapshot.targets.retain(|t| t != qi);
-                    if !guard.active && guard.snapshot.targets.len() != before_len {
+                    if guard.snapshot.targets.len() != before_len {
                         let _ = owner.save_locked(&mut guard);
                     }
                 }

@@ -383,7 +383,8 @@ pub(crate) fn apply_config_with_lock_clear(
         crate::identities::private::protect(&source.path)?;
     }
     let text = if source.path.exists() {
-        fs::read_to_string(&source.path).map_err(|_| "身份配置无法读取。")?
+        crate::cleaner::file_io::read_to_string_retry(&source.path)
+            .map_err(|_| "身份配置无法读取。")?
     } else {
         "{}".into()
     };
@@ -535,36 +536,67 @@ pub(crate) fn filter_non_slot_processes(
         .flat_map(|pids| pids.iter().copied())
         .collect();
     #[cfg(windows)]
-    let ppid_by_pid: std::collections::HashMap<i32, i32> = procs
-        .iter()
-        .filter(|p| p.parent_pid > 1)
-        .map(|p| (p.pid, p.parent_pid))
-        .collect();
-    procs
-        .into_iter()
-        .filter(|proc| {
-            if slot_pids.contains(&proc.pid) {
-                return false;
-            }
-            #[cfg(windows)]
-            {
+    {
+        let slot_created_by_pid: std::collections::HashMap<u32, u64> = procs
+            .iter()
+            .filter(|p| slot_pids.contains(&p.pid) && p.pid > 1)
+            .map(|p| (p.pid as u32, p.created))
+            .collect();
+        // Fallback map for synthetic tests where `ancestors` is not populated by `claude_processes()`.
+        let proc_meta: std::collections::HashMap<i32, (i32, u64)> = procs
+            .iter()
+            .map(|p| (p.pid, (p.parent_pid, p.created)))
+            .collect();
+        procs
+            .into_iter()
+            .filter(|proc| {
+                if slot_pids.contains(&proc.pid) {
+                    return false;
+                }
+                if !proc.ancestors.is_empty() {
+                    let is_slot_descendant = proc.ancestors.iter().any(|(anc_pid, anc_created)| {
+                        slot_created_by_pid
+                            .get(anc_pid)
+                            .is_some_and(|&slot_created| {
+                                slot_created == 0 || *anc_created == 0 || slot_created == *anc_created
+                            })
+                    });
+                    return !is_slot_descendant;
+                }
                 let mut cur = proc.pid;
-                for _ in 0..4 {
-                    let Some(&parent) = ppid_by_pid.get(&cur) else {
+                let mut cur_created = proc.created;
+                let mut visited = std::collections::HashSet::with_capacity(8);
+                visited.insert(cur);
+                for _ in 0..6 {
+                    let Some(&(parent, _)) = proc_meta.get(&cur) else {
                         break;
                     };
+                    if parent <= 1 || !visited.insert(parent) {
+                        break;
+                    }
+                    let Some(&(_, parent_created)) = proc_meta.get(&parent) else {
+                        break;
+                    };
+                    if cur_created > 0 && parent_created > 0 && cur_created < parent_created {
+                        break;
+                    }
                     if slot_pids.contains(&parent) {
                         return false;
                     }
-                    if parent == cur {
-                        break;
-                    }
                     cur = parent;
+                    cur_created = parent_created;
                 }
-            }
-            true
-        })
-        .collect()
+                true
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        procs
+            .into_iter()
+            .filter(|proc| !slot_pids.contains(&proc.pid))
+            .collect()
+    }
 }
 pub(crate) fn ensure_stopped_in(app_data_dir: Option<&Path>) -> Result<(), String> {
     let procs = super::processes()?;
@@ -1607,6 +1639,32 @@ pub(crate) fn maintain_account_caches_report(root: &Path) -> Result<CleanroomRep
                         "connectorOAuthCache",
                     ] {
                         if obj.get(key).is_some_and(&entry_has_foreign_owner) {
+                            obj.remove(key);
+                            modified = true;
+                        }
+                    }
+                    for key in ["autoDefaultNoticeOnAccount", "savedModelSuccessorShown"] {
+                        let remove_key = match obj.get_mut(key) {
+                            Some(serde_json::Value::Object(entries)) => {
+                                let before = entries.len();
+                                entries.retain(|k, v| {
+                                    let key_matches = k == active_acct
+                                        || k.strip_prefix("acct:") == Some(active_acct.as_str())
+                                        || active_org.is_some_and(|org_id| k == org_id);
+                                    key_matches && !entry_has_foreign_owner(v)
+                                });
+                                if entries.len() != before {
+                                    modified = true;
+                                }
+                                entries.is_empty()
+                            }
+                            Some(serde_json::Value::String(s)) => {
+                                s != active_acct && active_org.is_none_or(|org_id| s != org_id)
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if remove_key {
                             obj.remove(key);
                             modified = true;
                         }

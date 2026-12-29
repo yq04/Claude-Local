@@ -519,9 +519,8 @@ fn compute_account_and_meta(
         3
     } else if awaiting_manual_reset {
         if used_7d_val >= 100 { 3 } else { 2 }
-    } else if effective_rem == 0 || rem_7d_val == 0 {
-        2
-    } else if effective_used >= config.spent_threshold_pct {
+    } else if effective_rem == 0 || rem_7d_val == 0 || effective_used >= config.spent_threshold_pct
+    {
         2
     } else if effective_used >= low_threshold && !is_week_low_promoted {
         1
@@ -1012,15 +1011,8 @@ fn evaluate_pool_with_context(
         .iter()
         .map(|(k, v)| (k.clone(), v.iter().map(|s| s.pid).collect()))
         .collect();
-    let slot_pid_set: HashSet<i32> = slot_pids_map
-        .values()
-        .flat_map(|pids| pids.iter().copied())
-        .collect();
-    let default_procs: Vec<ClaudeProcess> = procs
-        .iter()
-        .filter(|p| !slot_pid_set.contains(&p.pid))
-        .cloned()
-        .collect();
+    let default_procs: Vec<ClaudeProcess> =
+        cleaner::identity::filter_non_slot_processes(Some(app_data_dir), procs.to_vec());
     let default_sessions = profile::active_sessions_from_processes(home, &default_procs);
     let running = !default_procs.is_empty();
     let cli_running = default_sessions

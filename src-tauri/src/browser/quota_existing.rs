@@ -125,6 +125,9 @@ fn read_request(
     };
     for line in lines.filter(|line| !line.is_empty()) {
         let (name, value) = line.split_once(':')?;
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
             "host" => {
@@ -149,9 +152,17 @@ fn read_request(
                 }
                 request.content_type = Some(value.to_ascii_lowercase());
             }
-            "access-control-request-method" => request.requested_method = Some(value.into()),
+            "access-control-request-method" => {
+                if request.requested_method.is_some() {
+                    return None;
+                }
+                request.requested_method = Some(value.into());
+            }
             "access-control-request-headers" => {
-                request.requested_headers = Some(value.to_ascii_lowercase())
+                if request.requested_headers.is_some() {
+                    return None;
+                }
+                request.requested_headers = Some(value.to_ascii_lowercase());
             }
             "transfer-encoding" => return None,
             _ => {}
@@ -223,6 +234,13 @@ fn reply(stream: &mut TcpStream, code: &str, body: &[u8], html: bool, cors: bool
     let _ = stream.write_all(body);
 }
 
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    ct.is_some_and(|raw| {
+        let media_type = raw.split(';').next().unwrap_or("").trim();
+        media_type == "application/json"
+    })
+}
+
 fn receive_with<T>(
     listener: TcpListener,
     token: &str,
@@ -273,7 +291,7 @@ fn receive_with<T>(
                         if request.origin.as_deref() != Some(loopback_origin.as_str()) {
                             reply(&mut stream, "403 Forbidden", b"{}", false, false);
                         } else if request.method != "POST"
-                            || request.content_type.as_deref() != Some("application/json")
+                            || !is_json_content_type(request.content_type.as_deref())
                         {
                             reply(&mut stream, "400 Bad Request", b"{}", false, false);
                         } else {
@@ -301,7 +319,7 @@ fn receive_with<T>(
                     {
                         reply(&mut stream, "204 No Content", b"", false, true);
                     } else if request.method != "POST"
-                        || request.content_type.as_deref() != Some("application/json")
+                        || !is_json_content_type(request.content_type.as_deref())
                     {
                         reply(&mut stream, "400 Bad Request", b"{}", false, true);
                     } else {
@@ -574,7 +592,10 @@ pub(crate) fn query_existing_profile(
         }
         let mut child = command.spawn().map_err(|_| "quotaOnline.unavailable")?;
         if needs_reopen {
-            super::launch::wait_scope_launch_ready(&profile, &mut child)?;
+            if let Err(err) = super::launch::wait_scope_launch_ready(&profile, &mut child) {
+                super::launch::cleanup_unverified_pending(&browser, &scope, &slot, child, true);
+                return Err(err);
+            }
             browser.record_launched_config(&scope, &slot, &desired);
         }
         super::kill_switch::on_managed_browser_spawned(app, &slot, true);
@@ -845,5 +866,33 @@ mod tests {
         sender.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "must fast-fail without waiting for deadline");
         assert_eq!(result.unwrap_err(), "quotaOnline.invalidResponse");
+    }
+
+    #[test]
+    fn phase0_http_parser_rejects_whitespace_header_names_and_accepts_json_charset() {
+        fn parse(raw: &str) -> Option<Request> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let bytes = raw.replace("{port}", &port.to_string()).into_bytes();
+            let writer = std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.write_all(&bytes).unwrap();
+            });
+            let (mut stream, _) = listener.accept().unwrap();
+            let result = read_request(
+                &mut stream,
+                port,
+                Instant::now() + Duration::from_secs(2),
+                &|| false,
+            );
+            writer.join().unwrap();
+            result
+        }
+        assert!(parse("POST /a/quota-sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length : 2\r\n\r\n{}").is_none());
+        assert!(parse("OPTIONS /a/quota-sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Method: GET\r\n\r\n").is_none());
+        assert!(is_json_content_type(Some("application/json")));
+        assert!(is_json_content_type(Some("application/json; charset=utf-8")));
+        assert!(!is_json_content_type(Some("application/jsonx")));
+        assert!(!is_json_content_type(Some("text/plain")));
     }
 }

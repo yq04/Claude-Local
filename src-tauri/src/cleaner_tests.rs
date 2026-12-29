@@ -973,3 +973,66 @@ fn sanitize_desktop_residue_handles_multibyte_utf8_account_uuid_without_panickin
     let res = crate::cleaner::identity::sanitize_desktop_residue_for_switch(&fx.0);
     assert!(res.is_ok(), "unexpected error on multibyte UTF-8 UUID: {res:?}");
 }
+
+#[test]
+fn cleaner_raii_guards_release_on_drop_and_panic_without_leaking_locks() {
+    use std::sync::Arc;
+
+    let cleaner = Arc::new(Cleaner::default());
+    {
+        let _w = cleaner.acquire_write().unwrap();
+        assert!(cleaner.is_busy());
+        assert!(cleaner.acquire_write().is_err());
+        assert_eq!(cleaner.acquire_quota().err().as_deref(), Some("quotaOnline.busy"));
+    }
+    assert!(!cleaner.is_busy(), "CleanerWriteGuard must release WRITER_BIT on drop");
+
+    // Unwinding panic inside write guard must release cleanly (no permanent deadlock).
+    let c_panic = cleaner.clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _w = c_panic.acquire_write().unwrap();
+        panic!("simulated task panic");
+    }));
+    assert!(res.is_err());
+    assert!(!cleaner.is_busy(), "CleanerWriteGuard must release WRITER_BIT on unwind");
+
+    // Multiple quota guards drop independently without underflow or clearing WRITER_BIT.
+    let q1 = cleaner.acquire_quota().unwrap();
+    let q2 = cleaner.acquire_quota().unwrap();
+    assert!(cleaner.acquire_write().is_err());
+    drop(q1);
+    assert!(cleaner.is_busy());
+    assert!(cleaner.acquire_write().is_err());
+    drop(q2);
+    assert!(!cleaner.is_busy());
+    let _w2 = cleaner.acquire_write().unwrap();
+}
+
+#[test]
+fn maintain_account_caches_prunes_auto_default_notice_and_saved_model_successor_when_active() {
+    let fx = Fixture::new();
+    let payload = serde_json::json!({
+        "userID": "device-user",
+        "oauthAccount": {
+            "accountUuid": "acct-active",
+            "organizationUuid": "org-active"
+        },
+        "autoDefaultNoticeOnAccount": {
+            "acct-active": true,
+            "acct-foreign": true
+        },
+        "savedModelSuccessorShown": true
+    });
+    fx.file(".claude.json", &payload.to_string());
+    crate::cleaner::identity::maintain_account_caches(&fx.0).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fx.0.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        after["autoDefaultNoticeOnAccount"],
+        serde_json::json!({ "acct-active": true })
+    );
+    assert!(
+        after.get("savedModelSuccessorShown").is_none(),
+        "non-scoped boolean savedModelSuccessorShown must be pruned on active account"
+    );
+}

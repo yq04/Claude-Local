@@ -11,6 +11,7 @@ import {canSyncNativeSmartRelay} from './smart-relay-model';
 
 const FOCUSED_POLL_MS = 3000;
 const UNFOCUSED_POLL_MS = 15000;
+const WAKE_COALESCE_MS = 150;
 
 export function useBrowserRuntime(selectedSlot: string | null | undefined, enabled = true) {
   const [sample, setSample] = useState<BrowserRuntime | null>(null);
@@ -22,15 +23,18 @@ export function useBrowserRuntime(selectedSlot: string | null | undefined, enabl
   useEffect(() => {
     let live = true;
     let timer: number | undefined;
+    let wakeTimer: number | undefined;
     generation.current++;
     setSample(null);
     const visible = () => live && enabled && !!selectedSlot && !document.hidden && document.visibilityState !== 'hidden';
     const clearTimer = () => { window.clearTimeout(timer); timer = undefined; };
+    const clearWakeTimer = () => { window.clearTimeout(wakeTimer); wakeTimer = undefined; };
     // Only the real desktop shell slows down when unfocused; fixtures and previews keep the fast cadence.
     const pollDelay = () => (canSyncNativeSmartRelay() && !document.hasFocus() ? UNFOCUSED_POLL_MS : FOCUSED_POLL_MS);
     const schedule = () => { clearTimer(); if (visible()) timer = window.setTimeout(poll, pollDelay()); };
     async function poll() {
       clearTimer();
+      clearWakeTimer();
       if (!visible()) return;
       if (inFlight.current) { queued.current = true; return; }
       inFlight.current = true;
@@ -52,27 +56,34 @@ export function useBrowserRuntime(selectedSlot: string | null | undefined, enabl
         if (visible() && version === generation.current) setSample(prev => (prev === null ? prev : null));
       } finally {
         inFlight.current = false;
-        if (queued.current) { queued.current = false; refreshRef.current(); }
+        if (live && queued.current) { queued.current = false; refreshRef.current(); }
         else if (live) schedule();
       }
     }
     const trigger = () => { if (visible()) void poll(); };
+    // Coalesce back-to-back visibilitychange + focus events into a single refresh without wiping valid samples on hide.
+    const scheduleWake = () => {
+      if (!visible()) return;
+      clearTimer();
+      clearWakeTimer();
+      wakeTimer = window.setTimeout(trigger, WAKE_COALESCE_MS);
+    };
     const visibility = () => {
       clearTimer();
-      generation.current++;
-      setSample(null);
-      if (visible()) trigger();
+      clearWakeTimer();
+      if (visible()) scheduleWake();
     };
     refreshRef.current = trigger;
-    window.addEventListener('focus', trigger);
+    window.addEventListener('focus', scheduleWake);
     document.addEventListener('visibilitychange', visibility);
     trigger();
     return () => {
       live = false;
       generation.current++;
       clearTimer();
+      clearWakeTimer();
       refreshRef.current = () => {};
-      window.removeEventListener('focus', trigger);
+      window.removeEventListener('focus', scheduleWake);
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [selectedSlot, enabled]);

@@ -23,11 +23,11 @@ const templates=Object.keys(catalogs.zh).filter(key=>/\{\w+\}/.test(key)).map(ke
 export function translate(key:string,values:Values={},language:Locale=locale):string {
   if(!key)return key;
   const entry=Object.prototype.hasOwnProperty.call(catalogs[language],key)?catalogs[language][key]:undefined;
-  if(entry!==undefined)return entry.replace(/\{(\w+)\}/g,(slot,name)=>values[name]===undefined?slot:String(typeof values[name]==='string'?translate(values[name] as string,{},language):values[name]));
+  if(entry!==undefined)return entry.replace(/\{(\w+)\}/g,(slot,name)=>values[name]===undefined?slot:String(values[name]));
   if(language==='en'){
     for(const template of templates){
       const match=key.match(template.pattern);
-      if(match)return translate(template.key,Object.fromEntries(template.slots.map((slot,i)=>[slot,match[i+1]])),language);
+      if(match)return translate(template.key,Object.fromEntries(template.slots.map((slot,i)=>[slot,translate(match[i+1],{},language)])),language);
     }
     if(key.startsWith('Error: '))return 'Error: '+translate(key.slice(7),{},language);
     if(key.includes('；'))return key.split('；').map(part=>translate(part,{},language)).join('; ');

@@ -151,6 +151,11 @@ export function SmartRelayModal({
   const [activeCliApplyFeedback, setActiveCliApplyFeedback] = useState<{text: string; isError?: boolean} | null>(null);
   const [latestHandoff, setLatestHandoff] = useState<HandoffSummary | null>(null);
   const focusedSlotProxyIdRef = useRef<string | null>(null);
+  const latestSlotProxiesRef = useRef<Record<string, string>>(smartRelay.slotProxies);
+  latestSlotProxiesRef.current = smartRelay.slotProxies;
+  const slotProxyDraftsRef = useRef<Record<string, string>>(slotProxyDrafts);
+  slotProxyDraftsRef.current = slotProxyDrafts;
+  const handoffSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const tRef = useRef(t);
   tRef.current = t;
@@ -163,6 +168,7 @@ export function SmartRelayModal({
   }, []);
 
   useEffect(() => {
+    const seq = ++handoffSeqRef.current;
     if (!open) {
       focusedSlotProxyIdRef.current = null;
       return;
@@ -174,17 +180,22 @@ export function SmartRelayModal({
     setLatestHandoff(null);
     setSlotProxyErrors({});
     setSlotProxyDrafts({...smartRelay.slotProxies});
+    slotProxyDraftsRef.current = {...smartRelay.slotProxies};
+    latestSlotProxiesRef.current = {...smartRelay.slotProxies};
     setExpandedProxyIds({});
     void syncNativeSmartRelayConfigIfLive();
     if (canSyncNativeSmartRelay()) {
       void invoke<HandoffSummary | null>('identities_latest_handoff')
         .then(res => {
-          if (mountedRef.current && res && typeof res === 'object') {
+          if (mountedRef.current && handoffSeqRef.current === seq && res && typeof res === 'object') {
             setLatestHandoff(res);
           }
         })
         .catch(() => {});
     }
+    return () => {
+      handoffSeqRef.current += 1;
+    };
   }, [open]);
 
   useEffect(() => {
@@ -226,25 +237,27 @@ export function SmartRelayModal({
       delete next[accountId];
       return next;
     });
+    slotProxyDraftsRef.current = {...slotProxyDraftsRef.current, [accountId]: res.normalized};
     setSlotProxyDrafts(prev => ({...prev, [accountId]: res.normalized}));
-    const existing = smartRelay.slotProxies[accountId] ?? '';
+    const existing = latestSlotProxiesRef.current[accountId] ?? '';
     if (existing === res.normalized) return;
     if (active?.id === accountId) {
       setActiveCliApplyFeedback(null);
     }
-    const nextSlotProxies = {...smartRelay.slotProxies};
+    const nextSlotProxies = {...latestSlotProxiesRef.current};
     if (res.normalized) {
       nextSlotProxies[accountId] = res.normalized;
     } else {
       delete nextSlotProxies[accountId];
     }
+    latestSlotProxiesRef.current = nextSlotProxies;
     updateSmartRelayConfig({slotProxies: nextSlotProxies});
   }
 
   function flushPendingSlotProxies(): void {
     let changed = false;
-    const nextSlotProxies = {...smartRelay.slotProxies};
-    for (const [accountId, draft] of Object.entries(slotProxyDrafts)) {
+    const nextSlotProxies = {...latestSlotProxiesRef.current};
+    for (const [accountId, draft] of Object.entries(slotProxyDraftsRef.current)) {
       if (!accountId || accountId === 'current') continue;
       const res = validateSlotHttpProxy(draft);
       if (!res.ok) continue;
@@ -258,6 +271,7 @@ export function SmartRelayModal({
       }
     }
     if (changed) {
+      latestSlotProxiesRef.current = nextSlotProxies;
       updateSmartRelayConfig({slotProxies: nextSlotProxies});
     }
   }
@@ -305,8 +319,10 @@ export function SmartRelayModal({
       for (const item of browserLockCandidates) {
         next[item.id] = item.httpProxy;
       }
+      slotProxyDraftsRef.current = next;
       return next;
     });
+    latestSlotProxiesRef.current = nextSlotProxies;
     updateSmartRelayConfig({slotProxies: nextSlotProxies});
   }
 
@@ -457,6 +473,8 @@ export function SmartRelayModal({
             size="small"
             onClick={() => {
               resetSmartRelayConfig();
+              latestSlotProxiesRef.current = {};
+              slotProxyDraftsRef.current = {};
               setSlotProxyDrafts({});
               setSlotProxyErrors({});
             }}
@@ -707,10 +725,13 @@ export function SmartRelayModal({
                     ? formatCompactProxyEndpoint(savedSlotProxy)
                     : '';
                   const inheritedPort = inheritedCliHttp.match(/:(\d+)$/)?.[1] ?? '7899';
+                  const maskedProxyText = t('identities.ban.proxyMasked');
                   const proxyPillLabel = savedSlotProxy
-                    ? t('relay.proxyCustomPill', {endpoint: customEndpointShort})
+                    ? t('relay.proxyCustomPill', {endpoint: privacyMask ? maskedProxyText : customEndpointShort})
                     : inheritedCliHttp
-                      ? t('relay.proxyInheritedPill', {port: inheritedPort})
+                      ? privacyMask
+                        ? maskedProxyText
+                        : t('relay.proxyInheritedPill', {port: inheritedPort})
                       : cliDefaultProxy === null
                         ? t('relay.proxyDirectPill')
                         : t('relay.proxyDefaultPill');
@@ -846,9 +867,11 @@ export function SmartRelayModal({
                             title={
                               isUnsavedCurrent
                                 ? t('relay.proxyUnsavedCurrentHint')
-                                : hasBrowserProxyMismatch && slotBrowserProxy
-                                  ? `${t('relay.slotProxyLabel')}: ${effectiveCliProxy || t('relay.browserSlotDirect')} · ${t('relay.browserSlotMismatchHint', {browserProxy: slotBrowserProxy.proxy || t('relay.browserSlotDirect')})}`
-                                  : `${t('relay.slotProxyLabel')}: ${savedSlotProxy || proxyPlaceholder}`
+                                : privacyMask
+                                  ? `${t('relay.slotProxyLabel')}: ${maskedProxyText}`
+                                  : hasBrowserProxyMismatch && slotBrowserProxy
+                                    ? `${t('relay.slotProxyLabel')}: ${effectiveCliProxy || t('relay.browserSlotDirect')} · ${t('relay.browserSlotMismatchHint', {browserProxy: slotBrowserProxy.proxy || t('relay.browserSlotDirect')})}`
+                                    : `${t('relay.slotProxyLabel')}: ${savedSlotProxy || proxyPlaceholder}`
                             }
                             onClick={() => {
                               if (isUnsavedCurrent) return;
@@ -972,6 +995,7 @@ export function SmartRelayModal({
                             aria-invalid={slotProxyError ? true : undefined}
                             onChange={e => {
                               const val = e.target.value;
+                              slotProxyDraftsRef.current = {...slotProxyDraftsRef.current, [acc.id]: val};
                               setSlotProxyDrafts(prev => ({...prev, [acc.id]: val}));
                               if (acc.isCurrent) {
                                 setActiveCliApplyFeedback(null);
@@ -984,9 +1008,10 @@ export function SmartRelayModal({
                                   delete next[acc.id];
                                   return next;
                                 });
-                                if (!res.normalized && smartRelay.slotProxies[acc.id]) {
-                                  const nextSlotProxies = {...smartRelay.slotProxies};
+                                if (!res.normalized && latestSlotProxiesRef.current[acc.id]) {
+                                  const nextSlotProxies = {...latestSlotProxiesRef.current};
                                   delete nextSlotProxies[acc.id];
+                                  latestSlotProxiesRef.current = nextSlotProxies;
                                   updateSmartRelayConfig({slotProxies: nextSlotProxies});
                                 }
                               } else if (/^socks/i.test(val.trim()) || /[\u0000-\u001f\u007f]/.test(val)) {
@@ -1033,7 +1058,9 @@ export function SmartRelayModal({
                             <div className="identity-relay-browser-slot-row" data-relay-apply-active-cli-row={acc.id}>
                               <span className="identity-relay-browser-slot-label">
                                 {t('relay.applyActiveCliLabel', {
-                                  proxy: current?.proxy || t('relay.browserSlotDirect'),
+                                  proxy: current?.proxy
+                                    ? (privacyMask ? maskedProxyText : current.proxy)
+                                    : t('relay.browserSlotDirect'),
                                 })}
                               </span>
                               {liveCurrentCliDraftDiffers && (
@@ -1054,7 +1081,9 @@ export function SmartRelayModal({
                                     ? t('relay.applyActiveCliApplyingBtn')
                                     : draftEffectiveCliProxy
                                       ? t('relay.applyActiveCliBtn', {
-                                          endpoint: formatCompactProxyEndpoint(draftEffectiveCliProxy) || draftEffectiveCliProxy,
+                                          endpoint: privacyMask
+                                            ? maskedProxyText
+                                            : (formatCompactProxyEndpoint(draftEffectiveCliProxy) || draftEffectiveCliProxy),
                                         })
                                       : t('relay.applyActiveCliRestoreBtn')}
                                 </button>
@@ -1082,7 +1111,9 @@ export function SmartRelayModal({
                             <div className="identity-relay-browser-slot-row" data-relay-browser-slot={acc.id}>
                               <span className="identity-relay-browser-slot-label">
                                 {t('relay.browserSlotLabel', {
-                                  proxy: slotBrowserProxy.proxy || t('relay.browserSlotDirect'),
+                                  proxy: slotBrowserProxy.proxy
+                                    ? (privacyMask ? maskedProxyText : slotBrowserProxy.proxy)
+                                    : t('relay.browserSlotDirect'),
                                 })}
                               </span>
                               {hasDraftBrowserProxyMismatch && browserHttpProxy && (
@@ -1093,7 +1124,7 @@ export function SmartRelayModal({
                                   onClick={() => adoptBrowserSlotProxy(acc.id, browserHttpProxy)}
                                 >
                                   {t('relay.browserSlotAdoptBtn', {
-                                    endpoint: browserEndpointShort || browserHttpProxy,
+                                    endpoint: privacyMask ? maskedProxyText : (browserEndpointShort || browserHttpProxy),
                                   })}
                                 </button>
                               )}
@@ -1121,7 +1152,9 @@ export function SmartRelayModal({
                                   {syncingBrowserProxyIds[acc.id]
                                     ? t('relay.browserSlotSyncingBtn')
                                     : explicitCliEndpointShort
-                                      ? t('relay.browserSlotSyncWithPortBtn', {endpoint: explicitCliEndpointShort})
+                                      ? t('relay.browserSlotSyncWithPortBtn', {
+                                          endpoint: privacyMask ? maskedProxyText : explicitCliEndpointShort,
+                                        })
                                       : t('relay.browserSlotSyncBtn')}
                                 </button>
                               )}

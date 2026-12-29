@@ -250,24 +250,25 @@ fn state_for(app: &tauri::AppHandle, include_sessions: bool) -> Result<State, St
         .unwrap_or(false);
     if !repair_signature.is_empty() && !already_attempted {
         let cleaner = app.state::<crate::cleaner::Cleaner>();
-        if cleaner.enter().is_ok() {
-            let _orch_lock = vault_path
-                .parent()
-                .and_then(|app_dir| orchestrator::acquire_orchestrate_lock(app_dir).ok());
-            let _ = store::Store::open(&vault_path, &root_path);
-            drop(_orch_lock);
-            cleaner.leave();
-            if let Ok(mut last) = REPAIR_ATTEMPTED.lock() {
-                *last = Some(repair_signature);
+        if let Ok(_write_guard) = cleaner.acquire_write() {
+            if let Some(app_dir) = vault_path.parent() {
+                if let Ok(_orch_lock) = orchestrator::acquire_orchestrate_lock(app_dir) {
+                    let _ = store::Store::open(&vault_path, &root_path);
+                    drop(_orch_lock);
+                    drop(_write_guard);
+                    if let Ok(mut last) = REPAIR_ATTEMPTED.lock() {
+                        *last = Some(repair_signature);
+                    }
+                    let _ = db.prune_orphan_summaries();
+                    if let Ok(updated) = db.records() {
+                        records = updated.into_iter().filter(|r| !r.empty).collect();
+                    }
+                    if let Ok(updated) = db.summaries() {
+                        summaries = updated;
+                    }
+                }
             }
-            let _ = db.prune_orphan_summaries();
-            if let Ok(updated) = db.records() {
-                records = updated.into_iter().filter(|r| !r.empty).collect();
-            }
-            if let Ok(updated) = db.summaries() {
-                summaries = updated;
-            }
-        }
+        };
     }
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -360,12 +361,16 @@ fn state_for(app: &tauri::AppHandle, include_sessions: bool) -> Result<State, St
         );
     }
     // Read commands opportunistically repair an interrupted promotion cleanup.
-    // Command-owned gates already run their own cleanup; never reverse lock order.
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    if cleaner.enter().is_ok() {
-        let cleanup = warming::cleanup_promoted(&vault_path, &mut db);
-        cleaner.leave();
-        cleanup?;
+    // Command-owned gates already run their own cleanup; never reverse lock order or run unlocked.
+    {
+        let cleaner = app.state::<crate::cleaner::Cleaner>();
+        if let Ok(_write_guard) = cleaner.acquire_write() {
+            if let Some(app_dir) = vault_path.parent() {
+                if let Ok(_orch_lock) = orchestrator::acquire_orchestrate_lock(app_dir) {
+                    warming::cleanup_promoted(&vault_path, &mut db)?;
+                }
+            }
+        };
     }
     let slot_browser_proxies = vault_path
         .parent()
@@ -425,10 +430,10 @@ pub async fn identities_stop(
 ) -> Result<(), String> {
     // Channel 本身不实现 Deserialize；官方可反序列化 ID 在当前 WebView 上绑定后可兼容无通道旧调用。
     let on_progress = on_progress.map(|id| id.channel_on(webview));
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(on_progress);
         reporter.log("stop", "running", "正在结束已识别的 Claude 进程。", 0, None);
         let app_dir = worker.path().app_data_dir().ok();
@@ -442,9 +447,7 @@ pub async fn identities_stop(
     .await
     .map_err(|_| "结束进程被中断，请刷新。".to_string())
     .and_then(|r| r)
-    .map(|_| ());
-    cleaner.leave();
-    result
+    .map(|_| ())
 }
 #[tauri::command]
 pub async fn identities_save(
@@ -454,22 +457,25 @@ pub async fn identities_save(
     on_progress: Channel<Progress>,
 ) -> Result<State, String> {
     let current_name = name(&current_name)?;
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         let result = (|| {
             let app_dir = worker
                 .path()
                 .app_data_dir()
                 .map_err(|_| "身份保险库无法定位。".to_string())?;
-            let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
-            let root = crate::cleaner::identity::root()?;
-            crate::cleaner::wait_claude_workspace_handles_released(&root, 600);
-            let mut store = store::Store::open(&app_dir.join("identity-vault"), &root)?;
-            store.save_current(&current_name, &policy, &reporter)?;
+            {
+                let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+                let root = crate::cleaner::identity::root()?;
+                crate::cleaner::wait_claude_workspace_handles_released(&root, 600);
+                let mut store = store::Store::open(&app_dir.join("identity-vault"), &root)?;
+                store.save_current(&current_name, &policy, &reporter)?;
+            }
+            // Release .orchestrate.lock BEFORE taking Browser::gate to avoid lock-order inversion.
             crate::browser::sync_current_launch_args(&worker);
             state(&worker)
         })();
@@ -480,9 +486,7 @@ pub async fn identities_save(
     })
     .await
     .map_err(|_| "身份备份中断，请重试。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 #[tauri::command]
 pub async fn identities_switch(
@@ -502,11 +506,11 @@ pub async fn identities_switch(
     if target_id != "empty" && !valid_id(&target_id) {
         return Err("身份编号无效。".into());
     }
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         let result = crate::browser::switch_identity(&worker, &reporter, || {
             let app_dir = worker
@@ -534,9 +538,7 @@ pub async fn identities_switch(
     })
     .await
     .map_err(|_| "身份切换中断；请使用恢复操作。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 #[tauri::command]
 pub async fn identities_rename(
@@ -548,23 +550,28 @@ pub async fn identities_rename(
         return Err("身份编号无效。".into());
     }
     let value = name(&value)?;
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let db = database::Database::open(&vault(&worker)?)?;
-        if db.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
+        let app_dir = worker
+            .path()
+            .app_data_dir()
+            .map_err(|_| "身份保险库无法定位。".to_string())?;
+        {
+            let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+            let db = database::Database::open(&app_dir.join("identity-vault"))?;
+            if db.get("recovery")?.is_some() {
+                return Err("请先恢复未完成的身份切换。".into());
+            }
+            db.rename(&id, &value)?;
         }
-        db.rename(&id, &value)?;
         state(&worker)
     })
     .await
     .map_err(|_| "身份名称保存被中断。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]
@@ -578,11 +585,11 @@ pub async fn identities_delete(
     if id != "current" && !valid_id(&id) {
         return Err("身份编号无效。".into());
     }
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         let action = || {
             let app_dir = worker
@@ -616,9 +623,7 @@ pub async fn identities_delete(
     })
     .await
     .map_err(|_| "直接删除中断；请刷新检查剩余数据。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]
@@ -627,25 +632,29 @@ pub async fn identities_browser(
     enabled: bool,
     use_existing: bool,
 ) -> Result<State, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(None);
         crate::browser::configure_identity(&worker, &reporter, || {
-            let mut db = database::Database::open(&vault(&worker)?)?;
+            let app_dir = worker
+                .path()
+                .app_data_dir()
+                .map_err(|_| "身份保险库无法定位。".to_string())?;
+            let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+            let vault_path = app_dir.join("identity-vault");
+            let mut db = database::Database::open(&vault_path)?;
             let current =
-                catalog::current_id(&vault(&worker)?, &crate::cleaner::identity::root()?, &db)?;
+                catalog::current_id(&vault_path, &crate::cleaner::identity::root()?, &db)?;
             db.configure_browser(enabled, use_existing, current.as_deref())
         })?;
         state(&worker)
     })
     .await
     .map_err(|_| "浏览器联动设置被中断，请刷新。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]
@@ -656,42 +665,40 @@ pub async fn identities_sync_browser_proxy(
     if !valid_id(&id) {
         return Err("身份编号无效。".into());
     }
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         crate::browser::sync_identity_browser_proxy(&worker, &id)?;
         state(&worker)
     })
     .await
     .map_err(|_| "浏览器代理同步被中断，请刷新。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]
 pub async fn identities_apply_active_slot_proxy(app: tauri::AppHandle) -> Result<State, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let app_dir = worker
             .path()
             .app_data_dir()
             .map_err(|_| "身份保险库无法定位。".to_string())?;
-        let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
-        let root = crate::cleaner::identity::root()?;
-        let mut store = store::Store::open(&app_dir.join("identity-vault"), &root)?;
-        store.apply_active_slot_proxy()?;
+        {
+            let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
+            let root = crate::cleaner::identity::root()?;
+            let mut store = store::Store::open(&app_dir.join("identity-vault"), &root)?;
+            store.apply_active_slot_proxy()?;
+        }
         state(&worker)
     })
     .await
     .map_err(|_| "代理生效到 CLI 被中断，请刷新。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[tauri::command]
@@ -705,11 +712,11 @@ pub async fn identities_set_banned(
     if !valid_id(&id) {
         return Err("身份编号无效。".into());
     }
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    cleaner.begin_identity_change();
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let app_dir = worker
             .path()
             .app_data_dir()
@@ -738,7 +745,5 @@ pub async fn identities_set_banned(
     })
     .await
     .map_err(|_| "封禁状态保存被中断，请刷新。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }

@@ -49,6 +49,7 @@ export interface WarmingProbeCheckResult {
   registered_country?: string | null;
   registered_timezone?: string | null;
   current_country?: string | null;
+  current_ip?: string | null;
   current_timezone?: string | null;
   message?: string | null;
   state?: unknown;

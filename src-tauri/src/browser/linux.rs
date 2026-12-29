@@ -80,12 +80,15 @@ fn start_linux_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<(), 
     let engine = prepare_engine(app)?;
     let root = root(app)?;
     let settings = workspaces::ensure(&root)?;
+    let slot = workspaces::database(&root)?.browser_slot()?;
     let profile = settings.join("profile");
     profile::check_path(&root, &profile)?;
     let config = config::load(&settings)?;
     let machine = config::machine()?;
     config.validate(&machine)?;
     let running = profile::running(&profile)?;
+    kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
+    config::preflight_browser_launch_policy(&config, &machine, !running)?;
     if !running {
         profile::preferences(&profile, &config, &machine)?;
     }
@@ -111,6 +114,7 @@ fn start_linux_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<(), 
             "Could not launch Linux Chromium. Check engine permissions and runtime libraries."
                 .to_string()
         })?;
+    kill_switch::on_managed_browser_spawned(app, &slot, true);
     std::thread::spawn(move || {
         let _ = child.wait();
     });

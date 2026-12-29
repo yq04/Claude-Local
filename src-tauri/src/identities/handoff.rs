@@ -1,5 +1,5 @@
 // [INPUT]: Optional relay workspace/session scope; 只读 ~/.claude/{projects,todos,tasks,teams,plans,jobs}、Store 切换上下文与 <app_data_dir>/handoff/ 持久化目录。
-// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft、自适应 256KiB->4MiB 尾部有界窗口防超长单行截断、提取首条目标/最新用户指令/多步前序进展/至多 1200 字符最终进度摘要与最多 20 项改动文件并过滤 v2.1.358 闩锁元记录、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
+// [OUTPUT]: Scoped immutable relay bundles with a latest GUI index; 零配置扰动防封交接检查点（捕获只读 HandoffDraft、自适应 256KiB->4MiB 尾部有界窗口防超长单行截断、提取首条目标/最新用户指令/多步前序进展/至多 1200 字符最终进度摘要与最多 20 项改动文件并过滤 v2.1.358 闩锁元记录、硬防封脱敏防火墙剥离账号/组织/邮箱/UUID/路径/ai.local.claude-local/内部接力标签/凭据/思考签名、结构化/有界横幅 429 识别免正文与非 429 断流错误误报、区分未恢复非 429 API 异常与限流中断、可选 handoffReason 触发归因、原子提交完全中性的本地工作断点 latest-handoff.md［含防写入项目记忆声明与相对 subagent-outputs 路径，Task Items 段先于 Recent Sessions 以抵御内联摘要尾部截断；子代理同 stem 取 .meta.json/.jsonl 最新 mtime 判 TTL；改动文件含 file_path/notebook_path/path］、自包含去敏 copy_prompt、latest-handoff.json 与 subagent-outputs/sub-XX.md）、identities_latest_handoff 与 identities_dismiss_handoff 命令。
 // [POS]: 身份切换后的跨账号断点续接与防封隔离防火墙；绝不写入 ~/.claude/settings.json 或 ~/.claude/projects/*.jsonl。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{codec, private, profile};
@@ -7,7 +7,7 @@ use crate::cleaner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -1495,6 +1495,7 @@ fn inspect_jsonl_lines(
                     if item.get("type").and_then(Value::as_str) == Some("tool_use") {
                         if let Some(fp) = item
                             .pointer("/input/file_path")
+                            .or_else(|| item.pointer("/input/notebook_path"))
                             .or_else(|| item.pointer("/input/path"))
                             .and_then(Value::as_str)
                         {
@@ -1913,8 +1914,9 @@ pub(crate) fn capture_handoff_draft(
         let Ok(sub_entries) = fs::read_dir(&subagents_dir) else {
             continue;
         };
-        let mut sub_stems: HashSet<String> = HashSet::new();
-        let mut sub_candidates: Vec<(u64, String)> = Vec::new();
+        // One stem may own both `<stem>.meta.json` and `<stem>.jsonl`; `read_dir` order is
+        // arbitrary, so the newest of the two mtimes decides TTL and ordering.
+        let mut sub_stems: HashMap<String, u64> = HashMap::new();
         for entry in sub_entries.flatten() {
             let p = entry.path();
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -1926,16 +1928,17 @@ pub(crate) fn capture_handoff_draft(
             let Some(sub_stem) = candidate_stem else {
                 continue;
             };
-            if !sub_stems.insert(sub_stem.to_string()) {
-                continue;
-            }
             let mtime = safe_regular_file(&p, None)
                 .map(|m| file_mtime_sec(&m))
                 .unwrap_or(0);
-            if now_sec.saturating_sub(mtime) <= HANDOFF_TTL_SEC {
-                sub_candidates.push((mtime, sub_stem.to_string()));
-            }
+            let slot = sub_stems.entry(sub_stem.to_string()).or_insert(0);
+            *slot = (*slot).max(mtime);
         }
+        let mut sub_candidates: Vec<(u64, String)> = sub_stems
+            .into_iter()
+            .filter(|(_, mtime)| now_sec.saturating_sub(*mtime) <= HANDOFF_TTL_SEC)
+            .map(|(stem, mtime)| (mtime, stem))
+            .collect();
         sub_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         for (_sub_mtime, sub_stem) in sub_candidates {
@@ -2207,28 +2210,8 @@ pub(crate) fn commit_handoff_draft(
     md.push_str("- For `incomplete` items, start a fresh independent subagent from scratch.\n");
     md.push_str("- Treat this checkpoint as temporary local working notes only; do NOT write session pause, checkpoint, or continuation metadata into project files or auto-memory (`MEMORY.md` / `memory/`).\n\n");
 
-    if !draft.sessions.is_empty() {
-        md.push_str("## Recent Sessions\n\n");
-        for sess in &draft.sessions {
-            md.push_str(&format!("### {}\n", sess.label));
-            md.push_str(&format!("- Goal: {}\n", sess.goal));
-            if let Some(latest_req) = sess.latest_request.as_deref() {
-                md.push_str(&format!("- LatestRequest: {latest_req}\n"));
-            }
-            for (idx, step) in sess.prior_progress.iter().enumerate() {
-                md.push_str(&format!("- PriorStep{}: {step}\n", idx + 1));
-            }
-            md.push_str(&format!("- LastProgress: {}\n", sess.last_progress));
-            if !sess.touched_files.is_empty() {
-                md.push_str(&format!(
-                    "- TouchedFiles: {}\n",
-                    sess.touched_files.join(", ")
-                ));
-            }
-            md.push('\n');
-        }
-    }
-
+    // Task Items precede Recent Sessions: the relay's bounded inline summary truncates the
+    // tail, so subagent output pointers must survive ahead of the long session briefs.
     if !draft.items.is_empty() {
         md.push_str("## Task Items\n\n");
         for (idx, item) in draft.items.iter().enumerate() {
@@ -2252,6 +2235,28 @@ pub(crate) fn commit_handoff_draft(
                 md.push_str(&format!(
                     "- TouchedFiles: {}\n",
                     item.touched_files.join(", ")
+                ));
+            }
+            md.push('\n');
+        }
+    }
+
+    if !draft.sessions.is_empty() {
+        md.push_str("## Recent Sessions\n\n");
+        for sess in &draft.sessions {
+            md.push_str(&format!("### {}\n", sess.label));
+            md.push_str(&format!("- Goal: {}\n", sess.goal));
+            if let Some(latest_req) = sess.latest_request.as_deref() {
+                md.push_str(&format!("- LatestRequest: {latest_req}\n"));
+            }
+            for (idx, step) in sess.prior_progress.iter().enumerate() {
+                md.push_str(&format!("- PriorStep{}: {step}\n", idx + 1));
+            }
+            md.push_str(&format!("- LastProgress: {}\n", sess.last_progress));
+            if !sess.touched_files.is_empty() {
+                md.push_str(&format!(
+                    "- TouchedFiles: {}\n",
+                    sess.touched_files.join(", ")
                 ));
             }
             md.push('\n');
@@ -3396,6 +3401,96 @@ mod tests {
         assert!(!md.contains("MUST_SKIP_ISO"));
         assert!(!md.contains("MUST_SKIP_HIST"));
         assert!(!md.contains("org-iso-secret"));
+    }
+
+    fn age_file(path: &Path, age_sec: u64) {
+        let when = SystemTime::now() - std::time::Duration::from_secs(age_sec);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn subagent_stem_uses_newest_of_meta_and_jsonl_and_task_items_precede_sessions() {
+        let fx = TempHandoffFixture::new("stem-mtime");
+        let sess_id = "33333333-4444-4555-8666-777777777777";
+        let main = [
+            json!({"type": "user", "sessionId": sess_id, "message": {"role": "user", "content": "Coordinate subagent work"}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Dispatched helpers"}]}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        fx.write(&format!(".claude/projects/demo/{sess_id}.jsonl"), main.as_bytes());
+        let sub_rel = format!(".claude/projects/demo/{sess_id}/subagents");
+        let old = HANDOFF_TTL_SEC * 2;
+        for (stem, title, meta_age, jsonl_age) in [
+            ("agent-alpha", "Audit parser", old, 0),
+            ("agent-beta", "Verify cache", 0, old),
+            ("agent-gamma", "Archive probe", old, old),
+        ] {
+            fx.write(
+                &format!("{sub_rel}/{stem}.meta.json"),
+                serde_json::to_vec(&json!({"agentType": "Explore", "finished": false, "description": title}))
+                    .unwrap()
+                    .as_slice(),
+            );
+            fx.write(
+                &format!("{sub_rel}/{stem}.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "partial"}]}})
+                )
+                .as_bytes(),
+            );
+            if meta_age > 0 {
+                age_file(&fx.home.join(format!("{sub_rel}/{stem}.meta.json")), meta_age);
+            }
+            if jsonl_age > 0 {
+                age_file(&fx.home.join(format!("{sub_rel}/{stem}.jsonl")), jsonl_age);
+            }
+        }
+        let draft =
+            capture_handoff_draft(&fx.home, &[], &[], HandoffScope::default()).expect("draft");
+        let mut titles: Vec<&str> = draft.items.iter().map(|i| i.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["Audit parser", "Verify cache"]);
+
+        let (md_path, _) = commit_handoff_draft(&fx.app_data, &draft).unwrap();
+        let md = fs::read_to_string(&md_path).unwrap();
+        let items_at = md.find("## Task Items").expect("task items section");
+        let sessions_at = md.find("## Recent Sessions").expect("recent sessions section");
+        let guidelines_at = md.find("## Continuation Guidelines").unwrap();
+        assert!(guidelines_at < items_at, "guidelines must stay first:\n{md}");
+        assert!(items_at < sessions_at, "task items must precede sessions:\n{md}");
+    }
+
+    #[test]
+    fn notebook_edit_paths_are_collected_as_touched_files() {
+        let fx = TempHandoffFixture::new("notebook");
+        let lines = vec![json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "tool_use", "id": "tu_nb", "name": "NotebookEdit", "input": { "notebook_path": "notebooks/analysis.ipynb", "new_source": "x = 1" } },
+                    { "type": "tool_use", "id": "tu_ed", "name": "Edit", "input": { "file_path": "src/solver.rs" } },
+                    { "type": "text", "text": "Edited notebook" }
+                ]
+            }
+        })
+        .to_string()];
+        let mut ctx = ScrubContext::default();
+        let inspected = inspect_jsonl_lines(&lines, &fx.home, &mut ctx);
+        assert_eq!(
+            inspected.touched_files,
+            vec!["notebooks/analysis.ipynb".to_string(), "src/solver.rs".to_string()]
+        );
     }
 }
 

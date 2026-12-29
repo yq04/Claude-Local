@@ -19,7 +19,7 @@ pub(super) struct PendingLaunch {
 }
 
 pub(super) enum SpawnOutcome {
-    AlreadyReady(Snapshot),
+    AlreadyReady(Box<Snapshot>),
     WaitRunning(PendingLaunch),
 }
 
@@ -113,7 +113,7 @@ pub(super) fn launch_with_urls_locked(
     urls: &[&str],
 ) -> Result<Snapshot, String> {
     match spawn_with_urls_locked(app, log, urls)? {
-        SpawnOutcome::AlreadyReady(snap) => Ok(snap),
+        SpawnOutcome::AlreadyReady(snap) => Ok(*snap),
         SpawnOutcome::WaitRunning(pending) => {
             wait_child_running_with_lock(app, pending, log, false)
         }
@@ -128,7 +128,7 @@ pub(super) fn wait_launched_holding_slot_gate(
     wait_child_running_with_lock(app, pending, log, true)
 }
 
-fn cleanup_unverified_pending(
+pub(super) fn cleanup_unverified_pending(
     state: &Browser,
     scope: &Path,
     slot: &str,
@@ -318,13 +318,13 @@ pub(super) fn spawn_with_urls_locked(
         std::thread::spawn(move || {
             let _ = child.wait();
         });
-        let ok_msg = if urls.iter().any(|u| *u == USAGE_SETTINGS_URL) {
+        let ok_msg = if urls.contains(&USAGE_SETTINGS_URL) {
             "已请求打开官方用量页。"
         } else {
             "目标页面已调起。"
         };
         log.log("browser", "ok", ok_msg, 1, Some(1));
-        return Ok(SpawnOutcome::AlreadyReady(snapshot(app)?));
+        return Ok(SpawnOutcome::AlreadyReady(Box::new(snapshot(app)?)));
     }
 
     if !running {

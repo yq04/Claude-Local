@@ -681,16 +681,17 @@ fn pooled_exit_client(normalized_proxy: &str) -> Option<reqwest::Client> {
             guard.remove(normalized_proxy);
         }
     }
-    let req_proxy = reqwest::Proxy::all(normalized_proxy).ok()?;
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .proxy(req_proxy)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(EXIT_CONNECT_TIMEOUT)
         .timeout(EXIT_URL_TIMEOUT)
-        .user_agent("Claude-Local-ExitGuard/1.0")
-        .build()
-        .ok()?;
+        .user_agent("Claude-Local-ExitGuard/1.0");
+    if !normalized_proxy.is_empty() {
+        let req_proxy = reqwest::Proxy::all(normalized_proxy).ok()?;
+        builder = builder.proxy(req_proxy);
+    }
+    let client = builder.build().ok()?;
     if let Ok(mut guard) = pool.lock() {
         guard.retain(|_, (at, _)| at.elapsed() < EXIT_CLIENT_POOL_TTL);
         if guard.len() >= EXIT_CLIENT_POOL_MAX {
@@ -828,12 +829,38 @@ pub(crate) fn evaluate_browser_launch_policy_with_urls(
     allow_direct: bool,
     trace_urls: &[&str],
 ) -> Result<(), String> {
+    evaluate_browser_launch_policy_inner(
+        config,
+        machine,
+        check_upstream_exit,
+        allow_direct,
+        trace_urls,
+        None,
+    )
+}
+
+pub(crate) fn evaluate_browser_launch_policy_inner(
+    config: &Config,
+    machine: &Machine,
+    check_upstream_exit: bool,
+    allow_direct: bool,
+    trace_urls: &[&str],
+    tun_active_override: Option<bool>,
+) -> Result<(), String> {
     let trimmed = config.proxy.trim();
+    let mut tun_down_on_empty_proxy = false;
     if trimmed.is_empty() {
         if machine_is_restricted_region(machine) && !allow_direct {
             return Err("browser.error.proxyRequiredOnRestrictedHost".into());
         }
-        return Ok(());
+        if !check_upstream_exit || allow_direct || trace_urls.is_empty() {
+            return Ok(());
+        }
+        let tun_active = tun_active_override
+            .unwrap_or_else(|| crate::risk_check::system_tun_and_dns_status().0);
+        if !tun_active {
+            tun_down_on_empty_proxy = true;
+        }
     }
     if !check_upstream_exit || trace_urls.is_empty() {
         return Ok(());
@@ -841,16 +868,18 @@ pub(crate) fn evaluate_browser_launch_policy_with_urls(
     let normalized = normalize_reqwest_proxy(trimmed);
     let cache_key = format!("{normalized}|{}", trace_urls.join(","));
     let cache = EXIT_COUNTRY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some((at, cc)) = guard.get(&cache_key) {
-            if at.elapsed() < EXIT_COUNTRY_CACHE_TTL {
-                if crate::regions::is_unsupported_exit_country(cc) {
-                    guard.remove(&cache_key);
-                    return Err("browser.error.unsupportedExitCountry".into());
+    if !tun_down_on_empty_proxy {
+        if let Ok(mut guard) = cache.lock() {
+            if let Some((at, cc)) = guard.get(&cache_key) {
+                if at.elapsed() < EXIT_COUNTRY_CACHE_TTL {
+                    if crate::regions::is_unsupported_exit_country(cc) {
+                        guard.remove(&cache_key);
+                        return Err("browser.error.unsupportedExitCountry".into());
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                guard.remove(&cache_key);
             }
-            guard.remove(&cache_key);
         }
     }
     match probe_proxy_exit_country_blocking(&normalized, trace_urls) {
@@ -869,14 +898,16 @@ pub(crate) fn evaluate_browser_launch_policy_with_urls(
             }
         }
         None => {
-            if !allow_direct && machine_is_restricted_region(machine) {
+            if !allow_direct && (machine_is_restricted_region(machine) || tun_down_on_empty_proxy) {
                 if let Ok(mut guard) = cache.lock() {
                     guard.remove(&cache_key);
                 }
-                return Err(
+                return Err(if tun_down_on_empty_proxy {
+                    "伴生浏览器已拦截启动：当前未配置显式代理且未检测到活跃 TUN 通道，同时无法验证出口国家，请开启 TUN 或配置显式代理。"
+                } else {
                     "伴生浏览器已拦截启动：无法通过当前代理验证出口国家，请检查代理节点连通性。"
-                        .into(),
-                );
+                }
+                .into());
             }
         }
     }
@@ -1055,19 +1086,24 @@ mod unit_tests {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn verified_quota_bridge_dir(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    (!compute_quota_bridge_revision_at(&dir).is_empty()).then_some(dir)
+}
+
 #[cfg(target_os = "windows")]
 fn quota_bridge_extension() -> Option<std::path::PathBuf> {
     let installed = std::env::current_exe()
         .ok()?
         .parent()?
         .join("browser-runtime/quota-bridge");
-    if installed.join("manifest.json").is_file() {
-        return Some(installed);
+    if let Some(valid) = verified_quota_bridge_dir(installed) {
+        return Some(valid);
     }
     if cfg!(any(debug_assertions, test)) {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../browser-runtime/quota-bridge");
-        if source.join("manifest.json").is_file() {
-            return Some(source);
+        if let Some(valid) = verified_quota_bridge_dir(source) {
+            return Some(valid);
         }
     }
     None

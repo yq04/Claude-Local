@@ -13,22 +13,19 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
-        Diagnostics::{
-            Debug::ReadProcessMemory,
-            ToolHelp::{
-                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                TH32CS_SNAPPROCESS,
-            },
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
         },
         Threading::{
-            GetExitCodeProcess, GetProcessTimes, IsWow64Process, OpenProcess,
-            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            PROCESS_VM_READ,
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+            TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
     UI::{
@@ -67,13 +64,6 @@ impl Handle {
     /// Open for verified termination without `PROCESS_VM_READ`.
     fn open_terminate_limited(pid: u32) -> Option<Self> {
         let base = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
-        Self::open_with_flags(pid, base | PROCESS_SYNCHRONIZE)
-            .or_else(|| Self::open_with_flags(pid, base))
-    }
-    fn open(pid: u32, terminate: bool) -> Option<Self> {
-        let base = PROCESS_QUERY_LIMITED_INFORMATION
-            | PROCESS_VM_READ
-            | if terminate { PROCESS_TERMINATE } else { 0 };
         Self::open_with_flags(pid, base | PROCESS_SYNCHRONIZE)
             .or_else(|| Self::open_with_flags(pid, base))
     }
@@ -150,16 +140,6 @@ impl Handle {
 }
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
-struct BasicInfo {
-    status: i32,
-    peb: usize,
-    affinity: usize,
-    priority: i32,
-    pid: usize,
-    parent: usize,
-}
-#[repr(C)]
-#[derive(Default, Copy, Clone)]
 struct Unicode {
     length: u16,
     maximum: u16,
@@ -174,26 +154,6 @@ extern "system" {
         size: u32,
         written: *mut u32,
     ) -> i32;
-}
-fn read<T: Default + Copy>(handle: HANDLE, address: usize) -> Option<T> {
-    let mut value = T::default();
-    let mut written = 0;
-    let size = std::mem::size_of::<T>();
-    if address == 0
-        || unsafe {
-            ReadProcessMemory(
-                handle,
-                address as _,
-                (&mut value as *mut T).cast(),
-                size,
-                &mut written,
-            )
-        } == 0
-        || written != size
-    {
-        return None;
-    }
-    Some(value)
 }
 // Windows 8.1+ ProcessCommandLineInformation (60) 在 PROCESS_QUERY_LIMITED_INFORMATION 下直接将命令行写入调用方缓冲，无需 PROCESS_VM_READ。
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
@@ -289,50 +249,6 @@ fn query_command_line_limited(handle: HANDLE) -> Option<Vec<String>> {
     decode_command_line_buffer(&buffer)
 }
 
-fn arguments(handle: &Handle) -> Option<Vec<String>> {
-    unsafe {
-        let mut wow = 0;
-        if IsWow64Process(handle.0, &mut wow) == 0 || wow != 0 {
-            return None;
-        }
-        let mut basic = BasicInfo::default();
-        let mut written = 0;
-        if NtQueryInformationProcess(
-            handle.0,
-            0,
-            (&mut basic as *mut BasicInfo).cast(),
-            std::mem::size_of::<BasicInfo>() as u32,
-            &mut written,
-        ) != 0
-        {
-            return None;
-        }
-        let params: usize = read(handle.0, basic.peb.checked_add(0x20)?)?;
-        let command: Unicode = read(handle.0, params.checked_add(0x70)?)?;
-        if command.buffer == 0
-            || command.length == 0
-            || command.length > command.maximum
-            || command.length % 2 != 0
-        {
-            return None;
-        }
-        let words = command.length as usize / 2;
-        let mut buffer = vec![0u16; words];
-        let mut read_bytes = 0usize;
-        if ReadProcessMemory(
-            handle.0,
-            command.buffer as _,
-            buffer.as_mut_ptr().cast(),
-            command.length as usize,
-            &mut read_bytes,
-        ) == 0
-            || read_bytes != command.length as usize
-        {
-            return None;
-        }
-        parsed_arguments(&buffer)
-    }
-}
 fn normalized(path: &str) -> String {
     path.replace('/', "\\")
         .trim_end_matches('\\')
@@ -386,19 +302,17 @@ fn claude_kind(image: &str, args: &[String]) -> Option<&'static str> {
     {
         return Some("Claude Code");
     }
-    if path.starts_with(&format!("{local}\\anthropicclaude\\"))
-        || path.starts_with(&format!("{local}\\programs\\claude\\"))
-    {
-        if [
+    if (path.starts_with(&format!("{local}\\anthropicclaude\\"))
+        || path.starts_with(&format!("{local}\\programs\\claude\\")))
+        && [
             "claude.exe",
             "cowork-svc.exe",
             "claude-ssh-askpass.exe",
             "claude-ssh-proxy.exe",
         ]
         .contains(&name)
-        {
-            return Some("Claude Desktop");
-        }
+    {
+        return Some("Claude Desktop");
     }
     if name != "claude.exe" {
         return None;
@@ -485,30 +399,67 @@ fn classify_cli_role(cli_args: &[String]) -> (ClaudeProcessRole, bool) {
     (ClaudeProcessRole::InteractiveCli, has_fork_session)
 }
 
-fn has_background_host_ancestor(
+/// Collect up to `max_hops` verified `(pid, created_100ns)` ancestors of `(pid, created)`,
+/// traversing intermediate non-Claude shells (`pwsh.exe`, `cmd.exe`, etc.) while strictly
+/// enforcing `child.created >= parent.created` at every hop to defeat Windows PID reuse.
+fn collect_verified_ancestors<F>(
     pid: u32,
+    created: u64,
     ppid_by_pid: &HashMap<u32, u32>,
-    bg_host_pids: &HashSet<u32>,
-) -> bool {
-    if bg_host_pids.is_empty() {
-        return false;
+    max_hops: usize,
+    mut resolve_created: F,
+) -> Vec<(u32, u64)>
+where
+    F: FnMut(u32) -> Option<u64>,
+{
+    if created == 0 || max_hops == 0 {
+        return Vec::new();
     }
-    let mut visited = HashSet::with_capacity(6);
+    let mut ancestors = Vec::with_capacity(max_hops);
+    let mut visited = HashSet::with_capacity(max_hops + 2);
     visited.insert(pid);
-    let mut cur = pid;
-    for _ in 0..4 {
-        let Some(&parent) = ppid_by_pid.get(&cur) else {
+    let mut cur_pid = pid;
+    let mut cur_created = created;
+    for _ in 0..max_hops {
+        let Some(&parent) = ppid_by_pid.get(&cur_pid) else {
             break;
         };
         if parent <= 1 || !visited.insert(parent) {
             break;
         }
-        if bg_host_pids.contains(&parent) {
-            return true;
+        let Some(parent_created) = resolve_created(parent) else {
+            break;
+        };
+        // PID reuse guard: a real parent cannot be created strictly after its child.
+        if parent_created == 0 || cur_created < parent_created {
+            break;
         }
-        cur = parent;
+        ancestors.push((parent, parent_created));
+        cur_pid = parent;
+        cur_created = parent_created;
     }
-    false
+    ancestors
+}
+
+fn has_background_host_ancestor(
+    pid: u32,
+    created: u64,
+    ppid_by_pid: &HashMap<u32, u32>,
+    bg_host_created: &HashMap<u32, u64>,
+    created_cache: &mut HashMap<u32, Option<u64>>,
+) -> bool {
+    if bg_host_created.is_empty() {
+        return false;
+    }
+    collect_verified_ancestors(pid, created, ppid_by_pid, 4, |p| {
+        *created_cache.entry(p).or_insert_with(|| {
+            Handle::open_limited(p)
+                .filter(|h| h.is_alive())
+                .and_then(|h| h.created())
+        })
+    })
+    .into_iter()
+    .any(|(anc_pid, anc_created)| bg_host_created.get(&anc_pid) == Some(&anc_created))
 }
 
 fn collect_child_shells_from_tree<F>(
@@ -539,10 +490,12 @@ where
             if matches!(child_name.as_str(), "conhost.exe" | "openconsole.exe") {
                 continue;
             }
-            if CHILD_SHELL_EXES.contains(&child_name.as_str()) && is_pid_alive(*child_pid) {
-                if !out.contains(child_name) && out.len() < 8 {
-                    out.push(child_name.clone());
-                }
+            if CHILD_SHELL_EXES.contains(&child_name.as_str())
+                && is_pid_alive(*child_pid)
+                && !out.contains(child_name)
+                && out.len() < 8
+            {
+                out.push(child_name.clone());
             }
             if depth + 1 < 4 {
                 queue.push_back((*child_pid, depth + 1));
@@ -652,36 +605,52 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
         let Some(image) = limited.image() else {
             continue;
         };
+        let mut should_cache = true;
         let resolved: CachedClaudeProc = if limited.packaged_claude() {
             Some(("Claude Desktop", image, ClaudeProcessRole::Desktop, false))
         } else if needs_vm_arguments(&exe_name) {
-            let args = browser_arguments(pid, &limited, created).unwrap_or_default();
-            claude_kind(&image, &args).map(|kind| {
-                if kind == "Claude Desktop" {
-                    (kind, image, ClaudeProcessRole::Desktop, false)
-                } else {
-                    let cli_args = args.get(2..).unwrap_or(&[]);
-                    let (role, has_fork) = classify_cli_role(cli_args);
-                    (kind, image, role, has_fork)
+            match browser_arguments(pid, &limited, created) {
+                Some(args) => claude_kind(&image, &args).map(|kind| {
+                    if kind == "Claude Desktop" {
+                        (kind, image, ClaudeProcessRole::Desktop, false)
+                    } else {
+                        let cli_args = args.get(2..).unwrap_or(&[]);
+                        let (role, has_fork) = classify_cli_role(cli_args);
+                        (kind, image, role, has_fork)
+                    }
+                }),
+                None => {
+                    should_cache = false;
+                    None
                 }
-            })
+            }
         } else {
             claude_kind(&image, &[]).map(|kind| {
                 if kind == "Claude Desktop" {
                     (kind, image, ClaudeProcessRole::Desktop, false)
                 } else {
                     // Query command line strictly via limited handle (ProcessCommandLineInformation = 60, zero PROCESS_VM_READ).
-                    let args = query_command_line_limited(limited.0)
-                        .filter(|_| limited.is_alive() && limited.created() == Some(created))
-                        .unwrap_or_default();
-                    let cli_args = args.get(1..).unwrap_or(&[]);
-                    let (role, has_fork) = classify_cli_role(cli_args);
+                    // On transient startup failure, default conservatively to InteractiveCli without poisoning cache.
+                    let maybe_args = query_command_line_limited(limited.0)
+                        .filter(|_| limited.is_alive() && limited.created() == Some(created));
+                    let (role, has_fork) = match maybe_args {
+                        Some(args) => {
+                            let cli_args = args.get(1..).unwrap_or(&[]);
+                            classify_cli_role(cli_args)
+                        }
+                        None => {
+                            should_cache = false;
+                            (ClaudeProcessRole::InteractiveCli, false)
+                        }
+                    };
                     (kind, image, role, has_fork)
                 }
             })
         };
-        if let Ok(mut cache) = claude_proc_cache().lock() {
-            cache.insert(key, resolved.clone());
+        if should_cache {
+            if let Ok(mut cache) = claude_proc_cache().lock() {
+                cache.insert(key, resolved.clone());
+            }
         }
         if let Some((kind, executable, base_role, has_fork)) = resolved {
             staged.push((pid, kind, executable, created, base_role, has_fork));
@@ -705,7 +674,7 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
     };
 
     let claude_pids: HashSet<u32> = staged.iter().map(|(pid, ..)| *pid).collect();
-    let bg_host_pids: HashSet<u32> = staged
+    let bg_host_created: HashMap<u32, u64> = staged
         .iter()
         .filter(|(_, _, _, _, role, _)| {
             matches!(
@@ -713,14 +682,23 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
                 ClaudeProcessRole::BackgroundPtyHost | ClaudeProcessRole::BackgroundDaemon
             )
         })
-        .map(|(pid, ..)| *pid)
+        .map(|(pid, _, _, created, _, _)| (*pid, *created))
+        .collect();
+    let mut created_cache: HashMap<u32, Option<u64>> = staged
+        .iter()
+        .map(|(pid, _, _, created, _, _)| (*pid, Some(*created)))
         .collect();
 
     let mut found = Vec::with_capacity(staged.len());
     for (pid, kind, executable, created, base_role, _has_fork) in staged {
         let role = if base_role == ClaudeProcessRole::InteractiveCli
-            && has_background_host_ancestor(pid, &ppid_by_pid, &bg_host_pids)
-        {
+            && has_background_host_ancestor(
+                pid,
+                created,
+                &ppid_by_pid,
+                &bg_host_created,
+                &mut created_cache,
+            ) {
             ClaudeProcessRole::BackgroundWorker
         } else {
             base_role
@@ -733,6 +711,13 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
             Vec::new()
         };
         let parent_pid = ppid_by_pid.get(&pid).copied().unwrap_or(0) as i32;
+        let ancestors = collect_verified_ancestors(pid, created, &ppid_by_pid, 6, |p| {
+            *created_cache.entry(p).or_insert_with(|| {
+                Handle::open_limited(p)
+                    .filter(|h| h.is_alive())
+                    .and_then(|h| h.created())
+            })
+        });
         found.push(ClaudeProcess {
             pid: pid as i32,
             name: kind.into(),
@@ -741,6 +726,7 @@ pub fn claude_processes() -> Result<Vec<ClaudeProcess>, String> {
             parent_pid,
             role,
             child_shells,
+            ancestors,
         });
     }
     Ok(found)
@@ -793,18 +779,14 @@ pub fn kill_process(target: &ClaudeProcess) -> Result<(), String> {
     }
     Ok(())
 }
-fn browser_arguments(pid: u32, limited: &Handle, expected_created: u64) -> Option<Vec<String>> {
-    if let Some(args) = query_command_line_limited(limited.0) {
-        if limited.is_alive() && limited.created() == Some(expected_created) {
-            return Some(args);
-        }
-        return None;
+fn browser_arguments(_pid: u32, limited: &Handle, expected_created: u64) -> Option<Vec<String>> {
+    // Strictly NtQueryInformationProcess(ProcessCommandLineInformation = 60); zero PROCESS_VM_READ.
+    let args = query_command_line_limited(limited.0)?;
+    if limited.is_alive() && limited.created() == Some(expected_created) {
+        Some(args)
+    } else {
+        None
     }
-    let vm = Handle::open(pid, false)?;
-    if !vm.is_alive() || vm.created() != Some(expected_created) {
-        return None;
-    }
-    arguments(&vm)
 }
 
 // ----- Chrome 进程画像缓存：(pid, created_100ns) 进程生命周期内只取一次镜像路径与命令行 -----
@@ -1503,15 +1485,26 @@ pub(crate) fn browser_runtime(profile: &Path) -> Result<(bool, bool), String> {
                 };
             }
             if raw.is_null() {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_PARAMETER {
+                    has = unsafe { Process32NextW(snapshot.0, &mut entry) };
+                    continue;
+                }
                 return Err(UNKNOWN.into());
             }
             let limited = Handle(raw);
-            let owner = unsafe { process_sid(limited.0) }.ok_or(UNKNOWN)?;
+            let Some(owner) = (unsafe { process_sid(limited.0) }) else {
+                has = unsafe { Process32NextW(snapshot.0, &mut entry) };
+                continue;
+            };
             if &owner == sid && limited.is_alive() {
-                let created = limited.created().ok_or(UNKNOWN)?;
+                let Some(created) = limited.created() else {
+                    has = unsafe { Process32NextW(snapshot.0, &mut entry) };
+                    continue;
+                };
                 live.insert((entry.th32ProcessID, created));
-                if let ChromeProbe::Chrome { image, args } =
-                    probe_chrome(entry.th32ProcessID, &limited, created).map_err(|_| UNKNOWN)?
+                if let Ok(ChromeProbe::Chrome { image, args }) =
+                    probe_chrome(entry.th32ProcessID, &limited, created)
                 {
                     if !has_child_process_type(&args) && profile_matches(&args, profile) {
                         probe
@@ -1690,7 +1683,7 @@ mod tests {
         let limited = limited.unwrap();
         assert!(limited.created().is_some());
         assert!(limited.image().is_some());
-        assert!(Handle::open(std::process::id(), false).is_some());
+        assert!(limited.is_alive());
     }
 
     #[test]
@@ -1817,6 +1810,7 @@ mod tests {
             parent_pid: 0,
             role: ClaudeProcessRole::InteractiveCli,
             child_shells: Vec::new(),
+            ancestors: Vec::new(),
         };
         assert_eq!(kill_process(&dummy_target), Ok(()));
         let _ = child.wait();
@@ -1892,13 +1886,70 @@ mod tests {
         ppid_by_pid.insert(200, 100); // pty-host under daemon
         ppid_by_pid.insert(300, 200); // forked worker under pty-host
         ppid_by_pid.insert(400, 50); // standalone interactive claude under terminal
+        ppid_by_pid.insert(500, 200); // PID-reused case: interactive claude older than pty-host 200
         // Cycle guard check
         ppid_by_pid.insert(900, 901);
         ppid_by_pid.insert(901, 900);
-        let bg_hosts: HashSet<u32> = [100u32, 200u32].into_iter().collect();
-        assert!(has_background_host_ancestor(300, &ppid_by_pid, &bg_hosts));
-        assert!(!has_background_host_ancestor(400, &ppid_by_pid, &bg_hosts));
-        assert!(!has_background_host_ancestor(900, &ppid_by_pid, &bg_hosts));
+        let bg_hosts: HashMap<u32, u64> = [(100u32, 1000u64), (200u32, 2000u64)]
+            .into_iter()
+            .collect();
+        let mut created_cache: HashMap<u32, Option<u64>> = [
+            (100u32, Some(1000u64)),
+            (200u32, Some(2000u64)),
+            (300u32, Some(3000u64)),
+            (400u32, Some(4000u64)),
+            (500u32, Some(1500u64)), // created BEFORE bg_host 200 (2000) -> PID reuse!
+            (50u32, Some(500u64)),
+            (900u32, Some(9000u64)),
+            (901u32, Some(9000u64)),
+        ]
+        .into_iter()
+        .collect();
+        assert!(has_background_host_ancestor(
+            300,
+            3000,
+            &ppid_by_pid,
+            &bg_hosts,
+            &mut created_cache
+        ));
+        assert!(!has_background_host_ancestor(
+            400,
+            4000,
+            &ppid_by_pid,
+            &bg_hosts,
+            &mut created_cache
+        ));
+        assert!(
+            !has_background_host_ancestor(500, 1500, &ppid_by_pid, &bg_hosts, &mut created_cache),
+            "PID reuse (child created before parent) must NEVER classify interactive CLI as background worker"
+        );
+        assert!(!has_background_host_ancestor(
+            900,
+            9000,
+            &ppid_by_pid,
+            &bg_hosts,
+            &mut created_cache
+        ));
+        // Multi-hop via intermediate shell (slot 600 -> pwsh 601 -> claude --ripgrep 602)
+        ppid_by_pid.insert(601, 600);
+        ppid_by_pid.insert(602, 601);
+        let multi_hop_created: HashMap<u32, u64> =
+            [(600u32, 1000u64), (601u32, 1100u64), (602u32, 1200u64)]
+                .into_iter()
+                .collect();
+        let ancestors = collect_verified_ancestors(602, 1200, &ppid_by_pid, 6, |p| {
+            multi_hop_created.get(&p).copied()
+        });
+        assert_eq!(ancestors, vec![(601, 1100), (600, 1000)]);
+        // PID reuse on intermediate shell (pwsh 601 created AFTER ripgrep 602) must truncate chain
+        let reused_hop: HashMap<u32, u64> =
+            [(600u32, 1000u64), (601u32, 1500u64), (602u32, 1200u64)]
+                .into_iter()
+                .collect();
+        let truncated = collect_verified_ancestors(602, 1200, &ppid_by_pid, 6, |p| {
+            reused_hop.get(&p).copied()
+        });
+        assert!(truncated.is_empty());
 
         let mut children: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
         children.insert(

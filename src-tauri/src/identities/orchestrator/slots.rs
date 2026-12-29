@@ -653,6 +653,8 @@ fn copy_dir_bounded_excluding(
     src: &Path,
     dst: &Path,
     exclude_top_dir: Option<&str>,
+    sanitize_markdown: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     struct Budget {
         files: usize,
@@ -671,6 +673,8 @@ fn copy_dir_bounded_excluding(
         dst: &Path,
         depth: usize,
         exclude_top_dir: Option<&str>,
+        sanitize_markdown: bool,
+        warnings: &mut Vec<String>,
         budget: &mut Budget,
     ) -> Result<(), String> {
         if fs::symlink_metadata(dst).is_ok_and(|meta| cleaner::linked(&meta) || !meta.is_dir()) {
@@ -693,7 +697,15 @@ fn copy_dir_bounded_excluding(
             }
             let dst_path = dst.join(&name);
             if meta.is_dir() && depth < MAX_COPY_DEPTH {
-                walk_copy(&src_path, &dst_path, depth + 1, None, budget)?;
+                walk_copy(
+                    &src_path,
+                    &dst_path,
+                    depth + 1,
+                    None,
+                    sanitize_markdown,
+                    warnings,
+                    budget,
+                )?;
             } else if meta.is_file() {
                 budget.files += 1;
                 budget.bytes = budget.bytes.saturating_add(meta.len());
@@ -703,6 +715,11 @@ fn copy_dir_bounded_excluding(
                 let modified = meta
                     .modified()
                     .map_err(|e| format!("读取槽位资源时间失败: {e}"))?;
+                let is_md = sanitize_markdown
+                    && src_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
                 let mut unchanged = false;
                 if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
                     if cleaner::linked(&dst_meta) || !dst_meta.is_file() {
@@ -726,7 +743,12 @@ fn copy_dir_bounded_excluding(
                     {
                         return Err("槽位资源在复制期间发生变化，请重试。".into());
                     }
-                    private::write(&dst_path, &data)?;
+                    let out_bytes = if is_md {
+                        sanitize_slot_claude_md_bytes(&data, warnings)
+                    } else {
+                        data
+                    };
+                    private::write(&dst_path, &out_bytes)?;
                     let dst_file = fs::OpenOptions::new()
                         .write(true)
                         .open(&dst_path)
@@ -750,13 +772,22 @@ fn copy_dir_bounded_excluding(
         Ok(())
     }
     let mut budget = Budget { files: 0, bytes: 0 };
-    walk_copy(src, dst, 0, exclude_top_dir, &mut budget)
+    walk_copy(
+        src,
+        dst,
+        0,
+        exclude_top_dir,
+        sanitize_markdown,
+        warnings,
+        &mut budget,
+    )
 }
 
-pub(super) fn link_or_copy_shared_subdir(
+pub(super) fn link_or_copy_shared_subdir_with_warnings(
     src_root: &Path,
     slot_dir: &Path,
     name: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
     let dst = slot_dir.join(name);
     let src = src_root.join(name);
@@ -772,13 +803,24 @@ pub(super) fn link_or_copy_shared_subdir(
         }
         Err(e) => return Err(format!("读取槽位资源失败: {e}")),
     }
+    let sanitize_md = matches!(name, "rules" | "agents" | "skills");
     // Never expose account-bound remote `skills/synced` or executable `hooks`/shared dirs via NTFS junction.
     if name == "skills" {
-        copy_dir_bounded_excluding(&src, &dst, Some("synced"))?;
+        copy_dir_bounded_excluding(&src, &dst, Some("synced"), sanitize_md, warnings)?;
         return Ok(Some("copy".into()));
     }
-    copy_dir_bounded_excluding(&src, &dst, None)?;
+    copy_dir_bounded_excluding(&src, &dst, None, sanitize_md, warnings)?;
     Ok(Some("copy".into()))
+}
+
+#[cfg(test)]
+pub(super) fn link_or_copy_shared_subdir(
+    src_root: &Path,
+    slot_dir: &Path,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let mut warnings = Vec::new();
+    link_or_copy_shared_subdir_with_warnings(src_root, slot_dir, name, &mut warnings)
 }
 
 fn strip_dangerous_slot_value(val: &mut Value) {
@@ -1077,9 +1119,17 @@ fn merge_slot_hooks_objects(mut base: Map<String, Value>, local: Map<String, Val
                 }
                 base.insert(event_key, Value::Array(base_arr));
             }
-            (_, other_val) => {
-                base.insert(event_key, other_val);
+            (Some(Value::Array(base_arr)), _non_array) => {
+                // Never allow settings.local.json to wipe base security hooks with null/non-array.
+                base.insert(event_key, Value::Array(base_arr));
             }
+            (_, Value::Array(local_arr)) => {
+                base.insert(event_key, Value::Array(local_arr));
+            }
+            (Some(prev_val), _) => {
+                base.insert(event_key, prev_val);
+            }
+            (None, _) => {}
         }
     }
     Value::Object(base)
@@ -1267,6 +1317,27 @@ pub(super) fn materialize_slot_dir(
     }
     private::directory(&slot_dir)?;
 
+    struct CredCleanupGuard {
+        slot_dir: PathBuf,
+        armed: bool,
+    }
+    impl Drop for CredCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let cred_path = self.slot_dir.join(".credentials.json");
+                if let Ok(meta) = fs::symlink_metadata(&cred_path) {
+                    if !cleaner::linked(&meta) && meta.is_file() {
+                        let _ = fs::remove_file(&cred_path);
+                    }
+                }
+            }
+        }
+    }
+    let mut cred_guard = CredCleanupGuard {
+        slot_dir: slot_dir.clone(),
+        armed: true,
+    };
+
     let stage = store.load(record)?;
     let cred_src_path = store.home.join(".claude/.credentials.json");
     let mut filtered_creds = Map::new();
@@ -1436,7 +1507,12 @@ pub(super) fn materialize_slot_dir(
 
     let mut links = BTreeMap::new();
     for dir_name in ["skills", "commands", "agents", "rules", "hooks"] {
-        if let Some(mode) = link_or_copy_shared_subdir(&live_claude_dir, &slot_dir, dir_name)? {
+        if let Some(mode) = link_or_copy_shared_subdir_with_warnings(
+            &live_claude_dir,
+            &slot_dir,
+            dir_name,
+            &mut isolation_warnings,
+        )? {
             links.insert(dir_name.to_string(), mode);
         }
     }
@@ -1468,6 +1544,7 @@ pub(super) fn materialize_slot_dir(
         .map_err(|_| "relay.error.serializeFailed".to_string())?;
     private::write(&slot_dir.join(SLOT_LEASE_FILE), &lease_bytes)?;
 
+    cred_guard.armed = false;
     Ok((slot_dir, isolation_warnings))
 }
 
@@ -1603,6 +1680,7 @@ fn sanitize_slot_claude_md_bytes(raw: &[u8], warnings: &mut Vec<String>) -> Vec<
     out.into_bytes()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn slot_acquire_in(
     app_data_dir: &Path,
     vault: &Path,
@@ -1656,7 +1734,10 @@ pub(crate) fn slot_acquire_in(
         &browser_slots,
     );
     let max_conc = eval.config.max_same_exit_concurrency;
-    let banned_ids = crate::identities::banned::load_ids(vault);
+    let banned_ids = match crate::identities::banned::load_ids_strict(vault) {
+        Ok(ids) => ids,
+        Err(e) => return slot_acquire_error("error", &e),
+    };
     let excluded_ids: HashSet<String> = exclude_record_ids
         .unwrap_or(&[])
         .iter()
@@ -1699,6 +1780,12 @@ pub(crate) fn slot_acquire_in(
             }
             matches[0].clone()
         };
+        if acct.excluded || excluded_ids.contains(&acct.id) {
+            return slot_acquire_error("error", "relay.error.accountExcluded");
+        }
+        if acct.cooldown_until_sec.is_some_and(|until| until > now_sec) {
+            return slot_acquire_error("error", "relay.error.accountInCooldown");
+        }
         if acct.id == eval.active {
             return slot_acquire_error("error", "relay.error.targetSlotBusy");
         }
@@ -2009,10 +2096,13 @@ pub(crate) fn slot_release_in(
     if !drifted && sync_res.is_ok() {
         scrub_idle_slot_artifacts(&slot_dir);
     } else {
-        let lease_path = slot_dir.join(SLOT_LEASE_FILE);
-        if let Ok(meta) = fs::symlink_metadata(&lease_path) {
-            if !cleaner::linked(&meta) && meta.is_file() {
-                let _ = fs::remove_file(&lease_path);
+        // Always scrub plaintext credentials & lease even when credential sync failed or drifted.
+        for file_name in [SLOT_LEASE_FILE, ".credentials.json"] {
+            let p = slot_dir.join(file_name);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !cleaner::linked(&meta) && meta.is_file() {
+                    let _ = fs::remove_file(&p);
+                }
             }
         }
     }

@@ -5,6 +5,18 @@
 param([string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\Claude-Local'))
 $ErrorActionPreference = 'Stop'
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Sync-QuotaRuntimeResources {
     param(
         [Parameter(Mandatory)][string]$ProjectRoot,
@@ -13,7 +25,14 @@ function Sync-QuotaRuntimeResources {
     )
     $projectRootFull = [IO.Path]::GetFullPath($ProjectRoot)
     $installRootFull = [IO.Path]::GetFullPath($InstallRoot)
-    $resourceManifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json -AsHashtable
+    $manifestRaw = (Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $resourceManifest = $manifestRaw | ConvertFrom-Json -AsHashtable
+    } else {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $resourceManifest = $serializer.DeserializeObject($manifestRaw)
+    }
     $quotaBridgeDir = [IO.Path]::GetFullPath((Join-Path $installRootFull 'browser-runtime\quota-bridge'))
     $quotaBridgePrefix = $quotaBridgeDir + [IO.Path]::DirectorySeparatorChar
     $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -46,7 +65,7 @@ function Sync-QuotaRuntimeResources {
             }
             $resourceBackups.Add([pscustomobject]@{ Destination = $destination; Backup = $backup })
             Copy-Item -LiteralPath $source -Destination $destination -Force
-            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash) {
+            if ((Get-Sha256Hex -LiteralPath $source) -ne (Get-Sha256Hex -LiteralPath $destination)) {
                 throw 'Quota resource hash mismatch.'
             }
         }
@@ -110,8 +129,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'src-tauri\windows\LICENSE.unicode.txt') -Destination (Join-Path $installRoot 'licenses\LICENSE.unicode.txt') -Force
     Copy-Item -LiteralPath $binary -Destination (Join-Path $installRoot 'claude-local.exe') -Force
     Sync-QuotaRuntimeResources -ProjectRoot $projectRoot -InstallRoot $installRoot -ManifestPath (Join-Path $PSScriptRoot 'runtime-resources.json')
-    $sourceHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
-    if ((Get-FileHash -LiteralPath (Join-Path $installRoot 'claude-local.exe') -Algorithm SHA256).Hash -ne $sourceHash) { throw 'Installed binary hash mismatch.' }
+    $sourceHash = Get-Sha256Hex -LiteralPath $binary
+    if ((Get-Sha256Hex -LiteralPath (Join-Path $installRoot 'claude-local.exe')) -ne $sourceHash) { throw 'Installed binary hash mismatch.' }
     # Post-verification cleanup: remove superseded dist/ (moved to browser-ui/) and legacy root/scripts .backup-* clutter
     $legacyDistDir = Join-Path $installRoot 'dist'
     if (Test-Path -LiteralPath $legacyDistDir -PathType Container) { Remove-Item -LiteralPath $legacyDistDir -Recurse -Force -ErrorAction SilentlyContinue }

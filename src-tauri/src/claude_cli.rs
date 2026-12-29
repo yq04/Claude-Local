@@ -250,6 +250,7 @@ const CLI_TELEMETRY_DISABLE_ENVS: &[(&str, &str)] = &[
     ("DISABLE_ERROR_REPORTING", "1"),
     ("DO_NOT_TRACK", "1"),
     ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+    ("DISABLE_FEEDBACK_COMMAND", "1"),
 ];
 fn apply_cli_telemetry_env(cmd: &mut Command, action: &str) {
     for (key, value) in CLI_TELEMETRY_DISABLE_ENVS {
@@ -758,6 +759,7 @@ mod proxy_env_tests {
             "DISABLE_ERROR_REPORTING",
             "DO_NOT_TRACK",
             "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+            "DISABLE_FEEDBACK_COMMAND",
         ] {
             assert_eq!(
                 envs.get(telemetry_key).map(String::as_str),

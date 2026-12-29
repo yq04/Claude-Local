@@ -924,19 +924,27 @@ fn start_companion(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<Browser>();
     state.with_slot_then_gate(
         || workspaces::database(&root(app)?)?.browser_slot(),
-        |_slot| {
+        |slot| {
             let root = root(app)?;
             workspaces::ensure(&root)?;
             let settings = workspaces::scope(&root)?;
             let profile = settings.join("profile");
             profile::check_path(&root, &profile)?;
-            let config = load_config_ensured_seed(&root, &settings, None)?;
+            let config = load_config_ensured_seed(&root, &settings, Some(slot))?;
             let machine = config::machine()?;
             config.validate(&machine)?;
+            let running = profile::running(&profile)?;
+            kill_switch::ensure_launch_route_healthy_when_triggered(
+                app,
+                Some(slot),
+                &config,
+                &machine,
+            )?;
+            config::preflight_browser_launch_policy(&config, &machine, !running)?;
             // 先刷新参数：浏览器已由 Claude-Local Browser 入口先行启动时，下一次启动也能沿用指纹参数。
             write_launch_args(&root, &config, &machine, &profile, &version(&browser))?;
             let page = open_session(app, &config, &machine, version(&browser))?;
-            if profile::running(&profile)? {
+            if running {
                 // 宿主重装/重启后端口与令牌变化：给运行中的浏览器打开新的实测页，避免旧标签失联。
                 let mut child = Command::new(browser.join("Contents/MacOS/Chromium"))
                     .arg(format!("--user-data-dir={}", profile.display()))
@@ -946,6 +954,7 @@ fn start_companion(app: &tauri::AppHandle) -> Result<(), String> {
                     .stderr(Stdio::null())
                     .spawn()
                     .map_err(|_| "无法重新连接运行中的 Claude-Local Browser。")?;
+                kill_switch::on_managed_browser_spawned(app, slot, true);
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
@@ -961,6 +970,7 @@ fn start_companion(app: &tauri::AppHandle) -> Result<(), String> {
             if !status.success() {
                 return Err("LaunchServices 拒绝打开 Claude-Local Browser。".into());
             }
+            kill_switch::on_managed_browser_spawned(app, slot, true);
             Ok(())
         },
     )
@@ -1421,27 +1431,49 @@ pub async fn browser_save(
                     )?.filter(|ip| initial_config.acknowledged_purity_ip.as_ref() == Some(ip));
                 }
                 config.validate(&config::machine()?)?;
+                let prev_direct_explicit = initial_config.proxy.trim().is_empty();
+                let rollback_save = |baseline_updated: bool, direct_updated: bool| {
+                    let _ = config::save(&scope, &initial_config);
+                    if baseline_updated {
+                        let _ = save_bound_exit_baseline(
+                            &root,
+                            &scope,
+                            slot,
+                            previous_baseline.as_ref(),
+                        );
+                    }
+                    if direct_updated {
+                        let _ = workspaces::set_explicit_direct_proxy(
+                            &root,
+                            &scope,
+                            prev_direct_explicit,
+                        );
+                    }
+                };
                 config::save(&scope, &config)?;
+                let mut baseline_updated = false;
                 if let Some(base) = &next_baseline {
                     if let Err(err) = save_bound_exit_baseline(&root, &scope, slot, Some(base)) {
-                        config::save(&scope, &initial_config)?;
+                        rollback_save(false, false);
                         return Err(err);
                     }
-                } else if proxy_changed && probed_exit.is_none() && previous_baseline.is_some() {
-                    if let Err(err) = save_bound_exit_baseline(&root, &scope, slot, None) {
-                        config::save(&scope, &initial_config)?;
-                        return Err(err);
-                    }
+                    baseline_updated = true;
                 }
-                workspaces::set_explicit_direct_proxy(
+                if let Err(err) = workspaces::set_explicit_direct_proxy(
                     &root,
                     &scope,
                     config.proxy.trim().is_empty(),
-                )?;
+                ) {
+                    rollback_save(baseline_updated, false);
+                    return Err(err);
+                }
+                if let Err(err) = refresh_launch_args_inner(&app, false) {
+                    rollback_save(baseline_updated, true);
+                    return Err(err);
+                }
                 config::invalidate_exit_country_cache(None);
                 state.last_observations.lock().unwrap().remove(slot);
                 state.invalidate_slot_sessions(slot);
-                refresh_launch_args_inner(&app, false)?;
                 renew_session(&app);
                 snapshot(&app)
             },
@@ -1469,7 +1501,7 @@ pub async fn browser_launch(
                         launch::spawn_with_urls_locked(&app, &reporter, &[])?
                     };
                     let snap = match pending {
-                        launch::SpawnOutcome::AlreadyReady(snap) => snap,
+                        launch::SpawnOutcome::AlreadyReady(snap) => *snap,
                         launch::SpawnOutcome::WaitRunning(wait) => {
                             launch::wait_launched_holding_slot_gate(&app, wait, &reporter)?
                         }
@@ -1674,7 +1706,7 @@ pub async fn browser_align(
                         return Err("Linux location state is unknown on this desktop; full machine alignment cannot be verified. No system settings were changed.".into());
                     }
                     let _: serde_json::Value = decode(unsafe {
-                        rf_system_region(b"en-US\0".as_ptr().cast(), b"en_US\0".as_ptr().cast())
+                        rf_system_region(c"en-US".as_ptr(), c"en_US".as_ptr())
                     })?;
                 }
                 log.log(
@@ -1689,7 +1721,7 @@ pub async fn browser_align(
                 let _: serde_json::Value = decode(unsafe { rf_system_timezone(zone.as_ptr()) })?;
                 log.log("browser", "ok", "系统时区已核验。", 1, Some(3));
                 let _: serde_json::Value = decode(unsafe {
-                    rf_system_region(b"en-US\0".as_ptr().cast(), b"en_US\0".as_ptr().cast())
+                    rf_system_region(c"en-US".as_ptr(), c"en_US".as_ptr())
                 })?;
                 log.log("browser", "ok", "美国英语与 en_US 区域已保存。", 2, Some(3));
                 if config::machine()?.location_enabled != Some(false) {

@@ -288,8 +288,6 @@ pub(crate) fn relay_switch_scoped_with_auth_in(
     };
     let procs = effective_procs_vec.as_slice();
 
-    let mut cfg = load_config(app_data_dir);
-
     let eval = match evaluate_pool(
         app_data_dir,
         vault,
@@ -379,7 +377,30 @@ pub(crate) fn relay_switch_scoped_with_auth_in(
         };
     }
 
-    let banned_ids = crate::identities::banned::load_ids(vault);
+    let banned_ids = match crate::identities::banned::load_ids_strict(vault) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return RelaySwitchResult {
+                schema: 1,
+                ok: false,
+                switched: false,
+                from_record_id: Some(effective_from),
+                from_name: Some(eval.active_name),
+                target_id: None,
+                target_name: None,
+                target_effective_rem: None,
+                reason: Some(e.clone()),
+                error: Some(e),
+                soonest_reset_ts: None,
+                soonest_reset_eta_sec: None,
+                soonest_reset_name: None,
+                awaiting_reset_accounts: eval.awaiting_reset_accounts,
+                reset_card_accounts: eval.reset_card_accounts,
+                handoff_md_path: None,
+                handoff_json_path: None,
+            };
+        }
+    };
     let target_id_opt = eval
         .ranked_auto_targets
         .iter()
@@ -390,8 +411,29 @@ pub(crate) fn relay_switch_scoped_with_auth_in(
         .cloned();
     let Some(target_id) = target_id_opt else {
         if is_auth_failure && valid_id(&effective_from) {
+            let mut cfg = load_config(app_data_dir);
             quarantine_auth_failed_account(&mut cfg, &effective_from, now_sec);
-            let _ = save_config(app_data_dir, &cfg);
+            if let Err(e) = save_config(app_data_dir, &cfg) {
+                return RelaySwitchResult {
+                    schema: 1,
+                    ok: false,
+                    switched: false,
+                    from_record_id: Some(effective_from),
+                    from_name: Some(eval.active_name),
+                    target_id: None,
+                    target_name: None,
+                    target_effective_rem: None,
+                    reason: Some(e.clone()),
+                    error: Some(e),
+                    soonest_reset_ts: None,
+                    soonest_reset_eta_sec: None,
+                    soonest_reset_name: None,
+                    awaiting_reset_accounts: eval.awaiting_reset_accounts,
+                    reset_card_accounts: eval.reset_card_accounts,
+                    handoff_md_path: None,
+                    handoff_json_path: None,
+                };
+            }
         }
         let mut soonest: Option<(u64, String)> = None;
         for a in &eval.accounts {
@@ -551,6 +593,10 @@ pub(crate) fn relay_switch_scoped_with_auth_in(
         None => (None, None),
     };
 
+    // Reload smart_relay_v1.json AFTER Store::switch so slot_proxies written during
+    // warming promotion (finish_warming_promotion) are never clobbered by a stale snapshot.
+    let mut cfg = load_config(app_data_dir);
+
     let mut newly_archived_unsaved = false;
     if !valid_id(&effective_from) {
         if let Some(archived_id) = outgoing_unsaved_key
@@ -637,7 +683,27 @@ pub(crate) fn relay_switch_scoped_with_auth_in(
             cfg.no_return_until_sec = now_sec + NO_RETURN_COOLDOWN_SEC;
         }
     }
-    let _ = save_config(app_data_dir, &cfg);
+    if let Err(e) = save_config(app_data_dir, &cfg) {
+        return RelaySwitchResult {
+            schema: 1,
+            ok: false,
+            switched: true,
+            from_record_id: Some(effective_from),
+            from_name: Some(eval.active_name),
+            target_id: Some(target_id),
+            target_name: target_acct.as_ref().map(|a| a.name.clone()),
+            target_effective_rem: target_acct.as_ref().map(|a| a.effective_rem),
+            reason: Some(e.clone()),
+            error: Some(e),
+            soonest_reset_ts: None,
+            soonest_reset_eta_sec: None,
+            soonest_reset_name: None,
+            awaiting_reset_accounts: eval.awaiting_reset_accounts,
+            reset_card_accounts: eval.reset_card_accounts,
+            handoff_md_path,
+            handoff_json_path,
+        };
+    }
 
     let reason = if is_auth_failure {
         "auth_failure_quarantined"
@@ -899,12 +965,21 @@ fn scrub_child_env(cmd: &mut Command, bin_dir: &Path, _home: &Path) {
     for key in STRIP_SLOT_ENV_KEYS {
         cmd.env_remove(key);
     }
+    for (env_key, _) in std::env::vars_os() {
+        if let Some(name) = env_key.to_str() {
+            if name.to_ascii_uppercase().starts_with("CLAUDE_LOCAL_RELAY_") {
+                cmd.env_remove(&env_key);
+            }
+        }
+    }
     for key in super::config::PROXY_ENV_KEYS_URL {
         cmd.env_remove(key);
     }
     cmd.env("DISABLE_TELEMETRY", "1");
     cmd.env("DISABLE_ERROR_REPORTING", "1");
     cmd.env("DO_NOT_TRACK", "1");
+    cmd.env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1");
+    cmd.env("DISABLE_FEEDBACK_COMMAND", "1");
     cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
     cmd.env("no_proxy", "localhost,127.0.0.1,::1");
     let mut paths = vec![bin_dir.to_path_buf()];

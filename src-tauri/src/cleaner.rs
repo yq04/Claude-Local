@@ -161,6 +161,34 @@ impl Drop for ShardGuard {
     }
 }
 
+pub(crate) struct CleanerWriteGuard<'a>(&'a Cleaner);
+impl Drop for CleanerWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave_writer();
+    }
+}
+
+pub(crate) struct CleanerQuotaGuard<'a>(&'a Cleaner);
+impl Drop for CleanerQuotaGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave_quota();
+    }
+}
+
+pub(crate) struct AppCleanerWriteGuard(tauri::AppHandle);
+impl Drop for AppCleanerWriteGuard {
+    fn drop(&mut self) {
+        self.0.state::<Cleaner>().leave_writer();
+    }
+}
+
+pub(crate) struct AppCleanerQuotaGuard(tauri::AppHandle);
+impl Drop for AppCleanerQuotaGuard {
+    fn drop(&mut self) {
+        self.0.state::<Cleaner>().leave_quota();
+    }
+}
+
 pub(crate) struct BrowserAccountGuard<'a> {
     cleaner: &'a Cleaner,
     _shard: ShardGuard,
@@ -201,6 +229,22 @@ pub struct Cleaner {
     account_locks: Mutex<HashMap<String, AccountShard>>,
 }
 impl Cleaner {
+    pub(crate) fn acquire_write(&self) -> Result<CleanerWriteGuard<'_>, String> {
+        self.enter()?;
+        Ok(CleanerWriteGuard(self))
+    }
+    pub(crate) fn acquire_quota(&self) -> Result<CleanerQuotaGuard<'_>, String> {
+        self.enter_quota()?;
+        Ok(CleanerQuotaGuard(self))
+    }
+    pub(crate) fn acquire_write_app(app: &tauri::AppHandle) -> Result<AppCleanerWriteGuard, String> {
+        app.state::<Cleaner>().enter()?;
+        Ok(AppCleanerWriteGuard(app.clone()))
+    }
+    pub(crate) fn acquire_quota_app(app: &tauri::AppHandle) -> Result<AppCleanerQuotaGuard, String> {
+        app.state::<Cleaner>().enter_quota()?;
+        Ok(AppCleanerQuotaGuard(app.clone()))
+    }
     pub(crate) fn enter(&self) -> Result<(), String> {
         self.lock_state
             .compare_exchange(0, WRITER_BIT, Ordering::SeqCst, Ordering::SeqCst)
@@ -279,6 +323,40 @@ impl Cleaner {
     // Call only inside the held door, before a real identity/configuration mutation.
     pub(crate) fn begin_identity_change(&self) {
         self.identity_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    fn leave_writer(&self) {
+        let mut cur = self.lock_state.load(Ordering::SeqCst);
+        loop {
+            if (cur & WRITER_BIT) == 0 {
+                break;
+            }
+            match self.lock_state.compare_exchange_weak(
+                cur,
+                cur & !WRITER_BIT,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    pub(crate) fn leave_quota(&self) {
+        let mut cur = self.lock_state.load(Ordering::SeqCst);
+        loop {
+            if (cur & QUOTA_MASK) == 0 {
+                break;
+            }
+            match self.lock_state.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
     pub(crate) fn leave(&self) {
         let mut cur = self.lock_state.load(Ordering::SeqCst);
@@ -598,6 +676,11 @@ pub struct ClaudeProcess {
     #[cfg(windows)]
     #[serde(skip)]
     pub child_shells: Vec<String>,
+    /// Verified `(pid, created_100ns)` ancestor chain (up to 6 hops, traversing non-Claude shells
+    /// with strict `child.created >= parent.created` to defeat Windows PID reuse).
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub ancestors: Vec<(u32, u64)>,
 }
 impl ClaudeProcess {
     pub fn role(&self) -> ClaudeProcessRole {
@@ -816,10 +899,10 @@ pub async fn cleaner_scan(
     folder: Option<String>,
     on_progress: Channel<Progress>,
 ) -> Result<Scan, String> {
-    let state = app.state::<Cleaner>();
-    state.enter()?;
+    let write_guard = Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         reporter.log(
             "scan",
@@ -855,9 +938,7 @@ pub async fn cleaner_scan(
     })
     .await
     .map_err(|_| "深度扫描被中断，请重试。".to_string())
-    .and_then(|r| r);
-    state.leave();
-    result
+    .and_then(|r| r)
 }
 #[cfg(not(test))]
 fn verified_daemon_stop_executable(bg_procs: &[ClaudeProcess]) -> Option<PathBuf> {
@@ -958,6 +1039,13 @@ pub(crate) fn park_background_daemon_in(app_data_dir: Option<&Path>) -> Result<b
         for key in SCRUB_ENV_KEYS {
             cmd.env_remove(key);
         }
+        for (env_key, _) in std::env::vars_os() {
+            if let Some(name) = env_key.to_str() {
+                if name.to_ascii_uppercase().starts_with("CLAUDE_LOCAL_RELAY_") {
+                    cmd.env_remove(&env_key);
+                }
+            }
+        }
         for key in PROXY_ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -973,7 +1061,9 @@ pub(crate) fn park_background_daemon_in(app_data_dir: Option<&Path>) -> Result<b
             .env("no_proxy", "localhost,127.0.0.1,::1")
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_ERROR_REPORTING", "1")
-            .env("DO_NOT_TRACK", "1");
+            .env("DO_NOT_TRACK", "1")
+            .env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1")
+            .env("DISABLE_FEEDBACK_COMMAND", "1");
 
         let Ok(mut child) = cmd.spawn() else {
             return Ok(false);
@@ -1022,6 +1112,11 @@ pub(crate) fn park_if_only_background_in(app_data_dir: Option<&Path>) -> Result<
     let parked = park_background_daemon_in(app_data_dir)?;
     #[cfg(not(test))]
     {
+        if !parked {
+            // 未经 `daemon stop --any` 优雅挂起（例如全局安装 claude.exe 未通过属主核验），
+            // 严禁直接 TerminateProcess 破坏 adopt.json 保活保护。
+            return Ok(false);
+        }
         let remaining = identity::filter_non_slot_processes(app_data_dir, processes()?);
         if !remaining.is_empty() && remaining.iter().all(|p| p.role().is_background()) {
             for target in &remaining {
@@ -1043,9 +1138,6 @@ pub(crate) fn park_if_only_background_in(app_data_dir: Option<&Path>) -> Result<
     Ok(parked)
 }
 
-pub(crate) fn stop_processes() -> Result<usize, String> {
-    stop_processes_in(None)
-}
 pub(crate) fn stop_processes_in(app_data_dir: Option<&Path>) -> Result<usize, String> {
     let filter_main = |all: Vec<ClaudeProcess>| -> Vec<ClaudeProcess> {
         identity::filter_non_slot_processes(app_data_dir, all)
@@ -1129,11 +1221,12 @@ pub(crate) fn wait_claude_workspace_handles_released(home: &Path, timeout_ms: u6
 }
 #[tauri::command]
 pub async fn cleaner_stop(app: tauri::AppHandle) -> Result<Scan, String> {
-    let state = app.state::<Cleaner>();
-    state.enter()?;
+    let write_guard = Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let count = stop_processes()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
+        let app_dir = worker.path().app_data_dir().ok();
+        let count = stop_processes_in(app_dir.as_deref())?;
         let plan = worker.state::<Cleaner>().plan.lock().unwrap().clone();
         let mut scan = scan_scope(
             plan.as_ref().map(|p| p.folder.as_str()),
@@ -1150,9 +1243,7 @@ pub async fn cleaner_stop(app: tauri::AppHandle) -> Result<Scan, String> {
     })
     .await
     .map_err(|_| "结束进程被中断，请刷新。".to_string())
-    .and_then(|r| r);
-    state.leave();
-    result
+    .and_then(|r| r)
 }
 fn selected(plan: &Scan, ids: &[String]) -> Result<Vec<Item>, String> {
     if ids.is_empty() {

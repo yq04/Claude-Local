@@ -239,7 +239,10 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
                     "无法启动 Windows Chromium 浏览器。请检查引擎文件与依赖。".to_string()
                 })?;
             if !running {
-                launch::wait_scope_launch_ready(&profile, &mut child)?;
+                if let Err(err) = launch::wait_scope_launch_ready(&profile, &mut child) {
+                    launch::cleanup_unverified_pending(&state, &settings, slot, child, true);
+                    return Err(err);
+                }
                 state.record_launched_config(&settings, slot, &desired);
             }
             kill_switch::on_managed_browser_spawned(app, slot, true);

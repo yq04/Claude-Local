@@ -15,6 +15,19 @@ export type UsageTotals = {
   requests: number;
   /** Distinct recorded session IDs; absent in older snapshots. */
   sessions?: number;
+  /** Optional extended pricing metadata aligned with Rust `local_usage.rs` and `usage_logs.rs`. */
+  cache_creation_1h_tokens?: number;
+  cache_creation_5m_tokens?: number;
+  speed?: string | null;
+  inference_geo?: string | null;
+  web_search_requests?: number | null;
+};
+export type UsagePricingOptions = {
+  speed?: string | null;
+  inferenceGeo?: string | null;
+  cacheCreation1hTokens?: number | null;
+  cacheCreation5mTokens?: number | null;
+  webSearchRequests?: number | null;
 };
 export type UsageAccount = {
   id: string;
@@ -237,14 +250,74 @@ export function resolveModelPricing(model?: string | null): ModelApiPricing {
   return {inputPerM: 3.00, outputPerM: 15.00, cacheWritePerM: 3.75, cacheReadPerM: 0.30};
 }
 
-export function estimateTotalsCostUsd(totals: UsageTotals, model?: string | null): UsageCostEstimate {
-  const rate = resolveModelPricing(model);
-  const inputCostUsd = (totals.input_tokens * rate.inputPerM) / 1_000_000;
-  const outputCostUsd = (totals.output_tokens * rate.outputPerM) / 1_000_000;
-  const cacheWriteCostUsd = (totals.cache_creation_tokens * rate.cacheWritePerM) / 1_000_000;
-  const cacheReadCostUsd = (totals.cache_read_tokens * rate.cacheReadPerM) / 1_000_000;
-  const costUsd = inputCostUsd + outputCostUsd + cacheWriteCostUsd + cacheReadCostUsd;
-  const cacheSavingsUsd = Math.max(0, totals.cache_read_tokens * (rate.inputPerM - rate.cacheReadPerM)) / 1_000_000;
+export function resolveSpeedCostMultiplier(model?: string | null, speed?: string | null): number {
+  const m = (model ?? '').toLowerCase();
+  const sp = (speed ?? '').trim().toLowerCase();
+  if (sp === 'ultrafast' && (m.includes('fable-5-2') || m.includes('fable-5.2') || m.includes('mythos-5-2') || m.includes('mythos-5.2'))) {
+    return 4;
+  }
+  if (sp === 'fast') {
+    if (
+      m.includes('fable-5-2') ||
+      m.includes('fable-5.2') ||
+      m.includes('opus-4-8') ||
+      m.includes('opus-4.8') ||
+      m.includes('opus-5')
+    ) {
+      return 2;
+    }
+    if (
+      m.includes('opus-4-6') ||
+      m.includes('opus-4.6') ||
+      m.includes('opus-4-7') ||
+      m.includes('opus-4.7')
+    ) {
+      return 6;
+    }
+  }
+  return 1;
+}
+
+export function estimateTotalsCostUsd(
+  totals: UsageTotals,
+  model?: string | null,
+  options?: UsagePricingOptions,
+): UsageCostEstimate {
+  const lower = (model ?? '').toLowerCase();
+  const cw1hRaw = options?.cacheCreation1hTokens ?? totals.cache_creation_1h_tokens ?? 0;
+  const cw5mRaw = options?.cacheCreation5mTokens ?? totals.cache_creation_5m_tokens ?? 0;
+  const cw1h = Number.isFinite(cw1hRaw) && cw1hRaw > 0 ? cw1hRaw : 0;
+  const explicit5m = Number.isFinite(cw5mRaw) && cw5mRaw > 0 ? cw5mRaw : 0;
+  const cw5m =
+    cw1h > 0 || explicit5m > 0
+      ? explicit5m > 0
+        ? explicit5m
+        : Math.max(0, totals.cache_creation_tokens - cw1h)
+      : totals.cache_creation_tokens;
+  const totalIn = totals.input_tokens + totals.cache_read_tokens + cw1h + cw5m;
+  const baseRate = resolveModelPricing(model);
+  const isHaiku55Long =
+    (lower.includes('haiku-5-5') || lower.includes('haiku-5.5')) && totalIn > 100_000;
+  const rate = isHaiku55Long
+    ? {inputPerM: 0.50, outputPerM: 2.50, cacheWritePerM: 0.625, cacheReadPerM: 0.05}
+    : baseRate;
+  const cacheWrite1hPerM = rate.cacheWritePerM * 1.6;
+  const speed = options?.speed ?? totals.speed;
+  const inferenceGeo = options?.inferenceGeo ?? totals.inference_geo;
+  const webSearchRaw = options?.webSearchRequests ?? totals.web_search_requests ?? 0;
+  const webSearchCount = Number.isFinite(webSearchRaw) && webSearchRaw > 0 ? webSearchRaw : 0;
+  const speedMult = resolveSpeedCostMultiplier(model, speed);
+  const geoMult = typeof inferenceGeo === 'string' && inferenceGeo.trim().toLowerCase() === 'us' ? 1.1 : 1;
+  const mult = speedMult * geoMult;
+  const inputCostUsd = ((totals.input_tokens * rate.inputPerM) / 1_000_000) * mult;
+  const outputCostUsd = ((totals.output_tokens * rate.outputPerM) / 1_000_000) * mult;
+  const cacheWriteCostUsd =
+    ((cw5m * rate.cacheWritePerM + cw1h * cacheWrite1hPerM) / 1_000_000) * mult;
+  const cacheReadCostUsd = ((totals.cache_read_tokens * rate.cacheReadPerM) / 1_000_000) * mult;
+  const webSearchCostUsd = webSearchCount * 0.01;
+  const costUsd = inputCostUsd + outputCostUsd + cacheWriteCostUsd + cacheReadCostUsd + webSearchCostUsd;
+  const cacheSavingsUsd =
+    (Math.max(0, totals.cache_read_tokens * (rate.inputPerM - rate.cacheReadPerM)) / 1_000_000) * mult;
   const grossUncached = costUsd + cacheSavingsUsd;
   const savingsRate = grossUncached > 0 && cacheSavingsUsd > 0 ? cacheSavingsUsd / grossUncached : null;
   const cacheReuseRatio = totals.cache_creation_tokens > 0 && totals.cache_read_tokens > 0

@@ -107,12 +107,6 @@ struct Catalog {
 fn error() -> String {
     "加密备份无法验证；源保险库未修改。".into()
 }
-struct CleanerGuard(tauri::AppHandle);
-impl Drop for CleanerGuard {
-    fn drop(&mut self) {
-        self.0.state::<crate::cleaner::Cleaner>().leave();
-    }
-}
 const CLEANUP_FAILED: &str = "临时备份资料未能完全清理；源保险库未修改。";
 
 // Only exclusive directory creation constructs this owner. Never adopt an existing
@@ -235,7 +229,7 @@ fn open_envelope(mut input: fs::File, password: &[u8]) -> Result<codec::Open<fs:
     codec::Open::new(input, key.as_ref()).map_err(|_| error())
 }
 fn validate_backup_entry(member_count: usize, name: &Path, size: u64) -> Result<(), String> {
-    if member_count >= MAX_MEMBERS + 1 {
+    if member_count > MAX_MEMBERS {
         return Err("备份成员数量超过安全上限。".into());
     }
     if name == Path::new("manifest.json") {
@@ -458,10 +452,12 @@ fn collect_files(
 fn archive_filename(name: &str) -> bool {
     name.strip_suffix(".baga").is_some_and(super::valid_id)
 }
+type RescueFileEntry = (String, PathBuf, u64, String);
+
 fn rescue_files(
     vault: &Path,
     hash_files: bool,
-) -> Result<(Vec<(String, PathBuf, u64, String)>, Vec<String>), String> {
+) -> Result<(Vec<RescueFileEntry>, Vec<String>), String> {
     let mut diagnostics = Vec::new();
     let mut files = Vec::new();
     let Ok(meta) = fs::symlink_metadata(vault) else {
@@ -680,60 +676,69 @@ fn authenticate_inner_archive(
     let input = fs::File::open(path).map_err(|_| error())?;
     let opened =
         codec::Open::new(input, master).map_err(|_| "某个身份归档无法认证。".to_string())?;
-    let mut decoded =
+    let decoded =
         super::compression::decode(opened).map_err(|_| "某个身份归档无法解压验证。".to_string())?;
-    let mut tar = tar::Archive::new(&mut decoded);
+    let inner_limits = super::archive_limits::Limits {
+        stream_bytes: MAX_INNER_TOTAL_BYTES,
+        members: MAX_INNER_MEMBERS,
+        path_bytes: MAX_INNER_PATH_BYTES,
+        manifest_bytes: MAX_INNER_MANIFEST_BYTES,
+        ..super::archive_limits::Limits::default()
+    };
+    let mut guarded = super::archive_limits::TarRead::new(decoded, inner_limits);
     let mut names = std::collections::HashSet::new();
     let mut total = 0u64;
     let mut inner_manifest: Option<super::archive::Manifest> = None;
     let mut kinds = std::collections::HashMap::new();
-    for item in tar
-        .entries()
-        .map_err(|_| "某个身份归档内容无效。".to_string())?
     {
-        let mut entry = item.map_err(|_| "某个身份归档内容无效。".to_string())?;
-        let name = entry.path().map_err(|_| error())?.into_owned();
-        if names.len() >= MAX_INNER_MEMBERS {
-            return Err("某个身份归档成员数量超过安全上限。".into());
-        }
-        if name.as_os_str().is_empty()
-            || name.to_string_lossy().len() > MAX_INNER_PATH_BYTES
-            || name
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-            || !names.insert(name.clone())
+        let mut tar = tar::Archive::new(&mut guarded);
+        for item in tar
+            .entries()
+            .map_err(|_| "某个身份归档内容无效。".to_string())?
         {
-            return Err("某个身份归档包含重复或不安全成员。".into());
-        }
-        let kind = entry.header().entry_type();
-        if !kind.is_file() && !kind.is_dir() {
-            return Err("某个身份归档包含链接或特殊文件。".into());
-        }
-        kinds.insert(name.clone(), kind.is_dir());
-        if kind.is_file() {
-            total = total
-                .checked_add(entry.size())
-                .filter(|n| *n <= MAX_INNER_TOTAL_BYTES)
-                .ok_or("某个身份归档超过安全大小上限。")?;
-            if name == Path::new("manifest.json") {
-                if entry.size() > MAX_INNER_MANIFEST_BYTES {
-                    return Err("某个身份归档清单超过大小上限。".into());
+            let mut entry = item.map_err(|_| "某个身份归档内容无效。".to_string())?;
+            let name = entry.path().map_err(|_| error())?.into_owned();
+            if names.len() >= MAX_INNER_MEMBERS {
+                return Err("某个身份归档成员数量超过安全上限。".into());
+            }
+            if name.as_os_str().is_empty()
+                || name.to_string_lossy().len() > MAX_INNER_PATH_BYTES
+                || name
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                || !names.insert(name.clone())
+            {
+                return Err("某个身份归档包含重复或不安全成员。".into());
+            }
+            let kind = entry.header().entry_type();
+            if !kind.is_file() && !kind.is_dir() {
+                return Err("某个身份归档包含链接或特殊文件。".into());
+            }
+            kinds.insert(name.clone(), kind.is_dir());
+            if kind.is_file() {
+                total = total
+                    .checked_add(entry.size())
+                    .filter(|n| *n <= MAX_INNER_TOTAL_BYTES)
+                    .ok_or("某个身份归档超过安全大小上限。")?;
+                if name == Path::new("manifest.json") {
+                    if entry.size() > MAX_INNER_MANIFEST_BYTES {
+                        return Err("某个身份归档清单超过大小上限。".into());
+                    }
+                    let mut manifest_bytes = Vec::with_capacity(entry.size() as usize);
+                    entry
+                        .read_to_end(&mut manifest_bytes)
+                        .map_err(|_| "某个身份归档清单无法读取。".to_string())?;
+                    let parsed: super::archive::Manifest = serde_json::from_slice(&manifest_bytes)
+                        .map_err(|_| "某个身份归档清单格式无效。".to_string())?;
+                    inner_manifest = Some(parsed);
+                } else {
+                    io::copy(&mut entry, &mut io::sink())
+                        .map_err(|_| "某个身份归档无法完整读取。".to_string())?;
                 }
-                let mut manifest_bytes = Vec::with_capacity(entry.size() as usize);
-                entry
-                    .read_to_end(&mut manifest_bytes)
-                    .map_err(|_| "某个身份归档清单无法读取。".to_string())?;
-                let parsed: super::archive::Manifest = serde_json::from_slice(&manifest_bytes)
-                    .map_err(|_| "某个身份归档清单格式无效。".to_string())?;
-                inner_manifest = Some(parsed);
-            } else {
-                io::copy(&mut entry, &mut io::sink())
-                    .map_err(|_| "某个身份归档无法完整读取。".to_string())?;
             }
         }
     }
-    drop(tar);
-    io::copy(&mut decoded, &mut io::sink())
+    io::copy(&mut guarded, &mut io::sink())
         .map_err(|_| "某个身份归档无法完整认证。".to_string())?;
 
     let manifest = inner_manifest.ok_or_else(|| "某个身份归档缺少清单。".to_string())?;
@@ -869,7 +874,7 @@ fn verify_staged(
         return Err("备份缺少必要身份文件或归档。".into());
     }
     let db = Connection::open_with_flags(
-        &vault.join("identities.sqlite"),
+        vault.join("identities.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| error())?;
@@ -1091,7 +1096,7 @@ fn stage_archive(
             io::copy(&mut entry, &mut target).map_err(|_| error())?;
             target.sync_all().map_err(|_| error())?;
         }
-        drop(archive);
+        let _ = archive;
         io::copy(&mut reader, &mut io::sink()).map_err(|_| error())?;
         if !paths.contains(Path::new("manifest.json")) {
             return Err(error());
@@ -1182,53 +1187,56 @@ pub async fn identities_backup_open_location(app: tauri::AppHandle) -> Result<()
 }
 #[tauri::command]
 pub async fn identities_backup_preview(app: tauri::AppHandle) -> Result<BackupPreview, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    let _guard = CleanerGuard(app.clone());
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "产品资料目录无法定位。")?
-        .join("identity-vault");
-    let catalog = source_catalog(&root, false);
-    let (evidence, mut diagnostics) = rescue_files(&root, false)?;
-    if catalog.is_err() && diagnostics.is_empty() {
-        diagnostics.push("catalog_unverified".into());
-    }
-    let (saved_identities, recovery_pending) = catalog
-        .as_ref()
-        .map(|catalog| (catalog.identities, catalog.recovery_pending))
-        .ok()
-        .or_else(|| database_counts(&root.join("identities.sqlite")).ok())
-        .unwrap_or((0, false));
-    if recovery_pending && !diagnostics.iter().any(|value| value == "recovery_pending") {
-        diagnostics.push("recovery_pending".into());
-    }
-    let archives = catalog
-        .as_ref()
-        .map(|catalog| catalog.archives.len() as u64)
-        .unwrap_or_else(|_| {
-            evidence
-                .iter()
-                .filter(|(name, _, _, _)| name.ends_with(".baga"))
-                .count() as u64
-        });
-    let mut bytes = 0u64;
-    for (_, _, length, _) in &evidence {
-        bytes = bytes
-            .checked_add(*length)
-            .filter(|n| *n <= MAX_BACKUP_BYTES)
-            .ok_or("身份保险库超过 16 GiB 备份上限。")?;
-    }
-    Ok(BackupPreview {
-        valid: catalog.is_ok() && !recovery_pending,
-        rescue_available: !evidence.is_empty(),
-        saved_identities,
-        archives,
-        estimated_bytes: bytes,
-        recovery_pending,
-        diagnostics,
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
+        let root = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "产品资料目录无法定位。")?
+            .join("identity-vault");
+        let catalog = source_catalog(&root, false);
+        let (evidence, mut diagnostics) = rescue_files(&root, false)?;
+        if catalog.is_err() && diagnostics.is_empty() {
+            diagnostics.push("catalog_unverified".into());
+        }
+        let (saved_identities, recovery_pending) = catalog
+            .as_ref()
+            .map(|catalog| (catalog.identities, catalog.recovery_pending))
+            .ok()
+            .or_else(|| database_counts(&root.join("identities.sqlite")).ok())
+            .unwrap_or((0, false));
+        if recovery_pending && !diagnostics.iter().any(|value| value == "recovery_pending") {
+            diagnostics.push("recovery_pending".into());
+        }
+        let archives = catalog
+            .as_ref()
+            .map(|catalog| catalog.archives.len() as u64)
+            .unwrap_or_else(|_| {
+                evidence
+                    .iter()
+                    .filter(|(name, _, _, _)| name.ends_with(".baga"))
+                    .count() as u64
+            });
+        let mut bytes = 0u64;
+        for (_, _, length, _) in &evidence {
+            bytes = bytes
+                .checked_add(*length)
+                .filter(|n| *n <= MAX_BACKUP_BYTES)
+                .ok_or("身份保险库超过 16 GiB 备份上限。")?;
+        }
+        Ok(BackupPreview {
+            valid: catalog.is_ok() && !recovery_pending,
+            rescue_available: !evidence.is_empty(),
+            saved_identities,
+            archives,
+            estimated_bytes: bytes,
+            recovery_pending,
+            diagnostics,
+        })
     })
+    .await
+    .map_err(|_| "加密备份预览被中断，请重试。".to_string())?
 }
 #[tauri::command]
 pub async fn identities_backup_export(
@@ -1251,14 +1259,14 @@ pub async fn identities_backup_export(
     if fs::symlink_metadata(&path).is_ok() {
         return Err("目标文件已存在；备份不会覆盖现有文件。".into());
     }
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
-    let _guard = CleanerGuard(app.clone());
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let root = app
             .path()
             .app_data_dir()
             .map_err(|_| "产品资料目录无法定位。")?;
+        let _orch_lock = super::orchestrator::acquire_orchestrate_lock(&root)?;
         export_from_root(&root, &path, password.as_slice(), rescue_mode)
     })
     .await
@@ -1305,8 +1313,9 @@ pub(super) fn export_from_root(
             snapshot_result.map_err(|failure| scratch.cleanup_error(failure))?;
         (files, manifest, Some(scratch))
     };
+    let temp_output_path = path.with_file_name(format!(".backup-export-{}.tmp", super::new_id()?));
     let result = (|| {
-        let output = private::create(path)?;
+        let output = private::create(&temp_output_path)?;
         let sealed = write_envelope(output, password)?;
         let sealed = write_tar(sealed, &manifest, &files)?;
         let output = sealed.finish().map_err(|_| error())?;
@@ -1314,9 +1323,14 @@ pub(super) fn export_from_root(
         drop(output);
         let stage_parent = root.join("backup-staging");
         let (mut verified_stage, verified_manifest, _) =
-            stage_archive(path, &stage_parent, password, rescue_mode)?;
+            stage_archive(&temp_output_path, &stage_parent, password, rescue_mode)?;
         let mut diagnostics = Vec::new();
         verified_stage.cleanup_diagnostic(&mut diagnostics);
+        if fs::symlink_metadata(path).is_ok() {
+            return Err("目标文件已存在；备份不会覆盖现有文件。".into());
+        }
+        crate::cleaner::file_io::rename_retry(&temp_output_path, path).map_err(|_| error())?;
+        private::sync_parent(path);
         let length = fs::metadata(path).map_err(|_| error())?.len();
         Ok(BackupReceipt {
             path: path.to_string_lossy().into_owned(),
@@ -1330,6 +1344,9 @@ pub(super) fn export_from_root(
             diagnostics,
         })
     })();
+    if result.is_err() {
+        let _ = crate::cleaner::file_io::remove_file_retry(&temp_output_path);
+    }
     match result {
         Ok(mut receipt) => {
             if let Some(scratch) = &mut scratch {
@@ -1349,31 +1366,35 @@ pub async fn identities_backup_inspect(
     path: String,
     passphrase: String,
 ) -> Result<BackupInspection, String> {
-    if passphrase.len() < 1 || passphrase.len() > 1024 {
+    if passphrase.is_empty() || passphrase.len() > 1024 {
         return Err("备份口令长度无效。".into());
     }
     let password = Zeroizing::new(passphrase.into_bytes());
     let path = bounded_path(&path)?;
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "产品资料目录无法定位。")?;
-    let (mut stage, mut manifest, recovery_pending) = stage_archive(
-        &path,
-        &root.join("backup-staging"),
-        password.as_slice(),
-        true,
-    )?;
-    stage.cleanup_diagnostic(&mut manifest.diagnostics);
-    Ok(BackupInspection {
-        saved_identities: manifest.saved_identities,
-        archives: manifest.archives,
-        bytes: fs::metadata(path).map_err(|_| error())?.len(),
-        verified: manifest.mode == "full",
-        rescue_copy: manifest.mode == "rescue",
-        recovery_pending,
-        diagnostics: manifest.diagnostics,
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "产品资料目录无法定位。")?;
+        let (mut stage, mut manifest, recovery_pending) = stage_archive(
+            &path,
+            &root.join("backup-staging"),
+            password.as_slice(),
+            true,
+        )?;
+        stage.cleanup_diagnostic(&mut manifest.diagnostics);
+        Ok(BackupInspection {
+            saved_identities: manifest.saved_identities,
+            archives: manifest.archives,
+            bytes: fs::metadata(path).map_err(|_| error())?.len(),
+            verified: manifest.mode == "full",
+            rescue_copy: manifest.mode == "rescue",
+            recovery_pending,
+            diagnostics: manifest.diagnostics,
+        })
     })
+    .await
+    .map_err(|_| "加密备份核验被中断；源保险库未修改。".to_string())?
 }
 #[tauri::command]
 pub async fn identities_backup_restore_new(
@@ -1381,26 +1402,34 @@ pub async fn identities_backup_restore_new(
     path: String,
     passphrase: String,
 ) -> Result<RestoreReceipt, String> {
-    if passphrase.len() < 1 || passphrase.len() > 1024 {
+    if passphrase.is_empty() || passphrase.len() > 1024 {
         return Err("备份口令长度无效。".into());
     }
     let password = Zeroizing::new(passphrase.into_bytes());
     let path = bounded_path(&path)?;
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "产品资料目录无法定位。")?;
-    restore_from_archive(&path, &root, password.as_slice())
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "产品资料目录无法定位。")?;
+        restore_from_archive(&path, &root, password.as_slice())
+    })
+    .await
+    .map_err(|_| "加密备份恢复被中断；源保险库未修改。".to_string())?
 }
 pub(super) fn restore_from_archive(
     path: &Path,
     root: &Path,
     password: &[u8],
 ) -> Result<RestoreReceipt, String> {
-    let (mut stage, manifest, _) = stage_archive(&path, &root.join("backup-staging"), password, true)?;
+    let (mut stage, manifest, _) = stage_archive(path, &root.join("backup-staging"), password, true)?;
+    let target_parent = root.join("restored-vaults");
+    let mut dest_guard = match ScratchGuard::create(&target_parent, "verified-copy") {
+        Ok(guard) => guard,
+        Err(failure) => return Err(stage.cleanup_error(failure)),
+    };
+    let destination = dest_guard.path.clone();
     let result = (|| {
-        let target_parent = root.join("restored-vaults");
-        let destination = new_private_dir(&target_parent, "verified-copy")?;
         if manifest.mode == "rescue" {
             let evidence_root = destination.join("rescue-evidence");
             private::directory(&evidence_root)?;
@@ -1421,6 +1450,7 @@ pub(super) fn restore_from_archive(
             }
             let mut diagnostics = Vec::new();
             stage.cleanup_diagnostic(&mut diagnostics);
+            dest_guard.armed = false;
             return Ok(RestoreReceipt {
                 path: evidence_root.to_string_lossy().into_owned(),
                 saved_identities: manifest.saved_identities,
@@ -1499,6 +1529,7 @@ pub(super) fn restore_from_archive(
         }
         let mut diagnostics = Vec::new();
         stage.cleanup_diagnostic(&mut diagnostics);
+        dest_guard.armed = false;
         Ok(RestoreReceipt {
             path: destination.to_string_lossy().into_owned(),
             saved_identities: manifest.saved_identities,
@@ -1510,7 +1541,13 @@ pub(super) fn restore_from_archive(
             diagnostics,
         })
     })();
-    result.map_err(|failure| stage.cleanup_error(failure))
+    match result {
+        Ok(receipt) => Ok(receipt),
+        Err(failure) => {
+            let failure = dest_guard.cleanup_error(failure);
+            Err(stage.cleanup_error(failure))
+        }
+    }
 }
 fn copy_private(source: &Path, target: &Path) -> Result<(), String> {
     private::safe(source)?;

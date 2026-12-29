@@ -47,6 +47,7 @@ import {
   meetsDynamicSwitchMargin,
   normalizePlanSlug,
   noteRelayAccountRateLimited,
+  noteRelayAccountsRateLimited,
   noteRelayAccountSwitch,
   pickBestRelayCandidate,
   recordRelayLaunchDir,
@@ -1929,6 +1930,29 @@ test('SmartRelayConfig omits dead autoSwitchWhenIdle field and strips legacy aut
   const sanitized = sanitizeSmartRelayConfig({autoSwitchWhenIdle: true, enabled: true});
   expect('autoSwitchWhenIdle' in sanitized).toBe(false);
   expect(sanitized.enabled).toBe(true);
+  expect(sanitized.schema).toBe(1);
+  expect(sanitizeSmartRelayConfig({schema: 2}).schema).toBe(2);
+  expect(sanitizeSmartRelayConfig({preferredAccountId: 'a'.repeat(65)}).preferredAccountId).toBeNull();
+  expect(sanitizeSmartRelayConfig({excludedAccountIds: ['bad:id', 'good_id-1']}).excludedAccountIds).toEqual(['good_id-1']);
+  expect(sanitizeSmartRelayConfig({slotProxies: {current: 'http://127.0.0.1:7899', ['a'.repeat(65)]: 'http://127.0.0.1:7900', 'ok-1': 'http://127.0.0.1:7901'}}).slotProxies).toEqual({'ok-1': 'http://127.0.0.1:7901'});
+});
+
+test('noteRelayAccountsRateLimited batches multiple cooldowns into a single config publish', () => {
+  resetSmartRelayConfig();
+  let notifications = 0;
+  const unsub = subscribeSmartRelayConfig(() => { notifications += 1; });
+  try {
+    const next = noteRelayAccountsRateLimited([
+      {accountId: 'acc-1', retryAtMs: 1_800_000_000_000},
+      {accountId: 'acc-2', retryAtMs: 1_800_000_600_000},
+    ], 1_799_999_000);
+    expect(notifications).toBe(1);
+    expect(next.cooldownUntilSec['acc-1']).toBe(1_800_000_000);
+    expect(next.cooldownUntilSec['acc-2']).toBe(1_800_000_600);
+  } finally {
+    unsub();
+    resetSmartRelayConfig();
+  }
 });
 
 test('clearAccountCooldown invokes identities_orchestrator_clear_cooldown in native mode (including clearNoReturn) and transitions omitted cli_default_proxy to null', async () => {

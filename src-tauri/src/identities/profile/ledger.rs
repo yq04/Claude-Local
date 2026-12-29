@@ -593,6 +593,7 @@ pub(in crate::identities) fn read_ledger_root(vault_dir: &Path) -> Option<Value>
     read_bounded_json(&parent.join("quota_ledger.json"), 8 * 1024 * 1024)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_anchor_scoped_extras(
     anchor: Option<&Value>,
     entry: Option<&Value>,

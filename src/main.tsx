@@ -5,7 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import {Panel, NavButton, MotionRoot, TooltipProvider, MOTION, motion} from 'cromma-ui';
-import {Fragment, useState, useEffect, useRef} from 'react';
+import {Fragment, useCallback, useState, useEffect, useRef} from 'react';
 import {useI18n} from './i18n';
 import {createRoot} from 'react-dom/client';
 import {getCurrentWindow} from '@tauri-apps/api/window';
@@ -157,6 +157,14 @@ function App() {
     setPage('cleaner');
   }
 
+  const consumeIdentityReview = useCallback((requestId: number) => {
+    setIdentityReviewRequest(current => (current?.requestId === requestId ? null : current));
+  }, []);
+
+  const consumeFocusAccount = useCallback((requestId: number) => {
+    setFocusAccountRequest(current => (current?.requestId === requestId ? null : current));
+  }, []);
+
   const isCompact = prefs.sidebarLayout === 'compact';
 
   return (
@@ -226,13 +234,9 @@ function App() {
               <IdentityPanel
                 onBusy={setAdvancedBusy}
                 identityReviewRequest={identityReviewRequest}
-                onIdentityReviewConsumed={requestId =>
-                  setIdentityReviewRequest(current => (current?.requestId === requestId ? null : current))
-                }
+                onIdentityReviewConsumed={consumeIdentityReview}
                 focusAccountRequest={focusAccountRequest}
-                onFocusAccountConsumed={requestId =>
-                  setFocusAccountRequest(current => (current?.requestId === requestId ? null : current))
-                }
+                onFocusAccountConsumed={consumeFocusAccount}
                 openRelayRequest={openRelayRequest}
               />
             )}

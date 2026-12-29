@@ -184,7 +184,7 @@ def _scan_online_stream(stream, deadline):
     early_candidates = {}
     early_bytes = 0
     seen = set()
-    data_member_re = re.compile(r"data/\d{1,4}")
+    data_member_re = re.compile(r"data/(?:0|[1-9]\d{0,3})")
     with tarfile.open(fileobj=bounded, mode="r|", bufsize=65536, tarinfo=_BoundedTarInfo) as archive:
         for member in archive:
             _check(deadline)
@@ -296,10 +296,10 @@ def _scan_with_tar_stream(compressed, runner, deadline):
         if process.poll() is None:
             process.kill()
         process.wait()
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            pipe.close()
         for thread in threads:
             thread.join(timeout=1)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            pipe.close()
 
 
 def _scan(compressed, wanted, deadline):

@@ -3215,3 +3215,76 @@ fn verification_tokens_isolate_slots_and_evict_the_oldest() {
     assert!(!browser.has_slot_session("slot-1"));
     assert!(browser.has_slot_session("slot-2"));
 }
+
+#[test]
+fn phase0_browser_isp_word_boundary_tun_preflight_and_bridge_integrity() {
+    // 1. Word-boundary ISP matching avoids false positives like "Amazonia Fibra Telecom" while catching "Amazon.com, Inc."
+    let amazonia = network::Exit {
+        ip: "203.0.113.51".into(),
+        country: "BR".into(),
+        isp: "Amazonia Fibra Telecom LTDA".into(),
+        asn: Some("AS64512".into()),
+        ..Default::default()
+    };
+    assert!(
+        !network::is_hard_datacenter_exit(&amazonia),
+        "substring 'amazon' inside 'Amazonia' must not trigger hard datacenter classification"
+    );
+    let aws_isp = network::Exit {
+        ip: "203.0.113.52".into(),
+        country: "US".into(),
+        isp: "Amazon Data Services".into(),
+        asn: Some("AS64512".into()),
+        ..Default::default()
+    };
+    assert!(network::is_hard_datacenter_exit(&aws_isp));
+
+    // 2. Empty proxy + non-restricted US host + TUN inactive MUST fail closed when exit is unsupported or unreachable!
+    let mut us_machine = machine();
+    us_machine.timezone = "America/New_York".into();
+    us_machine.locale = "en_US".into();
+    us_machine.locale_country = "US".into();
+    us_machine.languages = vec!["en-US".into()];
+    let empty_cfg = Config::default();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let body = "ip=198.51.100.7\nloc=CN\n";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let cn_url = format!("http://{addr}/cdn-cgi/trace");
+    let err = config::evaluate_browser_launch_policy_inner(
+        &empty_cfg,
+        &us_machine,
+        true,
+        false,
+        &[cn_url.as_str()],
+        Some(false),
+    )
+    .unwrap_err();
+    srv.join().unwrap();
+    assert_eq!(err, "browser.error.unsupportedExitCountry");
+
+    // 3. quota_bridge_extension verification fails closed on tampered/empty extension directory
+    let bad_ext_root = sample().join("bad-ext");
+    std::fs::create_dir_all(&bad_ext_root).unwrap();
+    std::fs::write(bad_ext_root.join("manifest.json"), b"{\"manifest_version\":3,\"background\":{\"service_worker\":\"../escape.js\"}}").unwrap();
+    assert!(config::compute_quota_bridge_revision_at(&bad_ext_root).is_empty());
+    let _ = std::fs::remove_dir_all(bad_ext_root.parent().unwrap());
+}

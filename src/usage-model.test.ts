@@ -321,3 +321,44 @@ test('summarizeSessionEfficiency computes avg session cost, turns and output acr
     avgTokensPerSession: null,
   });
 });
+
+test('estimateTotalsCostUsd supports extended pricing parity (1h cache write, Haiku 5.5 >100k, speed, geo, web search)', () => {
+  // 1h cache write = 1.6x 5m write (Opus 5.6: $8/M vs $5/M)
+  const opus1h = estimateTotalsCostUsd(
+    {
+      ...emptyUsage(),
+      input_tokens: 1_000_000,
+      cache_creation_tokens: 1_000_000,
+      cache_creation_1h_tokens: 1_000_000,
+      total_tokens: 2_000_000,
+    },
+    'claude-opus-5-6',
+  );
+  expect(opus1h.costUsd).toBeCloseTo(4 + 8, 4);
+
+  // Haiku 5.5 >100k context jumps 5x ($0.50/$2.50/$0.625/$0.05)
+  const haikuLong = estimateTotalsCostUsd(
+    {
+      ...emptyUsage(),
+      input_tokens: 200_000,
+      output_tokens: 100_000,
+      total_tokens: 300_000,
+    },
+    'claude-haiku-5-5',
+  );
+  expect(haikuLong.costUsd).toBeCloseTo(0.10 + 0.25, 4);
+
+  // Speed 2x (fast on Opus 5.6) + inference_geo=us 1.1x + 3 web_search requests ($0.03)
+  const extended = estimateTotalsCostUsd(
+    {
+      ...emptyUsage(),
+      input_tokens: 1_000_000,
+      total_tokens: 1_000_000,
+      speed: 'fast',
+      inference_geo: 'us',
+      web_search_requests: 3,
+    },
+    'claude-opus-5-6',
+  );
+  expect(extended.costUsd).toBeCloseTo(4 * 2 * 1.1 + 0.03, 4);
+});

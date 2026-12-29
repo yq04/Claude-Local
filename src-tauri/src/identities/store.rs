@@ -169,7 +169,10 @@ pub(crate) fn parse_no_proxy_host_token(token_lower: &str) -> Option<(&str, bool
             None => (token_lower, false),
         }
     };
-    let clean = host_part.trim_start_matches("*.").trim_start_matches('.');
+    let clean = host_part
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.');
     (!clean.is_empty()).then_some((clean, has_port))
 }
 
@@ -318,7 +321,7 @@ impl Store {
         fs::File::open(&key_path)
             .map_err(problem)?
             .take(33)
-            .read_to_end(&mut *key)
+            .read_to_end(&mut key)
             .map_err(problem)?;
         if key.len() != 32 {
             return Err("身份密钥无效。".into());
@@ -416,12 +419,14 @@ impl Store {
                     role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
                     #[cfg(windows)]
                     child_shells: Vec::new(),
+                    #[cfg(windows)]
+                    ancestors: Vec::new(),
                 });
             }
         }
         super::orchestrator::live_slot_pids_in_dir(slot_dir, &procs)
     }
-    fn wait_for_slot_oauth_locks(slot_dir: &Path) {
+    fn wait_for_slot_oauth_locks(slot_dir: &Path) -> Result<(), String> {
         let mut lock_candidates = vec![
             slot_dir.join(".oauth_refresh.lock"),
             slot_dir.join(".oauth_refresh.lock.owner"),
@@ -464,8 +469,11 @@ impl Store {
                     active_lock = true;
                 }
             }
-            if !active_lock || std::time::Instant::now() >= deadline {
-                break;
+            if !active_lock {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("relay.error.targetSlotBusy".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -505,7 +513,7 @@ impl Store {
         if !self.slot_live_pids(slot_dir).is_empty() {
             return Err("relay.error.targetSlotBusy".into());
         }
-        Self::wait_for_slot_oauth_locks(slot_dir);
+        Self::wait_for_slot_oauth_locks(slot_dir)?;
         let drifted_marker = slot_dir.join(".slot-drifted");
         if drifted_marker.exists() {
             return Err("relay.error.slotCredentialDrift".into());
@@ -821,7 +829,7 @@ impl Store {
         Ok(())
     }
     fn preserved_project_paths_for_live_adopt(home: &Path) -> Vec<PathBuf> {
-        let Ok(projects_canon) = dunce::canonicalize(&home.join(".claude/projects")) else {
+        let Ok(projects_canon) = dunce::canonicalize(home.join(".claude/projects")) else {
             return Vec::new();
         };
         super::profile::live_adopt_referenced_paths(home)
@@ -1740,7 +1748,7 @@ impl Store {
         if let Some(ref preserved) = preserved_proxy {
             let _ = self.restore_missing_settings_proxy_env(&settings_path, preserved);
         }
-        self.merge_kept_history(stage, policy)?;
+        self.merge_kept_history(stage, policy, phase == "rollback")?;
         reporter.log(
             phase,
             "ok",
@@ -1765,7 +1773,12 @@ impl Store {
         }
         Ok(())
     }
-    fn merge_kept_history(&self, stage: &Stage, policy: &Policy) -> Result<(), String> {
+    fn merge_kept_history(
+        &self,
+        stage: &Stage,
+        policy: &Policy,
+        is_rollback: bool,
+    ) -> Result<(), String> {
         if policy.projects {
             let claude_json = self.home.join(".claude.json");
             if let Some((n, _)) = stage
@@ -1777,7 +1790,7 @@ impl Store {
             {
                 let data = stage.path.join(format!("data/{n}"));
                 if data.is_file() {
-                    if let Ok(bytes) = fs::read(&data) {
+                    if let Ok(bytes) = crate::cleaner::file_io::read_bytes_retry(&data) {
                         if let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                             let _ = identity::merge_kept_projects(&claude_json, &saved);
                         }
@@ -1799,22 +1812,27 @@ impl Store {
             if !data.exists() {
                 continue;
             }
-            self.stopped()?;
+            if !is_rollback {
+                self.stopped()?;
+            }
             private::parents(source.path.parent().unwrap())?;
             if source.path.exists() {
                 private::safe(&source.path)?;
             }
             if data.is_dir() {
                 walk(&data, &data, &mut |path, relative, directory| {
-                    self.during_io()?;
+                    if !is_rollback {
+                        self.during_io()?;
+                    }
                     let target = source.path.join(relative);
                     if directory {
                         private::directory(&target)
                     } else if !target.exists() {
                         private::directory(target.parent().unwrap())?;
                         let mut dest = private::create(&target)?;
-                        io::copy(&mut fs::File::open(path).map_err(problem)?, &mut dest)
-                            .map_err(problem)?;
+                        let mut input =
+                            crate::cleaner::file_io::open_read_retry(path).map_err(problem)?;
+                        io::copy(&mut input, &mut dest).map_err(problem)?;
                         dest.sync_all().map_err(problem)
                     } else {
                         Ok(())
@@ -1823,8 +1841,8 @@ impl Store {
             } else if !source.path.exists() {
                 private::directory(source.path.parent().unwrap())?;
                 let mut output = private::create(&source.path)?;
-                io::copy(&mut fs::File::open(data).map_err(problem)?, &mut output)
-                    .map_err(problem)?;
+                let mut input = crate::cleaner::file_io::open_read_retry(&data).map_err(problem)?;
+                io::copy(&mut input, &mut output).map_err(problem)?;
                 output.sync_all().map_err(problem)?;
             }
         }
@@ -1927,9 +1945,34 @@ impl Store {
             }
             crate::cleaner::file_io::rename_retry(&path, &trash).map_err(problem)?;
             private::sync_parent(&trash);
+            let was_active_card = self.db.get("active")?.as_deref() == Some(id);
             if let Err(e) = self.db.forget(id) {
                 let _ = crate::cleaner::file_io::rename_retry(&trash, &path);
                 return Err(e);
+            }
+            if was_active_card {
+                if let Some(ref prev_base) = self.read_proxy_baseline() {
+                    if prev_base.applied_slot_id == id {
+                        let settings_path = self.home.join(".claude/settings.json");
+                        let settings_local_path = self.home.join(".claude/settings.local.json");
+                        if Self::settings_proxy_aligned(
+                            &settings_local_path,
+                            &prev_base.applied_proxy,
+                        ) {
+                            let _ = self.restore_settings_proxy_env_baseline(
+                                &settings_local_path,
+                                prev_base.settings_local_env.as_ref(),
+                            );
+                        }
+                        if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy) {
+                            let _ = self.restore_settings_proxy_env_baseline(
+                                &settings_path,
+                                prev_base.settings_env.as_ref(),
+                            );
+                        }
+                        let _ = self.save_proxy_baseline(None);
+                    }
+                }
             }
             if let Some(ref slot_dir) = idle_slot_dir {
                 let _ = super::orchestrator::remove_idle_slot_dir(slot_dir);
@@ -2034,7 +2077,7 @@ impl Store {
         if self.db.get("recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
-        if target != "empty" && super::banned::load_ids(&self.vault).contains(target) {
+        if target != "empty" && super::banned::load_ids_strict(&self.vault)?.contains(target) {
             return Err(
                 "该账号已移入封禁归档区；如需切入 CLI，请先在封禁归档区将其恢复为正常账号。"
                     .into(),
@@ -2301,6 +2344,15 @@ impl Store {
                 None,
             );
             let mut cleanroom_warning = false;
+            // Persist proxy baseline BEFORE mutating live settings(.local).json so a mid-switch
+            // crash can never mistake the incoming slot proxy for the global baseline on recovery.
+            let next_proxy_baseline_encoded = match next_proxy_baseline.as_ref() {
+                Some(snap) => Some(serde_json::to_string(snap).map_err(problem)?),
+                None => None,
+            };
+            if let Some(ref encoded) = next_proxy_baseline_encoded {
+                self.db.set_state(PROXY_BASELINE_STATE_KEY, encoded)?;
+            }
             if let Some(ref preserved) = pre_switch_proxy {
                 if self
                     .restore_missing_settings_proxy_env(&settings_path, preserved)
@@ -2404,19 +2456,22 @@ impl Store {
                 0,
                 Some(1),
             );
-            self.db
-                .complete_with_pending(target, pending_empty_device_id.as_deref())?;
-            self.save_proxy_baseline(next_proxy_baseline.as_ref())?;
-            if let (Some(app_dir), Some(draft)) = (self.vault.parent(), handoff_draft.as_ref()) {
-                if let Ok(paths) = super::handoff::commit_handoff_draft(app_dir, draft) {
-                    committed_handoff = Some(paths);
-                }
-            }
             let next_account = if target == "empty" {
                 None
             } else {
                 self.record(target)?.account_key
             };
+            let baseline_state_val = next_proxy_baseline_encoded.as_deref().unwrap_or("");
+            self.db.complete_with_pending_and_state(
+                target,
+                pending_empty_device_id.as_deref(),
+                &[(PROXY_BASELINE_STATE_KEY, Some(baseline_state_val))],
+            )?;
+            if let (Some(app_dir), Some(draft)) = (self.vault.parent(), handoff_draft.as_ref()) {
+                if let Ok(paths) = super::handoff::commit_handoff_draft(app_dir, draft) {
+                    committed_handoff = Some(paths);
+                }
+            }
             if target == "empty" {
                 super::usage::commit_empty_login_boundary(&self.vault, &self.home);
             } else {
@@ -2491,6 +2546,7 @@ impl Store {
                             );
                         }
                     }
+                    let _ = self.save_proxy_baseline(active_proxy_baseline.as_ref());
                     if !record.empty {
                         self.stamp_isolated_device_identity(&record.id)?;
                     }

@@ -100,7 +100,7 @@ export function BrowserPanel({ onBusy }: {
         void refreshKillSwitch();
         void invoke<IdentityState>('identities_read')
             .then(idState => {
-                if (live.current && Array.isArray(idState?.browser?.bound_ids)) {
+                if (live.current && sequence === snapshotSequence.current && Array.isArray(idState?.browser?.bound_ids)) {
                     setBoundAccountCount(idState.browser.bound_ids.length);
                 }
             })
@@ -247,7 +247,10 @@ export function BrowserPanel({ onBusy }: {
         spoofedNativeGraphicsWarning ||
         multiBoundNativeGraphicsHint,
     );
-    function edit<K extends keyof BrowserConfig>(key: K, value: BrowserConfig[K]) { setDraft(old => old ? { ...old, [key]: value } : old); }
+    function edit<K extends keyof BrowserConfig>(key: K, value: BrowserConfig[K]) {
+        if (key === 'proxy') setRelaySyncResult(null);
+        setDraft(old => old ? { ...old, [key]: value } : old);
+    }
     async function handleSaveConfig() {
         if (!draft || !state || gate.current || checkingMigration) return;
         const proxyChanged = draft.proxy.trim() !== state.config.proxy.trim();

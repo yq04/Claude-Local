@@ -403,23 +403,22 @@ async fn run(
     change: bool,
     action: impl FnOnce(&tauri::AppHandle) -> Result<(), String> + Send + 'static,
 ) -> Result<State, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
     if change {
-        cleaner.begin_identity_change();
+        app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     }
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         action(&worker)?;
         super::state(&worker)
     })
     .await
     .map_err(|_| "养号卡操作中断，请刷新检查。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn identities_warming_create(
     app: tauri::AppHandle,
@@ -453,26 +452,37 @@ pub async fn identities_warming_create(
     run(app, false, move |app| {
         let reporter = Reporter::channel(Some(on_progress));
         let vault = super::vault(app)?;
-        let mut db = Database::open(&vault)?;
-        if db.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
-        }
-        cleanup_promoted(&vault, &mut db)?;
-        let mut cards = read_cards(&vault)?;
-        if cards.len() >= MAX_CARDS {
-            return Err("最多可创建 128 张养号卡。".into());
-        }
-        let (slot, _) = db.bind_warming(&card.id)?;
-        cards.push(card.clone());
-        if let Err(error) = write_cards(&vault, &cards) {
-            return match db.remove_warming_binding(&card.id) {
-                Ok(()) => Err(error),
-                Err(_) => Err(format!("{error} 浏览器预留绑定未能回收，请刷新。")),
-            };
-        }
+        let slot = {
+            let _orch_lock = vault
+                .parent()
+                .map(super::orchestrator::acquire_orchestrate_lock)
+                .transpose()?;
+            let mut db = Database::open(&vault)?;
+            if db.get("recovery")?.is_some() {
+                return Err("请先恢复未完成的身份切换。".into());
+            }
+            cleanup_promoted(&vault, &mut db)?;
+            let mut cards = read_cards(&vault)?;
+            if cards.len() >= MAX_CARDS {
+                return Err("最多可创建 128 张养号卡。".into());
+            }
+            let (slot, _) = db.bind_warming(&card.id)?;
+            cards.push(card.clone());
+            if let Err(error) = write_cards(&vault, &cards) {
+                return match db.remove_warming_binding(&card.id) {
+                    Ok(()) => Err(error),
+                    Err(_) => Err(format!("{error} 浏览器预留绑定未能回收，请刷新。")),
+                };
+            }
+            slot
+        };
         // A browser launch failure leaves the durable card available for retry.
         crate::browser::switch_warming_browser(app, &reporter, &slot, &open_mode)?;
         crate::browser::kill_switch::notify_browser_activity();
+        let _orch_lock = vault
+            .parent()
+            .map(super::orchestrator::acquire_orchestrate_lock)
+            .transpose()?;
         mark_opened(&vault, &card.id, &open_mode)
     })
     .await
@@ -489,6 +499,7 @@ fn mark_opened(vault: &Path, id: &str, mode: &str) -> Result<(), String> {
     write_cards(vault, &cards)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_card_update(
     previous: WarmingCardRecord,
     name: String,
@@ -618,6 +629,7 @@ fn apply_probe_outcome_with_exit_and_ack(
     Ok((card, status, message))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn identities_warming_update(
     app: tauri::AppHandle,
@@ -632,6 +644,10 @@ pub async fn identities_warming_update(
 ) -> Result<State, String> {
     run(app, false, move |app| {
         let vault = super::vault(app)?;
+        let _orch_lock = vault
+            .parent()
+            .map(super::orchestrator::acquire_orchestrate_lock)
+            .transpose()?;
         let db = Database::open(&vault)?;
         let previous = available(&vault, &db, &id)?;
         let card = apply_card_update(
@@ -697,17 +713,21 @@ pub async fn identities_warming_probe_check(
             })
         }
         Ok(exit) => {
-            let cleaner = app.state::<crate::cleaner::Cleaner>();
-            cleaner.enter()?;
+            let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
             let worker = app.clone();
             let lock = lock_current == Some(true);
-            let result = tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _write_guard = write_guard;
                 let vault = super::vault(&worker)?;
                 let browser = worker.state::<crate::browser::Browser>();
                 let root = vault.parent().ok_or_else(problem)?.join("browser");
                 let (updated, status, probe_message) = browser.with_slot_then_gate(
                     || Database::open(&vault)?.browser_for(&id)?.ok_or_else(problem),
                     |slot| {
+                        let _orch_lock = vault
+                            .parent()
+                            .map(super::orchestrator::acquire_orchestrate_lock)
+                            .transpose()?;
                         if slot != initial_slot {
                             return Err("养号卡浏览器绑定已变化，请重试。".into());
                         }
@@ -790,9 +810,7 @@ pub async fn identities_warming_probe_check(
             })
             .await
             .map_err(|_| "养号卡操作中断，请刷新检查。".to_string())
-            .and_then(|r| r);
-            cleaner.leave();
-            result
+            .and_then(|r| r)
         }
     }
 }
@@ -817,6 +835,10 @@ pub async fn identities_warming_open(
             &open_mode,
         )?;
         crate::browser::kill_switch::notify_browser_activity();
+        let _orch_lock = vault
+            .parent()
+            .map(super::orchestrator::acquire_orchestrate_lock)
+            .transpose()?;
         mark_opened(&vault, &id, &open_mode)
     })
     .await
@@ -850,12 +872,16 @@ pub async fn identities_warming_promote(
             db.prepare_warming_promotion(&id, &slot)?;
             let mut store = super::store::Store::open(&vault, &crate::cleaner::identity::root()?)?;
             store.suppress_browser_draft = true;
-            store.switch("empty", &current_name, &policy, &reporter)
+            let switch_res = store.switch("empty", &current_name, &policy, &reporter);
+            if let Err(error) = switch_res {
+                if db.rollback_warming_promotion(&id).is_err() {
+                    return Err(format!("{error} 转正预留未能撤销，请先恢复身份切换。"));
+                }
+                return Err(error);
+            }
+            Ok(())
         });
         if let Err(error) = result {
-            if db.rollback_warming_promotion(&id).is_err() {
-                return Err(format!("{error} 转正预留未能撤销，请先恢复身份切换。"));
-            }
             crate::browser::sync_current_launch_args(app);
             return Err(error);
         }
@@ -881,6 +907,10 @@ pub async fn identities_warming_delete(
             crate::browser::detach_warming_browser(app, &Reporter::channel(None))?;
         }
         crate::browser::delete_saved(app, &id, delete_browser, || {
+            let _orch_lock = vault
+                .parent()
+                .map(super::orchestrator::acquire_orchestrate_lock)
+                .transpose()?;
             let cards = read_cards(&vault)?;
             let old_subs = subscription::read_store_checked(&vault)?;
             let mut subs = old_subs.clone();

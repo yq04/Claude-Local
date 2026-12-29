@@ -1,5 +1,5 @@
 // [INPUT]: Windows `ipconfig /all` UTF-8 输出、Win32 非 Unicode 系统区域/代码页（`GetSystemDefaultLocaleName`/`GetACP`）或非 Windows 内核 UDP 路由探测结果。
-// [OUTPUT]: 过滤校园网大内网/WSL/Hyper-V 虚拟交换机/Fake-IP/公网 WAN 后的 RFC1918 私有局域网候选、TUN/明文 DNS（含非 TUN 公网 IPv6 DNS）状态、双栈公网 IPv6 状态（`global_ipv6_active`）及非英语系统区域布尔值。
+// [OUTPUT]: 过滤校园网大内网/WSL/Hyper-V/Tailscale/WireGuard 等虚拟网卡/Fake-IP/公网 WAN 后的 RFC1918 私有局域网候选、TUN/明文 DNS（含非 TUN 物理网卡公网、Link-Local `fe80::` 与非 TUN ULA IPv6 DNS）状态、双栈公网 IPv6 状态（`global_ipv6_active`）及非英语系统区域布尔值。
 // [POS]: risk_check 子模块：本机网络接口、系统区域代码页与 TUN/DNS 只读检查，供风控快照与伴生浏览器断流急停守护复用。
 // [PROTOCOL]: 变更时更新此头部，然后检查 risk_check/CLAUDE.md
 use super::SystemNetworkAudit;
@@ -280,10 +280,10 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
             if let Some(ip) = extract_first_ipv4(line) {
                 block.dns_ipv4s.push(ip);
             }
-        } else if in_gateway_continuation {
-            if extract_first_ipv4(line).is_some() || line.contains(':') {
-                block.has_gateway = true;
-            }
+        } else if in_gateway_continuation
+            && (extract_first_ipv4(line).is_some() || line.contains(':'))
+        {
+            block.has_gateway = true;
         }
     }
     if let Some(block) = current {
@@ -292,6 +292,11 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
 
     for block in blocks {
         if block.disconnected {
+            continue;
+        }
+        // Filter virtual switches and third-party VPN/mesh adapters (Tailscale/WireGuard/ZeroTier/WSL/Hyper-V)
+        // BEFORE checking Wintun/TUN heuristics so their Wintun driver never spoofs Clash/Mihomo TUN active.
+        if is_virtual_switch_name(&block.header) {
             continue;
         }
         let is_tun = is_tun_adapter_name(&block.header)
@@ -303,10 +308,6 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
 
         if is_tun {
             audit.tun_adapter_active = true;
-            continue;
-        }
-
-        if is_virtual_switch_name(&block.header) {
             continue;
         }
 
@@ -338,7 +339,10 @@ pub fn parse_windows_ipconfig_utf8(output: &str) -> SystemNetworkAudit {
             }
         }
         for dns6 in &block.dns_ipv6s {
-            if is_global_routable_ipv6(*dns6) {
+            if is_global_routable_ipv6(*dns6)
+                || is_link_local_ipv6(*dns6)
+                || (is_ula_ipv6(*dns6) && !is_tun_ipv6(*dns6))
+            {
                 audit.secondary_plaintext_dns_active = true;
             }
         }

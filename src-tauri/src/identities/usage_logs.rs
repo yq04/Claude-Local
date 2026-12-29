@@ -1,5 +1,5 @@
 // [INPUT]: Private SQLite usage ledger (`usage.sqlite`), read-only identity catalog (`identities.sqlite`), and validated filter/sort/pagination parameters.
-// [OUTPUT]: Paginated per-request telemetry (`usage_request_logs_read`) with millisecond timestamps, end-to-end duration, effective output TPS, exact API-equivalent USD cost & cache savings, filtered aggregate KPIs (weighted TPS, avg/P95 duration) and dynamic filter option lists (retaining 100% of banned-account request logs with `banned` badge flag).
+// [OUTPUT]: Paginated per-request telemetry (`usage_request_logs_read`) with millisecond timestamps, end-to-end duration, effective output TPS, API-equivalent USD cost & cache savings (Haiku 5.5 >100k long-context tier; ledger lacks 1h-write/geo/web-search fields), filtered aggregate KPIs (weighted TPS, avg/P95 duration) and dynamic filter option lists (retaining 100% of banned-account request logs with `banned` badge flag).
 // [POS]: Read-only per-request log query child of identities::usage; never exposes raw prompts, paths, request IDs or credentials.
 // [PROTOCOL]: Update this header and identities/CLAUDE.md when query parameters or response fields change.
 use super::{
@@ -238,7 +238,20 @@ pub(in crate::identities) fn speed_cost_multiplier(model: &str, speed: &str) -> 
     }
 }
 
-pub(super) fn estimate_request_cost(
+/// Haiku 5.5 switches to its long-context tier once one request's total input
+/// (`input + cache creation + cache read`) exceeds this many tokens.
+const HAIKU_5_5_LONG_CONTEXT_INPUT: u64 = 100_000;
+
+/// Per-request USD estimate aligned with `profile/local_usage.rs::estimate_turn_cost_usd` where
+/// the ledger allows it: identical per-model prices, speed multipliers and the Haiku 5.5
+/// >100k-input long-context tier `(0.50, 2.50, 0.625, 0.05)`.
+///
+/// Known, intentional gaps (no ledger schema migration in this phase): the `events` table stores
+/// only a combined cache-creation count, so every cache write is priced at the 5-minute rate
+/// (no 1-hour write premium); it has no `inference_geo` column, so the 1.1x US-only inference
+/// multiplier is not applied; and it has no `server_tool_use.web_search_requests` count, so the
+/// $0.01-per-search surcharge is omitted. Estimates can therefore be lower than the live HUD.
+pub(in crate::identities) fn estimate_request_cost(
     model: &str,
     input: u64,
     output: u64,
@@ -246,7 +259,16 @@ pub(super) fn estimate_request_cost(
     cache_read: u64,
     speed: &str,
 ) -> (f64, f64) {
-    let (p_in, p_out, p_write, p_read) = resolve_model_pricing(model);
+    let lower = model.to_ascii_lowercase();
+    let total_input = input.saturating_add(creation).saturating_add(cache_read);
+    let (p_in, p_out, p_write, p_read) = if (lower.contains("haiku-5-5")
+        || lower.contains("haiku-5.5"))
+        && total_input > HAIKU_5_5_LONG_CONTEXT_INPUT
+    {
+        (0.50, 2.50, 0.625, 0.05)
+    } else {
+        resolve_model_pricing(model)
+    };
     let mult = speed_cost_multiplier(model, speed);
     let cost = ((input as f64 * p_in
         + output as f64 * p_out

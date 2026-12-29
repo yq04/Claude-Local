@@ -131,7 +131,7 @@ pub fn adapt_to_work_area(
     scale: f64,
     frame: FrameSize,
 ) -> RestoredGeometry {
-    let scale = if scale.is_finite() && scale >= 0.5 && scale <= 8.0 {
+    let scale = if scale.is_finite() && (0.5..=8.0).contains(&scale) {
         scale
     } else {
         1.0

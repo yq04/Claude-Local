@@ -65,7 +65,7 @@ pub(super) fn read_file(path: &Path, maximum: u64) -> Result<Zeroizing<Vec<u8>>,
     let capacity = length.saturating_add(1).min(usize::MAX as u64) as usize;
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(maximum.saturating_add(1))
-        .read_to_end(&mut *bytes)
+        .read_to_end(&mut bytes)
         .map_err(problem)?;
     if bytes.len() as u64 > maximum {
         return Err(ERROR.into());

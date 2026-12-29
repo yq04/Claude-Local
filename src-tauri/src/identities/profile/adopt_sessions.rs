@@ -23,19 +23,75 @@ fn adopt_pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::Security::{
+            GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        };
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+            WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
         const STILL_ACTIVE: u32 = 259;
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+
+        unsafe fn token_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
+            let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 || needed > 65536 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed);
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let sid = (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+            if sid.is_null() || IsValidSid(sid) == 0 {
+                return None;
+            }
+            let len = GetLengthSid(sid) as usize;
+            if len == 0 || len > 512 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(sid as *const u8, len).to_vec())
+        }
+
+        let mut handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        }
         if handle.is_null() {
             return false;
         }
-        let mut exit_code: u32 = 0;
-        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let self_sid = unsafe { token_user_sid(GetCurrentProcess()) };
+        let target_sid = unsafe { token_user_sid(handle) };
+        let alive = if self_sid.is_none() || target_sid != self_sid {
+            false
+        } else {
+            match unsafe { WaitForSingleObject(handle, 0) } {
+                WAIT_TIMEOUT => true,
+                WAIT_OBJECT_0 => false,
+                _ => {
+                    let mut exit_code: u32 = 0;
+                    unsafe {
+                        GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE
+                    }
+                }
+            }
+        };
         unsafe { CloseHandle(handle) };
-        ok != 0 && exit_code == STILL_ACTIVE
+        alive
     }
     #[cfg(not(windows))]
     {
@@ -48,7 +104,7 @@ fn resolve_adopt_agent_file(home: &Path, job_dir: &Path, raw: &str) -> Option<st
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let claude_root = dunce::canonicalize(&home.join(".claude")).ok()?;
+    let claude_root = dunce::canonicalize(home.join(".claude")).ok()?;
     let direct = std::path::PathBuf::from(trimmed);
     let candidates = if direct.is_absolute() {
         vec![direct]
@@ -81,7 +137,7 @@ fn find_session_file_by_id(home: &Path, session_id: &str) -> Option<std::path::P
     {
         return None;
     }
-    let claude_root = dunce::canonicalize(&home.join(".claude")).ok()?;
+    let claude_root = dunce::canonicalize(home.join(".claude")).ok()?;
     let target_jsonl = format!("{clean}.jsonl");
     let projects_dir = home.join(".claude/projects");
     if let Ok(projects) = fs::read_dir(&projects_dir) {
@@ -101,6 +157,28 @@ fn find_session_file_by_id(home: &Path, session_id: &str) -> Option<std::path::P
                         if let Ok(canon) = dunce::canonicalize(&cand) {
                             if canon.starts_with(&claude_root) {
                                 return Some(canon);
+                            }
+                        }
+                    }
+                }
+            }
+            // Claude Code stores subagent transcripts under `projects/<proj>/<session_stem>/subagents/<id>.jsonl`.
+            if let Ok(entries) = fs::read_dir(&p_path) {
+                for sub in entries.flatten() {
+                    let sub_path = sub.path();
+                    let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                        continue;
+                    };
+                    if crate::cleaner::linked(&sub_meta) || !sub_meta.is_dir() {
+                        continue;
+                    }
+                    let nested = sub_path.join("subagents").join(&target_jsonl);
+                    if let Ok(meta) = fs::symlink_metadata(&nested) {
+                        if !crate::cleaner::linked(&meta) && meta.is_file() {
+                            if let Ok(canon) = dunce::canonicalize(&nested) {
+                                if canon.starts_with(&claude_root) {
+                                    return Some(canon);
+                                }
                             }
                         }
                     }

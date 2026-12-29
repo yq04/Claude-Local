@@ -164,6 +164,7 @@ fn resets_with_grant_end(
     }
     let mut total = 0u64;
     let mut active_grants: Vec<ResetGrant> = Vec::new();
+    let mut earliest_future_start: Option<i64> = None;
     for grant in grants {
         let Some(count) = grant.get("resets_left").and_then(Value::as_u64) else {
             return (None, None, None, None);
@@ -189,6 +190,11 @@ fn resets_with_grant_end(
         let Ok(count_u32) = u32::try_from(count) else {
             return (None, None, None, None);
         };
+        if !paused {
+            if let Some(s) = starts.filter(|s| *s > observed && ends.is_none_or(|e| *s < e)) {
+                earliest_future_start = Some(earliest_future_start.map_or(s, |prev| prev.min(s)));
+            }
+        }
         if !paused
             && starts.is_none_or(|s| s <= observed)
             && ends.is_none_or(|e| observed < e)
@@ -217,7 +223,8 @@ fn resets_with_grant_end(
     let latest_finite = active_grants.iter().filter_map(|g| g.ends_at).max();
     let has_unbounded = active_grants.iter().any(|g| g.ends_at.is_none());
     let valid_until = if total == 0 {
-        observed.saturating_add(ZERO_VALIDITY_SECS)
+        let zero_bound = observed.saturating_add(ZERO_VALIDITY_SECS);
+        earliest_future_start.map_or(zero_bound, |start| start.min(zero_bound))
     } else {
         earliest_finite.map_or(validity_bound, |ends| ends.min(validity_bound))
     };
@@ -286,7 +293,7 @@ fn project_window(value: &Value) -> Option<Value> {
 
 fn window_utilization_score(value: &Value) -> Option<f64> {
     let pct = value.get("utilization")?.as_f64()?;
-    (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct)
+    (pct.is_finite() && (0.0..=1000.0).contains(&pct)).then_some(pct)
 }
 
 fn is_fable_scoped_limit(item: &Value) -> bool {
@@ -972,5 +979,29 @@ mod tests {
         let snap = snapshot(parsed, OBSERVED).unwrap();
         assert_eq!(snap.kyc_status.as_deref(), Some("not_required"));
         assert_eq!(snap.kyc_check_kind.as_deref(), Some("identity"));
+    }
+
+    #[test]
+    fn phase0_burst_utilization_above_100_and_future_grant_clamps_zero_validity() {
+        assert_eq!(window_utilization_score(&json!({"utilization": 115.5})), Some(115.5));
+        assert_eq!(window_utilization_score(&json!({"utilization": 1000.0})), Some(1000.0));
+        assert_eq!(window_utilization_score(&json!({"utilization": 1000.1})), None);
+        assert_eq!(window_utilization_score(&json!({"utilization": -1.0})), None);
+
+        // OBSERVED = 1_800_000_000s; future grant starts in +2h (< 6h ZERO_VALIDITY_SECS)
+        let future_start = 1_800_007_200;
+        let future_end = 1_800_093_600;
+        let start_iso = chrono::DateTime::from_timestamp(future_start, 0).unwrap().to_rfc3339();
+        let end_iso = chrono::DateTime::from_timestamp(future_end, 0).unwrap().to_rfc3339();
+        let usage = json!({"cedar_ember":{"eligible":true,"grants":[
+            {"resets_left":3,"starts_at":start_iso,"ends_at":end_iso,"paused":false}
+        ]}});
+        let snap = snapshot(input(None, Some(usage)), OBSERVED).unwrap();
+        assert_eq!(snap.manual_resets_remaining, Some(0));
+        assert_eq!(
+            snap.manual_resets_valid_until,
+            Some(future_start),
+            "zero-balance valid_until must clamp to earliest upcoming unpaused grant start"
+        );
     }
 }

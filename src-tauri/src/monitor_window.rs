@@ -188,6 +188,8 @@ pub struct MonitorLiveTelemetry {
     pub next_relay_email: Option<String>,
     pub next_relay_rem_pct: Option<u8>,
     pub should_relay_now: bool,
+    pub current_banned: bool,
+    pub banned_names: Vec<String>,
     pub route_protected: bool,
     pub window: MonitorWindowState,
 }
@@ -244,6 +246,7 @@ fn save_persisted_state_for_app(app: &tauri::AppHandle, state: &PersistedMonitor
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn clamp_position_to_work_area(
     pos: PhysicalPosition<i32>,
     width_px: i32,
@@ -377,10 +380,8 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         tauri::WindowEvent::Destroyed => {
             let _ = update_window_state(window.app_handle(), reset_closed_memory);
         }
-        tauri::WindowEvent::Resized(_) => {
-            if window.is_maximized().unwrap_or(false) {
-                let _ = window.unmaximize();
-            }
+        tauri::WindowEvent::Resized(_) if window.is_maximized().unwrap_or(false) => {
+            let _ = window.unmaximize();
         }
         _ => {}
     }
@@ -1053,6 +1054,29 @@ pub async fn monitor_window_start_drag(app: tauri::AppHandle) -> Result<(), Stri
     Ok(())
 }
 
+fn resolve_monitor_ban_projection(vault_path: &Path, active_id: &str) -> (bool, Vec<String>) {
+    let banned_ids = crate::identities::banned::load_ids(vault_path);
+    if banned_ids.is_empty() {
+        return (false, Vec::new());
+    }
+    let current_banned =
+        crate::identities::valid_id(active_id) && banned_ids.contains(active_id);
+    let mut banned_names = Vec::new();
+    if let Ok(db) = crate::identities::database::Database::open(vault_path) {
+        if let Ok(records) = db.records() {
+            for rec in records {
+                if !rec.empty && banned_ids.contains(&rec.id) {
+                    let trimmed = rec.name.trim();
+                    if !trimmed.is_empty() && !banned_names.iter().any(|n| n == trimmed) {
+                        banned_names.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (current_banned, banned_names)
+}
+
 #[tauri::command]
 pub async fn monitor_live_telemetry(app: tauri::AppHandle) -> Result<MonitorLiveTelemetry, String> {
     let window = current_window_state(&app);
@@ -1118,6 +1142,11 @@ pub async fn monitor_live_telemetry(app: tauri::AppHandle) -> Result<MonitorLive
         let client_label = sessions.first().map(|s| s.entrypoint.clone());
         let relay_snap = ctx.relay;
 
+        let (current_banned, banned_names) =
+            resolve_monitor_ban_projection(&vault_path, &active_id);
+        let mut current = current;
+        current.banned = current_banned;
+
         // No monitor/collector lock is held while usage acquires its shared lock.
         // Unknown accounts stay unavailable; never borrow another account or a fallback.
         // A ledger read failure must not retain a previous account's token snapshot.
@@ -1144,6 +1173,8 @@ pub async fn monitor_live_telemetry(app: tauri::AppHandle) -> Result<MonitorLive
             next_relay_email: relay_snap.next_relay_email,
             next_relay_rem_pct: relay_snap.next_relay_rem_pct,
             should_relay_now: relay_snap.should_relay_now,
+            current_banned,
+            banned_names,
             route_protected: true,
             window,
         })
@@ -1346,6 +1377,59 @@ mod tests {
             parse_persisted_state(&" ".repeat(MONITOR_STATE_FILE_LIMIT as usize + 1)),
             None
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_ban_projection_reports_current_banned_and_banned_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "claude-local-monitor-ban-test-{}",
+            crate::identities::new_id().unwrap()
+        ));
+        let vault = dir.join("identity-vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db = crate::identities::database::Database::open(&vault).unwrap();
+        let rec_a = crate::identities::database::Record {
+            id: crate::identities::new_id().unwrap(),
+            name: "BannedCard".into(),
+            archive: format!("{}.baga", crate::identities::new_id().unwrap()),
+            saved_at: 100,
+            bytes: 10,
+            policy: crate::identities::Policy::default(),
+            empty: false,
+            account_key: None,
+        };
+        let rec_b = crate::identities::database::Record {
+            id: crate::identities::new_id().unwrap(),
+            name: "HealthyCard".into(),
+            archive: format!("{}.baga", crate::identities::new_id().unwrap()),
+            saved_at: 200,
+            bytes: 10,
+            policy: crate::identities::Policy::default(),
+            empty: false,
+            account_key: None,
+        };
+        db.remember(&rec_a).unwrap();
+        db.remember(&rec_b).unwrap();
+        let mut ban_store = crate::identities::banned::BannedIdentitiesFile::default();
+        crate::identities::banned::apply_set_banned(
+            &mut ban_store,
+            &rec_a.id,
+            true,
+            Some("manual"),
+            None,
+            1_800_000_000,
+        );
+        crate::identities::banned::write_store(&vault, &ban_store).unwrap();
+
+        let (cur_banned_a, names_a) = resolve_monitor_ban_projection(&vault, &rec_a.id);
+        assert!(cur_banned_a);
+        assert_eq!(names_a, vec!["BannedCard".to_string()]);
+
+        let (cur_banned_b, names_b) = resolve_monitor_ban_projection(&vault, &rec_b.id);
+        assert!(!cur_banned_b);
+        assert_eq!(names_b, vec!["BannedCard".to_string()]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

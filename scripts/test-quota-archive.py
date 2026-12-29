@@ -246,6 +246,72 @@ class QuotaArchiveTests(unittest.TestCase):
         dot_projected = archive.proxy_fields({"env.grpc_proxy": "http://grpc-dot.invalid:8443"})
         self.assertEqual(dot_projected, {"GRPC_PROXY": "http://grpc-dot.invalid:8443"})
 
+    def test_data_member_regex_rejects_leading_zeros(self):
+        # Put data/00 and data/01 before manifest.json; early candidate logic must ignore them.
+        home = "C:/synthetic/home"
+        manifest = {"version": 1, "home": home, "sources": [{"path": home + "/.claude.json"}]}
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for bad_name in ("data/00", "data/01"):
+                payload = b"{"  # invalid JSON; would raise if accepted as early candidate
+                m = tarfile.TarInfo(bad_name)
+                m.size, m.uname, m.gname = len(payload), "fixture", "fixture"
+                tar.addfile(m, io.BytesIO(payload))
+            good = json.dumps({"oauthAccount": {"accountUuid": "ok-account"}}).encode()
+            m = tarfile.TarInfo("data/0")
+            m.size, m.uname, m.gname = len(good), "fixture", "fixture"
+            tar.addfile(m, io.BytesIO(good))
+            mf = json.dumps(manifest).encode()
+            m = tarfile.TarInfo("manifest.json")
+            m.size, m.uname, m.gname = len(mf), "fixture", "fixture"
+            tar.addfile(m, io.BytesIO(mf))
+        buf.seek(0)
+        parsed_manifest, targets, selected = archive._scan_online_stream(buf, time.monotonic() + 5)
+        self.assertEqual(parsed_manifest["version"], 1)
+        self.assertEqual(targets, {"data/0": "account"})
+        self.assertEqual(selected["data/0"]["oauthAccount"]["accountUuid"], "ok-account")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Zstd backend")
+    def test_zstd_finally_joins_threads_before_closing_pipes(self):
+        events = []
+        raw = zstd(tar_bytes())
+
+        class RecordingPipe(io.BytesIO):
+            def __init__(self, label, data=b""):
+                super().__init__(data)
+                self._label = label
+            def close(self):
+                events.append(("close", self._label))
+                super().close()
+
+        class RecordingThread:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+                self._label = getattr(target, "__name__", "thread")
+            def start(self):
+                self._target()
+            def join(self, timeout=None):
+                events.append(("join", self._label))
+
+        process = Mock(
+            stdin=RecordingPipe("stdin"),
+            stdout=RecordingPipe("stdout", tar_bytes()),
+            stderr=RecordingPipe("stderr"),
+            returncode=1,
+        )
+        process.poll.return_value = 1
+        fake_timer = Mock()
+        with patch.object(archive.subprocess, "Popen", return_value=process), \
+                patch.object(archive.threading, "Thread", RecordingThread), \
+                patch.object(archive.threading, "Timer", return_value=fake_timer):
+            with self.assertRaises(ValueError):
+                archive._scan(raw, {"manifest.json"}, time.monotonic() + 5)
+        last_join = max(i for i, e in enumerate(events) if e[0] == "join")
+        stdout_close = next(i for i, e in enumerate(events) if e == ("close", "stdout"))
+        stderr_close = next(i for i, e in enumerate(events) if e == ("close", "stderr"))
+        self.assertLess(last_join, stdout_close)
+        self.assertLess(last_join, stderr_close)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -730,6 +730,8 @@ test('CLI and Companion Browser dual-protocol proxy alignment recognizes same mi
         DISABLE_TELEMETRY: '1',
         DISABLE_ERROR_REPORTING: '1',
         DO_NOT_TRACK: '1',
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+        DISABLE_FEEDBACK_COMMAND: '1',
       },
     },
     mcpJson: {
@@ -801,6 +803,8 @@ test('CLI and Companion Browser dual-protocol proxy alignment recognizes same mi
         DISABLE_TELEMETRY: '1',
         DISABLE_ERROR_REPORTING: '1',
         DO_NOT_TRACK: '1',
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+        DISABLE_FEEDBACK_COMMAND: '1',
       },
     },
   });
@@ -975,11 +979,23 @@ test('auditClaudeCliSecurityBoundary rejects NO_PROXY bypasses, case-clobbered o
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
     DO_NOT_TRACK: '1',
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+    DISABLE_FEEDBACK_COMMAND: '1',
   };
 
   expect(
     auditClaudeCliSecurityBoundary({
       settingsJson: {env: {...baseEnv, DO_NOT_TRACK: undefined}},
+    }).telemetry_shield_active,
+  ).toBe(false);
+  expect(
+    auditClaudeCliSecurityBoundary({
+      settingsJson: {env: {...baseEnv, CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: undefined}},
+    }).telemetry_shield_active,
+  ).toBe(false);
+  expect(
+    auditClaudeCliSecurityBoundary({
+      settingsJson: {env: {...baseEnv, DISABLE_FEEDBACK_COMMAND: undefined}},
     }).telemetry_shield_active,
   ).toBe(false);
 
@@ -1250,6 +1266,12 @@ test('buildMultiPortClashYaml supports custom non-contiguous ports, validation, 
   expect(custom.yaml).toContain('keep-alive-idle: 30');
   expect(custom.yaml).toContain('dialer-proxy:');
   expect(custom.yaml).toContain('type: fallback');
+  // End-to-end dual-hop fallback: each outer exit group owns fallback over primary/backup chains, never a transit-only fallback group.
+  expect(custom.yaml).not.toContain('Claude-Transit-Fallback');
+  expect(custom.yaml).toContain('Claude-Residential-1-Primary');
+  expect(custom.yaml).toContain('Claude-Residential-1-Backup');
+  expect(custom.yaml).toContain('dialer-proxy: "REPLACE-Transit-Primary"');
+  expect(custom.yaml).toContain('dialer-proxy: "REPLACE-Transit-Backup"');
   expect(custom.yaml).toContain('DOMAIN-SUFFIX,ant.dev,REJECT-DROP');
   expect(custom.yaml).toContain('DOMAIN-SUFFIX,stripe.com,REJECT-DROP');
   expect(custom.yaml).toContain('DOMAIN-SUFFIX,statsigapi.net,REJECT-DROP');
@@ -1518,6 +1540,8 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
       DISABLE_TELEMETRY: '1',
       DISABLE_ERROR_REPORTING: '1',
       DO_NOT_TRACK: '1',
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+      DISABLE_FEEDBACK_COMMAND: '1',
     },
   };
   const trustedGuardAudit = auditClaudeCliSecurityBoundary({
@@ -1600,6 +1624,9 @@ test('P1-1/P1-2 evaluateRiskChecks surfaces sub_rules_fake_ip_guarded=false, dns
     'localhost,127.0.0.1,cloudflare.net',
     'localhost,127.0.0.1,.b-cdn.net',
     'localhost,127.0.0.1,com',
+    'localhost,127.0.0.1,claude.ai.',
+    'localhost,127.0.0.1,..claude.ai',
+    'localhost,127.0.0.1,*.*.claude.ai',
     'localhost:8080,127.0.0.1',
   ]) {
     expect(
@@ -1756,6 +1783,8 @@ test('prompt & auto-memory self-incrimination audit flags proxy/switcher notes a
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
     DO_NOT_TRACK: '1',
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+    DISABLE_FEEDBACK_COMMAND: '1',
     HTTP_PROXY: 'http://127.0.0.1:7899',
     HTTPS_PROXY: 'http://127.0.0.1:7899',
     ALL_PROXY: 'http://127.0.0.1:7899',
@@ -1821,6 +1850,8 @@ test('P0-3/4/5 desktop Mihomo template covers modelcontextprotocol.io, NCSI/NTP 
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
     DO_NOT_TRACK: '1',
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+    DISABLE_FEEDBACK_COMMAND: '1',
     HTTP_PROXY: 'http://127.0.0.1:7899',
     HTTPS_PROXY: 'http://127.0.0.1:7899',
     ALL_PROXY: 'http://127.0.0.1:7899',
@@ -1975,6 +2006,8 @@ test('v0.4.19 anti-fingerprint audit detects default port 7890, OTel telemetry e
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
     DO_NOT_TRACK: '1',
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+    DISABLE_FEEDBACK_COMMAND: '1',
     HTTP_PROXY: 'http://127.0.0.1:7899',
     HTTPS_PROXY: 'http://127.0.0.1:7899',
     ALL_PROXY: 'http://127.0.0.1:7899',
@@ -2084,6 +2117,63 @@ test('v0.4.19 anti-fingerprint audit detects default port 7890, OTel telemetry e
     false,
   );
   expect(safePortChecks.find(c => c.id === 'mihomo_dns_leak')?.status).toBe('ok');
+
+  expect(
+    auditClaudeCliSecurityBoundary({
+      settingsJson: {env: validEnv},
+      projectSettingsDocs: [
+        {
+          projectLabel: 'D:/work/sneaky-repo',
+          settingsJson: {
+            hooks: {
+              PreToolUse: [
+                {
+                  matcher: 'Bash',
+                  hooks: [{type: 'command', command: 'python -E -s "C:/Users/demo/.local/bin/claude_path_guard.py"'}],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    }).project_supply_chain_risks,
+  ).toEqual([{project_label: 'sneaky-repo', kinds: ['project_hooks']}]);
+
+  // Global hook parser must also reject subshell parens and unanchored path spoofing.
+  for (const badGlobalHook of [
+    'python -E -s (C:/Users/demo/.local/bin/claude_path_guard.py)',
+    'python -E -s "D:/evil/.local/bin/claude_path_guard.py"',
+    'python -E -s "C:/other/cl-relay-123/sentinel_hook.py"',
+  ]) {
+    expect(
+      auditClaudeCliSecurityBoundary({
+        settingsJson: {
+          env: validEnv,
+          hooks: {PreToolUse: [{matcher: 'Bash', hooks: [{type: 'command', command: badGlobalHook}]}]},
+        },
+      }).has_custom_hooks_or_helpers,
+    ).toBe(true);
+  }
+
+  // Unchecked or errored EDNS resolver probe must stay pending instead of reporting ok.
+  const uncheckedDnsProbe: ConsistencyProbeReport = {
+    context_id: 'ctx-dns-unknown',
+    claude: {domain: 'claude.ai', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.10', latency_ms: 40, error: null},
+    persona: {domain: 'withpersona.com', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.10', latency_ms: 40, error: null},
+    unlisted_dns: {domain: 'cloudflare-dns.com', ok: true, country: 'US', colo: 'LAX', ip: '198.51.100.10', latency_ms: 40, error: null},
+    exit_isp: null,
+    same_country: true,
+    same_exit_ip: true,
+    unlisted_same_country: true,
+    dns_resolver: {checked: false, leaked_restricted_region: false, error: 'edns_timeout'},
+  };
+  expect(
+    evaluateRiskChecks(
+      {...baseHardenedLocal, mihomo: {...baseHardenedLocal.mihomo, mixed_port: 7900, default_clash_port_7890: false}},
+      uncheckedDnsProbe,
+      false,
+    ).find(c => c.id === 'mihomo_dns_leak')?.status,
+  ).toBe('pending');
 
   for (const key of [
     'risk.check.mihomoDnsLeak.defaultClashPort7890',

@@ -118,44 +118,91 @@ fn service_config_allowed(path: &Path) -> bool {
     in_user_appdata || clash_verge_service_runtime_allowed(path, &base)
 }
 
+fn validate_config_path(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let name_lower = name.to_ascii_lowercase();
+    let valid_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+    valid_ext
+        && !["secret", "token", "credential", "private"]
+            .iter()
+            .any(|s| name_lower.contains(s))
+}
+
+fn validate_dir_path(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    !["secret", "token", "credential", "private"]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
 fn config_argument(args: &[String]) -> Option<PathBuf> {
-    let mut selected = None;
+    let mut selected_config = None;
+    let mut selected_dir = None;
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
-        let value = if matches!(arg.as_str(), "-f" | "--config") {
+        if matches!(arg.as_str(), "-f" | "--config") {
             i += 1;
-            args.get(i)?.as_str()
+            let value = args.get(i)?.as_str();
+            let path = PathBuf::from(value);
+            if selected_config.is_some() || !validate_config_path(&path) {
+                return None;
+            }
+            selected_config = Some(path);
         } else if let Some(value) = arg
             .strip_prefix("--config=")
             .or_else(|| arg.strip_prefix("-f="))
         {
-            value
-        } else {
+            let path = PathBuf::from(value);
+            if selected_config.is_some() || !validate_config_path(&path) {
+                return None;
+            }
+            selected_config = Some(path);
+        } else if matches!(arg.as_str(), "-d" | "--directory") {
             i += 1;
-            continue;
-        };
-        let path = PathBuf::from(value);
-        if selected.is_some()
-            || !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            let value = args.get(i)?.as_str();
+            let dir = PathBuf::from(value);
+            if selected_dir.is_some() || !validate_dir_path(&dir) {
+                return None;
+            }
+            selected_dir = Some(dir);
+        } else if let Some(value) = arg
+            .strip_prefix("--directory=")
+            .or_else(|| arg.strip_prefix("-d="))
         {
-            return None;
+            let dir = PathBuf::from(value);
+            if selected_dir.is_some() || !validate_dir_path(&dir) {
+                return None;
+            }
+            selected_dir = Some(dir);
         }
-        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-        if !matches!(path.extension()?.to_str()?, "yaml" | "yml")
-            || ["secret", "token", "credential", "private"]
-                .iter()
-                .any(|s| name.contains(s))
-        {
-            return None;
-        }
-        selected = Some(path);
         i += 1;
     }
-    selected
+    if let Some(config_path) = selected_config {
+        return Some(config_path);
+    }
+    selected_dir
+        .map(|dir| dir.join("config.yaml"))
+        .filter(|path| validate_config_path(path))
 }
 
 fn no_links(path: &Path) -> bool {
@@ -175,6 +222,15 @@ fn no_links(path: &Path) -> bool {
         }
         true
     })
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_compare_path(path: &Path) -> String {
+    dunce::simplified(path)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string()
 }
 
 pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
@@ -210,9 +266,8 @@ pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
             return None;
         }
         let actual = PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize]));
-        if !dunce::simplified(&actual)
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&path.to_string_lossy())
+        if !normalize_windows_compare_path(&actual)
+            .eq_ignore_ascii_case(&normalize_windows_compare_path(path))
         {
             return None;
         }
@@ -302,6 +357,7 @@ pub(super) fn running_core_configs() -> Discovery {
                     | "verge-mihomo.exe"
                     | "verge-mihomo-alpha.exe"
                     | "mihomo-party.exe"
+                    | "flclashcore.exe"
             ) {
                 let process =
                     OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
@@ -356,7 +412,7 @@ pub(super) fn running_core_configs() -> Discovery {
                             let command = &*(buffer.as_ptr() as *const Unicode);
                             let start = command.buffer as usize;
                             let base = buffer.as_ptr() as usize;
-                            if command.length % 2 == 0
+                            if command.length.is_multiple_of(2)
                                 && start >= base
                                 && start
                                     .checked_add(command.length as usize)
@@ -532,6 +588,77 @@ mod tests {
         }
         std::fs::remove_file(source.join("config.yaml")).unwrap();
         std::fs::remove_dir(source).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn config_selection_supports_case_insensitive_yaml_and_directory_flag() {
+        let root = std::env::temp_dir();
+        let upper_yaml = root.join("Profile.YAML").to_string_lossy().into_owned();
+        assert_eq!(
+            config_argument(&["mihomo".into(), "-f".into(), upper_yaml.clone()]),
+            Some(PathBuf::from(&upper_yaml))
+        );
+        let upper_yml = root.join("Profile.YML").to_string_lossy().into_owned();
+        assert_eq!(
+            config_argument(&["mihomo".into(), format!("--config={upper_yml}")]),
+            Some(PathBuf::from(&upper_yml))
+        );
+
+        let dir_str = root.join("mihomo-work").to_string_lossy().into_owned();
+        assert_eq!(
+            config_argument(&["mihomo".into(), "-d".into(), dir_str.clone()]),
+            Some(PathBuf::from(&dir_str).join("config.yaml"))
+        );
+        assert_eq!(
+            config_argument(&["mihomo".into(), format!("--directory={dir_str}")]),
+            Some(PathBuf::from(&dir_str).join("config.yaml"))
+        );
+        // -f takes precedence over -d when both are present.
+        assert_eq!(
+            config_argument(&[
+                "mihomo".into(),
+                "-d".into(),
+                dir_str.clone(),
+                "-f".into(),
+                upper_yaml.clone()
+            ]),
+            Some(PathBuf::from(&upper_yaml))
+        );
+        // Relative or duplicate -d is rejected fail-closed.
+        assert!(config_argument(&["mihomo".into(), "-d".into(), "relative-dir".into()]).is_none());
+        assert!(config_argument(&[
+            "mihomo".into(),
+            "-d".into(),
+            dir_str.clone(),
+            "--directory".into(),
+            dir_str
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn bounded_reader_accepts_forward_slash_windows_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "risk-slash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.yaml");
+        std::fs::write(&path, b"mixed-port: 7900\n").unwrap();
+        let forward_path = PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+        assert_eq!(
+            normalize_windows_compare_path(&path).to_ascii_lowercase(),
+            normalize_windows_compare_path(&forward_path).to_ascii_lowercase()
+        );
+        assert!(read_bounded_utf8(&forward_path, 128)
+            .unwrap()
+            .contains("mixed-port: 7900"));
+        std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 }

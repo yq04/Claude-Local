@@ -3201,3 +3201,230 @@ fn request_logs_pricing_covers_opus_5_6_and_sonnet_5_6_without_5_0_overcharge() 
         1.0
     );
 }
+
+#[test]
+fn request_logs_haiku_5_5_applies_long_context_tier_above_100k_input() {
+    let base = usage::logs::estimate_request_cost("claude-haiku-5-5", 100_000, 1_000, 0, 0, "");
+    let expected_base = (100_000.0 * 0.10 + 1_000.0 * 0.50) / 1_000_000.0;
+    assert!((base.0 - expected_base).abs() < 1e-12, "got {}", base.0);
+
+    let long_ctx =
+        usage::logs::estimate_request_cost("claude-haiku-5-5", 50_000, 1_000, 20_000, 30_001, "");
+    let expected_long =
+        (50_000.0 * 0.50 + 1_000.0 * 2.50 + 20_000.0 * 0.625 + 30_001.0 * 0.05) / 1_000_000.0;
+    let expected_savings = (30_001.0 * (0.50 - 0.05)) / 1_000_000.0;
+    assert!(
+        (long_ctx.0 - expected_long).abs() < 1e-12,
+        "got {}",
+        long_ctx.0
+    );
+    assert!(
+        (long_ctx.1 - expected_savings).abs() < 1e-12,
+        "got {}",
+        long_ctx.1
+    );
+
+    let dotted =
+        usage::logs::estimate_request_cost("claude-haiku-5.5", 100_001, 0, 0, 0, "");
+    assert!((dotted.0 - (100_001.0 * 0.50 / 1_000_000.0)).abs() < 1e-12);
+}
+
+#[test]
+fn fork_ignore_registry_skips_registered_files_and_old_weak_rows_only() {
+    let dir = temp_dir("fork-ignore");
+    let vault = dir.join("identity-vault");
+    let home = dir.join("home");
+    let handoff = dir.join("handoff");
+    let project = home.join(".claude/projects/proj");
+    super::private::directory(&vault).unwrap();
+    super::private::directory(&handoff).unwrap();
+    super::private::directory(&project).unwrap();
+
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cutoff = now_sec - 120;
+    let fork_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let reg_path = handoff.join("fork-ignore-sessions.json");
+    let write_reg = |body: &[u8]| fs::write(&reg_path, body).unwrap();
+
+    // Registered scrubbed fork transcript (entire file must be skipped).
+    let fork_file = project.join(format!("{fork_id}.jsonl"));
+    fs::write(
+        &fork_file,
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{},\"requestId\":\"fork-req\",\"message\":{{\"id\":\"fork-msg\",\"model\":\"sonnet\",\"usage\":{{\"input_tokens\":500}}}}}}\n",
+            json!(chrono::DateTime::from_timestamp(cutoff as i64 - 10, 0).unwrap().to_rfc3339())
+        ),
+    )
+    .unwrap();
+
+    // Claude's new forked session file (not in registry): mixes old weak row, old id'd rows,
+    // and a post-cutoff weak row.
+    let ts_user = chrono::DateTime::from_timestamp(cutoff as i64 - 12, 0)
+        .unwrap()
+        .to_rfc3339();
+    let ts_weak_old = chrono::DateTime::from_timestamp(cutoff as i64 - 11, 0)
+        .unwrap()
+        .to_rfc3339();
+    let ts_old = chrono::DateTime::from_timestamp(cutoff as i64 - 10, 0)
+        .unwrap()
+        .to_rfc3339();
+    let ts_new = chrono::DateTime::from_timestamp(cutoff as i64 + 10, 0)
+        .unwrap()
+        .to_rfc3339();
+    let session_file = project.join("new-session.jsonl");
+    let lines = [
+        json!({"type":"user","uuid":"u-0","timestamp":ts_user,"message":{"role":"user","content":"go"}}),
+        json!({"type":"assistant","uuid":"a-weak-old","parentUuid":"u-0","timestamp":ts_weak_old,"message":{"model":"sonnet","usage":{"input_tokens":100}}}),
+        json!({"type":"assistant","uuid":"a-msg-old","parentUuid":"a-weak-old","timestamp":ts_old,"message":{"id":"msg-1","model":"sonnet","usage":{"input_tokens":11}}}),
+        json!({"type":"assistant","uuid":"a-req-old","parentUuid":"a-msg-old","timestamp":ts_old,"requestId":"req-1","message":{"model":"sonnet","usage":{"input_tokens":13}}}),
+        json!({"type":"assistant","uuid":"a-weak-new","parentUuid":"a-req-old","timestamp":ts_new,"message":{"model":"sonnet","usage":{"input_tokens":17}}}),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(&session_file, &body).unwrap();
+
+    // Empty / malformed / wrong-schema / stale / future registries keep legacy behavior.
+    let bad_schema = json!({"schema":2,"entries":[{"session_id":fork_id,"created_at_sec":cutoff}]}).to_string();
+    let bad_stale = json!({"schema":1,"entries":[{"session_id":fork_id,"created_at_sec":now_sec - 7 * 24 * 3600 - 5}]}).to_string();
+    let bad_future = json!({"schema":1,"entries":[{"session_id":fork_id,"created_at_sec":now_sec + 305}]}).to_string();
+    for bad in [
+        b"{not json".as_slice(),
+        bad_schema.as_bytes(),
+        bad_stale.as_bytes(),
+        bad_future.as_bytes(),
+    ] {
+        let parsed = usage::ForkIgnore::parse(bad, now_sec);
+        assert_eq!(parsed.weak_cutoff_sec(), None);
+        assert!(!parsed.skips(&fork_file));
+    }
+
+    // Direct parser check: with cutoff=None all 4 rows in new-session.jsonl count; with cutoff
+    // set, only the old weak row (100) is suppressed while its uuid still links the duration chain.
+    let mut legacy_events = HashMap::new();
+    let mut warn = Vec::new();
+    usage::parse_file_with_fork_cutoff(&session_file, "tag", &mut legacy_events, &mut warn, None)
+        .unwrap();
+    assert_eq!(
+        legacy_events.values().map(|e| e.counts.input).sum::<u64>(),
+        141
+    );
+
+    let mut cut_events = HashMap::new();
+    usage::parse_file_with_fork_cutoff(
+        &session_file,
+        "tag",
+        &mut cut_events,
+        &mut warn,
+        Some(cutoff),
+    )
+    .unwrap();
+    assert_eq!(cut_events.values().map(|e| e.counts.input).sum::<u64>(), 41);
+    let msg_ev = cut_events
+        .values()
+        .find(|e| e.counts.input == 11)
+        .expect("msg-1 event");
+    assert_eq!(
+        msg_ev.duration_ms,
+        Some(2000),
+        "skipped weak row uuid must keep linking duration chain"
+    );
+
+    // End-to-end scan through read_at_with_timezone_now: both main projects and cli-slots
+    // honor fork-ignore-sessions.json.
+    write_reg(
+        json!({
+            "schema": 1,
+            "entries": [
+                {"session_id": fork_id, "created_at_sec": cutoff}
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let snap = usage::read_at_with_timezone_now(&vault, &home, "all", None, 0, None, None, now_sec)
+        .unwrap();
+    assert_eq!(snap.totals.input_tokens, 41);
+    assert_eq!(snap.totals.requests, 3);
+
+    // Corrupt registry on a fresh vault behaves identically to having no registry.
+    let dir2 = temp_dir("fork-ignore-corrupt");
+    let vault2 = dir2.join("identity-vault");
+    let home2 = dir2.join("home");
+    super::private::directory(&vault2).unwrap();
+    super::private::directory(&dir2.join("handoff")).unwrap();
+    super::private::directory(&home2.join(".claude/projects/proj")).unwrap();
+    fs::write(dir2.join("handoff/fork-ignore-sessions.json"), b"{broken").unwrap();
+    fs::write(home2.join(".claude/projects/proj/new-session.jsonl"), &body).unwrap();
+    let snap2 =
+        usage::read_at_with_timezone_now(&vault2, &home2, "all", None, 0, None, None, now_sec)
+            .unwrap();
+    assert_eq!(snap2.totals.input_tokens, 141);
+    assert_eq!(snap2.totals.requests, 4);
+
+    // Slot directory skip check.
+    let slot_id = "0123456789abcdef0123456789abcdef";
+    let slot_proj = dir.join("cli-slots").join(slot_id).join("projects/proj");
+    super::private::directory(&slot_proj).unwrap();
+    fs::write(
+        slot_proj.join(format!("{fork_id}.jsonl")),
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{},\"requestId\":\"slot-fork\",\"message\":{{\"id\":\"slot-msg\",\"model\":\"sonnet\",\"usage\":{{\"input_tokens\":777}}}}}}\n",
+            json!(ts_old)
+        ),
+    )
+    .unwrap();
+    let collected = usage::collect_slot_usage(
+        &vault,
+        &dir.join("cli-slots").join(slot_id),
+        "opaque-slot-account",
+    );
+    assert_eq!(collected, 0);
+
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn snapshot_cache_key_changes_when_quota_and_slot_side_files_change() {
+    let dir = temp_dir("cache-key-sides");
+    let vault = dir.join("identity-vault");
+    let home = dir.join("home");
+    super::private::directory(&vault).unwrap();
+    super::private::directory(&home).unwrap();
+    let ledger = vault.join("usage.sqlite");
+    fs::write(&ledger, b"ledger").unwrap();
+
+    let key = || {
+        usage::snapshot_cache_key(&vault, &home, &ledger, "all", None, 0, None, None, 1_700_000_000)
+            .expect("cache key")
+    };
+
+    let k0 = key();
+    fs::write(dir.join("quota_ledger.json"), b"{\"v\":1}").unwrap();
+    let k1 = key();
+    assert_ne!(k0, k1, "quota_ledger.json must invalidate cache key");
+
+    fs::write(dir.join("quota_ledger.json"), b"{\"v\":100}").unwrap();
+    let k2 = key();
+    assert_ne!(k1, k2, "quota_ledger.json update must invalidate cache key");
+
+    fs::write(vault.join("quota_web_metadata.json"), b"{}").unwrap();
+    let k3 = key();
+    assert_ne!(k2, k3, "quota_web_metadata.json must invalidate cache key");
+
+    fs::write(vault.join(super::subscription::FILE_NAME), b"{}").unwrap();
+    let k4 = key();
+    assert_ne!(k3, k4, "manual_subscriptions.json must invalidate cache key");
+
+    let slot_dir = dir
+        .join("cli-slots")
+        .join("0123456789abcdef0123456789abcdef");
+    super::private::directory(&slot_dir).unwrap();
+    fs::write(slot_dir.join(".slot-lease.json"), b"{}").unwrap();
+    let k5 = key();
+    assert_ne!(k4, k5, "slot lease file must invalidate cache key");
+
+    let _ = fs::remove_dir_all(dir);
+}

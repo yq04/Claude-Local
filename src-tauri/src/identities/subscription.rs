@@ -475,7 +475,7 @@ pub fn apply_manual_with_plan(
     let manual = lookup_manual_entry(store, quota_identity, record_id);
     let manual_plan_entry = lookup_manual_plan_entry(store, quota_identity, record_id);
     let manual_resets_entry = lookup_manual_resets_entry(store, quota_identity, record_id);
-    let browser_ms = web.billing_date.and_then(|_| web.billing_observed_at_ms);
+    let browser_ms = web.billing_date.and(web.billing_observed_at_ms);
     match manual {
         Some(entry) if browser_ms.is_none_or(|b_ms| entry.updated_at_ms >= b_ms) => {
             web.billing_date = Some(entry.expiry_epoch_sec);
@@ -512,7 +512,7 @@ pub fn apply_manual_with_plan(
 
     let browser_resets_ms = web
         .manual_resets_remaining
-        .and_then(|_| web.manual_resets_observed_at_ms);
+        .and(web.manual_resets_observed_at_ms);
     match manual_resets_entry {
         Some(entry) if browser_resets_ms.is_none_or(|b_ms| entry.updated_at_ms >= b_ms) => {
             web.manual_resets_remaining = Some(entry.remaining);
@@ -574,6 +574,7 @@ pub fn apply_manual(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn identities_set_subscription_expiry(
     app: tauri::AppHandle,
@@ -598,7 +599,8 @@ pub async fn identities_set_subscription_expiry(
         Some(raw) => Some(normalize_manual_plan(raw)?),
         None => None,
     };
-    let parsed_resets_arg: Option<Option<(u32, Option<String>, Option<u64>)>> =
+    type ParsedResetCardsArg = Option<Option<(u32, Option<String>, Option<u64>)>>;
+    let parsed_resets_arg: ParsedResetCardsArg =
         match manual_resets_remaining {
             None => None,
             Some(-1) => Some(None),
@@ -654,10 +656,16 @@ pub async fn identities_set_subscription_expiry(
             }
         };
 
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter()?;
+    let write_guard = crate::cleaner::Cleaner::acquire_write_app(&app)?;
+    app.state::<crate::cleaner::Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
+        let app_dir = worker
+            .path()
+            .app_data_dir()
+            .map_err(|_| "身份保险库无法定位。".to_string())?;
+        let _orch_lock = super::orchestrator::acquire_orchestrate_lock(&app_dir)?;
         let current_state = super::state(&worker)?;
         if current_state.recovery.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
@@ -713,8 +721,8 @@ pub async fn identities_set_subscription_expiry(
                     expiry_epoch_sec: sec,
                     updated_at_ms: stamp_ms,
                 };
-                if let Some(ref qi) = actual_qi.as_ref().filter(|q| super::valid_fingerprint(q)) {
-                    store.by_identity.insert((*qi).clone(), entry);
+                if let Some(qi) = actual_qi.as_deref().filter(|q| super::valid_fingerprint(q)) {
+                    store.by_identity.insert(qi.to_string(), entry);
                     if let Some(ref rid) = target_record_id {
                         store.by_record.remove(rid);
                     }
@@ -742,8 +750,8 @@ pub async fn identities_set_subscription_expiry(
                         manual_plan: canonical,
                         updated_at_ms: stamp_ms,
                     };
-                    if let Some(ref qi) = actual_qi.as_ref().filter(|q| super::valid_fingerprint(q)) {
-                        store.plan_by_identity.insert((*qi).clone(), plan_entry);
+                    if let Some(qi) = actual_qi.as_deref().filter(|q| super::valid_fingerprint(q)) {
+                        store.plan_by_identity.insert(qi.to_string(), plan_entry);
                         if let Some(ref rid) = target_record_id {
                             store.plan_by_record.remove(rid);
                         }
@@ -774,8 +782,8 @@ pub async fn identities_set_subscription_expiry(
                         expiry_epoch_sec,
                         updated_at_ms: stamp_ms,
                     };
-                    if let Some(ref qi) = actual_qi.as_ref().filter(|q| super::valid_fingerprint(q)) {
-                        store.resets_by_identity.insert((*qi).clone(), resets_entry);
+                    if let Some(qi) = actual_qi.as_deref().filter(|q| super::valid_fingerprint(q)) {
+                        store.resets_by_identity.insert(qi.to_string(), resets_entry);
                         if let Some(ref rid) = target_record_id {
                             store.resets_by_record.remove(rid);
                         }
@@ -797,14 +805,13 @@ pub async fn identities_set_subscription_expiry(
         }
 
         write_store(&vault_path, &store)?;
+        drop(_orch_lock);
         let _ = worker.emit("quota-metadata-updated", ());
         super::state(&worker)
     })
     .await
     .map_err(|_| "无法保存订阅到期设置。".to_string())
-    .and_then(|r| r);
-    cleaner.leave();
-    result
+    .and_then(|r| r)
 }
 
 #[cfg(test)]

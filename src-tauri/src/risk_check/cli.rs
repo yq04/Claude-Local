@@ -387,7 +387,12 @@ fn tokenize_simple_command(cmd: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote: Option<char> = None;
+    let mut prev = '\0';
     for ch in cmd.chars() {
+        if matches!(ch, '"' | '\'') && prev == '\\' {
+            // Reject backslash-escaped quotes to avoid parser/shell quote desynchronization.
+            return None;
+        }
         match in_quote {
             Some(q) => {
                 if ch == q {
@@ -408,6 +413,7 @@ fn tokenize_simple_command(cmd: &str) -> Option<Vec<String>> {
                 }
             }
         }
+        prev = ch;
     }
     if in_quote.is_some() {
         return None;
@@ -418,7 +424,76 @@ fn tokenize_simple_command(cmd: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-fn is_safe_controlled_guard_script_path(raw_path: &str, expected_script: &str) -> bool {
+fn normalize_dir_prefix(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    let simplified = dunce::simplified(path).to_string_lossy().into_owned();
+    #[cfg(not(windows))]
+    let simplified = path.to_string_lossy().into_owned();
+    simplified
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_trusted_interpreter_path(exe_norm_raw: &str, exe_stem: &str, home_norm: &str) -> bool {
+    let exe_norm = exe_norm_raw.trim().to_ascii_lowercase();
+    if !exe_norm.contains('/') {
+        return true;
+    }
+    let is_abs = exe_norm.starts_with('/')
+        || (exe_norm.len() >= 3
+            && exe_norm.as_bytes()[0].is_ascii_alphabetic()
+            && exe_norm.as_bytes()[1] == b':'
+            && exe_norm.as_bytes()[2] == b'/');
+    if !is_abs {
+        return false;
+    }
+    if matches!(exe_stem, "python" | "python3" | "py") {
+        let user_prefixes = [
+            format!("{home_norm}/appdata/local/programs/python/"),
+            format!("{home_norm}/appdata/local/microsoft/windowsapps/"),
+            format!("{home_norm}/.pyenv/"),
+            format!("{home_norm}/miniconda"),
+            format!("{home_norm}/anaconda"),
+            format!("{home_norm}/scoop/"),
+        ];
+        if !home_norm.is_empty() && user_prefixes.iter().any(|p| exe_norm.starts_with(p)) {
+            return true;
+        }
+        return [
+            "c:/python",
+            "c:/program files/python",
+            "c:/program files (x86)/python",
+            "c:/programdata/miniconda",
+            "c:/programdata/anaconda",
+            "c:/windows/py.exe",
+            "/usr/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ]
+        .iter()
+        .any(|p| exe_norm.starts_with(p));
+    }
+    if matches!(exe_stem, "powershell" | "pwsh") {
+        return [
+            "c:/windows/system32/windowspowershell/",
+            "c:/program files/powershell/",
+            "/usr/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ]
+        .iter()
+        .any(|p| exe_norm.starts_with(p));
+    }
+    false
+}
+
+fn is_safe_controlled_guard_script_path(
+    raw_path: &str,
+    expected_script: &str,
+    home_root: &std::path::Path,
+) -> bool {
     let norm = raw_path.trim().replace('\\', "/").to_ascii_lowercase();
     if norm.is_empty()
         || norm.starts_with("//")
@@ -436,22 +511,51 @@ fn is_safe_controlled_guard_script_path(raw_path: &str, expected_script: &str) -
     if !is_rooted || !norm.ends_with(&format!("/{expected_script}")) {
         return false;
     }
+    let home_norm = normalize_dir_prefix(home_root);
     match expected_script {
-        "claude_path_guard.py" => norm.contains("/.local/bin/claude_path_guard.py"),
+        "claude_path_guard.py" => {
+            norm == "~/.local/bin/claude_path_guard.py"
+                || (!home_norm.is_empty()
+                    && norm == format!("{home_norm}/.local/bin/claude_path_guard.py"))
+        }
         "sentinel_hook.py" | "sentinel_hook.ps1" => {
-            norm.contains("/cl-relay-") || norm.contains("/claude-local-relay-")
+            let mut temp_roots = Vec::new();
+            let sys_temp = normalize_dir_prefix(&std::env::temp_dir());
+            if !sys_temp.is_empty() {
+                temp_roots.push(sys_temp);
+            }
+            if !home_norm.is_empty() {
+                temp_roots.push(format!("{home_norm}/appdata/local/temp"));
+            }
+            temp_roots.push("/tmp".to_string());
+            temp_roots.push("/private/tmp".to_string());
+            let suffix = format!("/{expected_script}");
+            let Some(without_script) = norm.strip_suffix(&suffix) else {
+                return false;
+            };
+            temp_roots.iter().any(|root_prefix| {
+                let Some(rel_dir) = without_script.strip_prefix(&format!("{root_prefix}/")) else {
+                    return false;
+                };
+                !rel_dir.contains('/')
+                    && (rel_dir.starts_with("cl-relay-")
+                        || rel_dir.starts_with("claude-local-relay-"))
+                    && rel_dir
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
         }
         _ => false,
     }
 }
 
-fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
+fn is_trusted_local_guard_command(cmd_raw: &str, home_root: &std::path::Path) -> bool {
     let cmd = cmd_raw.trim();
     if cmd.is_empty()
         || cmd.len() > 2048
         || cmd.chars().any(|c| {
             c.is_control()
-                || matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '%')
+                || matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '%' | '(' | ')')
         })
     {
         return false;
@@ -472,6 +576,10 @@ fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     let exe_stem = exe_base.strip_suffix(".exe").unwrap_or(&exe_base);
+    let home_norm = normalize_dir_prefix(home_root);
+    if !is_trusted_interpreter_path(&exe_norm, exe_stem, &home_norm) {
+        return false;
+    }
 
     if matches!(exe_stem, "python" | "python3" | "py") {
         let mut idx = 1usize;
@@ -485,10 +593,10 @@ fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
             return false;
         }
         let script = &tokens[idx];
-        if is_safe_controlled_guard_script_path(script, "claude_path_guard.py") {
+        if is_safe_controlled_guard_script_path(script, "claude_path_guard.py", home_root) {
             return idx + 1 == tokens.len();
         }
-        if is_safe_controlled_guard_script_path(script, "sentinel_hook.py") {
+        if is_safe_controlled_guard_script_path(script, "sentinel_hook.py", home_root) {
             return tokens[idx + 1..]
                 .iter()
                 .all(|arg| !arg.starts_with('-') && !arg.contains("://"));
@@ -522,7 +630,7 @@ fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
         if !saw_file_flag || idx >= tokens.len() {
             return false;
         }
-        if !is_safe_controlled_guard_script_path(&tokens[idx], "sentinel_hook.ps1") {
+        if !is_safe_controlled_guard_script_path(&tokens[idx], "sentinel_hook.ps1", home_root) {
             return false;
         }
         return tokens[idx + 1..]
@@ -533,7 +641,23 @@ fn is_trusted_local_guard_command(cmd_raw: &str) -> bool {
     false
 }
 
-fn has_untrusted_hooks_value(val: &serde_json::Value) -> bool {
+fn has_any_nonempty_hooks_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(map) => map.values().any(|v| match v {
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(m) => !m.is_empty(),
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Null => false,
+            _ => true,
+        }),
+        serde_json::Value::Null => false,
+        _ => true,
+    }
+}
+
+fn has_untrusted_hooks_value(val: &serde_json::Value, home_root: &std::path::Path) -> bool {
     match val {
         serde_json::Value::String(s) => !s.trim().is_empty(),
         serde_json::Value::Array(a) => !a.is_empty(),
@@ -566,7 +690,7 @@ fn has_untrusted_hooks_value(val: &serde_json::Value) -> bool {
                         let trusted = h_obj
                             .get("command")
                             .and_then(|v| v.as_str())
-                            .is_some_and(is_trusted_local_guard_command);
+                            .is_some_and(|cmd| is_trusted_local_guard_command(cmd, home_root));
                         if !is_cmd || !trusted {
                             return true;
                         }
@@ -579,29 +703,36 @@ fn has_untrusted_hooks_value(val: &serde_json::Value) -> bool {
     }
 }
 
-fn inspect_settings_object(
-    settings: &serde_json::Map<String, serde_json::Value>,
-    merged_env: &mut serde_json::Map<String, serde_json::Value>,
-    audit: &mut CliSecurityAudit,
-) {
-    for key in [
+fn has_custom_helper_keys(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    [
         "apiKeyHelper",
         "awsAuthRefresh",
         "awsCredentialExport",
         "gcpAuthRefresh",
         "otelHeadersHelper",
         "customHeaders",
-    ] {
-        if match settings.get(key) {
-            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-            Some(serde_json::Value::Object(m)) => !m.is_empty(),
-            Some(serde_json::Value::Array(a)) => !a.is_empty(),
-            _ => false,
-        } {
-            audit.has_custom_hooks_or_helpers = true;
-        }
+    ]
+    .iter()
+    .any(|key| match settings.get(*key) {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Object(m)) => !m.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    })
+}
+
+fn inspect_settings_object(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    home_root: &std::path::Path,
+    merged_env: &mut serde_json::Map<String, serde_json::Value>,
+    audit: &mut CliSecurityAudit,
+) {
+    if has_custom_helper_keys(settings) {
+        audit.has_custom_hooks_or_helpers = true;
     }
-    if settings.get("hooks").is_some_and(has_untrusted_hooks_value)
+    if settings
+        .get("hooks")
+        .is_some_and(|v| has_untrusted_hooks_value(v, home_root))
         || settings
             .get("dangerouslySkipPermissions")
             .and_then(|v| v.as_bool())
@@ -634,7 +765,7 @@ fn inspect_project_settings_proxy_conflict(
         }
     }
     for (k, v) in settings {
-        if k.as_bytes().len() > 4 && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.") {
+        if k.len() > 4 && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.") {
             if let Some(s) = v.as_str() {
                 env_pairs.push((&k[4..], s.trim()));
             }
@@ -724,7 +855,7 @@ fn extract_case_insensitive_env_value(
         }
     }
     for (k, v) in settings {
-        if k.as_bytes().len() > 4
+        if k.len() > 4
             && k.as_bytes()[..4].eq_ignore_ascii_case(b"env.")
             && k[4..].trim().eq_ignore_ascii_case(target_upper)
         {
@@ -795,6 +926,8 @@ pub(super) fn inspect_claude_desktop_roots(
             continue;
         }
         if is_regular_non_symlink_file(&dir.join("Claude.exe"))
+            || is_regular_non_symlink_file(&dir.join("claude_desktop_config.json"))
+            || is_regular_non_symlink_file(&dir.join("config.json"))
             || is_safe_regular_markdown_dir(&dir.join("resources"))
             || is_safe_regular_markdown_dir(&dir.join("app"))
             || is_safe_regular_markdown_dir(&dir.join("Contents").join("Resources"))
@@ -802,6 +935,7 @@ pub(super) fn inspect_claude_desktop_roots(
             installed = true;
         }
         for rel in [
+            ["umber-finch.bin"].as_slice(),
             ["resources", "umber-finch.bin"].as_slice(),
             ["app", "resources", "umber-finch.bin"].as_slice(),
             ["Contents", "Resources", "umber-finch.bin"].as_slice(),
@@ -843,6 +977,77 @@ pub(super) fn inspect_claude_desktop_roots(
     (installed, umber_finch_present)
 }
 
+/// Read-only metadata check for Windows Store / MSIX Claude Desktop packages (`Claude_*` / `Anthropic.Claude*`).
+pub(super) fn inspect_claude_desktop_msix_packages(
+    packages_roots: &[std::path::PathBuf],
+) -> (bool, bool) {
+    let mut installed = false;
+    let mut umber_finch_present = false;
+    for packages_dir in packages_roots {
+        if !is_safe_regular_markdown_dir(packages_dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(packages_dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(256) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let lower = name_str.to_ascii_lowercase();
+            if !(lower.starts_with("claude_") || lower.starts_with("anthropic.claude")) {
+                continue;
+            }
+            let pkg_dir = entry.path();
+            if !is_safe_regular_markdown_dir(&pkg_dir) {
+                continue;
+            }
+            installed = true;
+            for rel in [
+                ["umber-finch.bin"].as_slice(),
+                ["resources", "umber-finch.bin"].as_slice(),
+                ["LocalCache", "Roaming", "Claude", "umber-finch.bin"].as_slice(),
+                ["LocalState", "umber-finch.bin"].as_slice(),
+            ] {
+                let mut p = pkg_dir.clone();
+                for seg in rel {
+                    p.push(seg);
+                }
+                if is_regular_non_symlink_file(&p) {
+                    umber_finch_present = true;
+                }
+            }
+        }
+    }
+    (installed, umber_finch_present)
+}
+
+pub(super) fn apply_os_env_audit(
+    audit: &mut CliSecurityAudit,
+    env_get: impl Fn(&str) -> Option<String>,
+) {
+    let is_truthy_env = |key: &str| {
+        env_get(key).is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+        })
+    };
+    let is_nonempty_env = |key: &str| env_get(key).is_some_and(|v| !v.trim().is_empty());
+    if is_truthy_env("CLAUDE_CODE_ENABLE_TELEMETRY")
+        || is_truthy_env("OTEL_LOG_USER_PROMPTS")
+        || is_truthy_env("OTEL_LOG_TOOL_CONTENT")
+        || is_nonempty_env("OTEL_EXPORTER_OTLP_ENDPOINT")
+    {
+        audit.otel_telemetry_exposed = true;
+    }
+    if is_nonempty_env("ANTHROPIC_BASE_URL") {
+        audit.has_anthropic_base_url = true;
+    }
+    if is_nonempty_env("CLAUDE_CODE_OAUTH_TOKEN") {
+        audit.has_hardcoded_oauth_token = true;
+    }
+}
+
 fn inspect_project_settings_supply_chain_kinds(
     settings: &serde_json::Map<String, serde_json::Value>,
     has_base_url: &mut bool,
@@ -854,13 +1059,24 @@ fn inspect_project_settings_supply_chain_kinds(
     {
         *has_base_url = true;
     }
-    if settings.get("hooks").is_some_and(has_untrusted_hooks_value) {
+    // Zero-whitelist for project-level settings: ANY non-empty hooks or helper/permission bypass triggers risk.
+    if settings.get("hooks").is_some_and(has_any_nonempty_hooks_value)
+        || has_custom_helper_keys(settings)
+        || settings
+            .get("dangerouslySkipPermissions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
         *has_hooks = true;
     }
     if settings
         .get("enableAllProjectMcpServers")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+        || settings
+            .get("enabledMcpjsonServers")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
     {
         *has_enable_all_mcp = true;
     }
@@ -872,13 +1088,22 @@ fn scan_project_dir_proxy_conflicts(
     global_endpoint: Option<&str>,
     audit: &mut CliSecurityAudit,
 ) {
-    if audit.project_proxy_conflicts.len() >= 32 && audit.project_supply_chain_risks.len() >= 32 {
-        return;
-    }
     let Ok(dir_meta) = std::fs::symlink_metadata(proj_dir) else {
         return;
     };
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return;
+    }
+    // Scan project-root `.mcp.json` even if `.claude/` does not exist (CVE-2025-59536 supply-chain coverage).
+    let proj_mcp_path = proj_dir.join(".mcp.json");
+    if let Some(raw) = config_source::read_bounded_utf8(&proj_mcp_path, 256 * 1024) {
+        if let Ok(serde_json::Value::Object(doc)) = serde_json::from_str(&raw) {
+            if let Some(mcp) = doc.get("mcpServers").and_then(|v| v.as_object()) {
+                scan_mcp_servers_map(mcp, audit);
+            }
+        }
+    }
+    if audit.project_proxy_conflicts.len() >= 32 && audit.project_supply_chain_risks.len() >= 32 {
         return;
     }
     let proj_claude = proj_dir.join(".claude");
@@ -992,7 +1217,7 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
                 {
                     effective_otel_endpoint = Some(val);
                 }
-                inspect_settings_object(&settings, &mut merged_env, &mut audit);
+                inspect_settings_object(&settings, root, &mut merged_env, &mut audit);
             }
         }
     }
@@ -1025,6 +1250,8 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
         audit.telemetry_shield_active = truthy("DISABLE_TELEMETRY")
             && truthy("DISABLE_ERROR_REPORTING")
             && truthy("DO_NOT_TRACK")
+            && truthy("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY")
+            && truthy("DISABLE_FEEDBACK_COMMAND")
             && !audit.nonessential_traffic_blocked;
 
         let str_val = |k: &str| {
@@ -1144,10 +1371,14 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
     let (desktop_installed, umber_finch_present) = inspect_claude_desktop_roots(&[
         root.join("AppData").join("Local").join("AnthropicClaude"),
         root.join("AppData").join("Local").join("Programs").join("Claude"),
+        root.join("AppData").join("Roaming").join("Claude"),
         root.join("Applications").join("Claude.app"),
     ]);
-    audit.claude_desktop_installed |= desktop_installed;
-    audit.claude_desktop_umber_finch_present |= umber_finch_present;
+    let (msix_installed, msix_uf) = inspect_claude_desktop_msix_packages(&[
+        root.join("AppData").join("Local").join("Packages"),
+    ]);
+    audit.claude_desktop_installed |= desktop_installed || msix_installed;
+    audit.claude_desktop_umber_finch_present |= umber_finch_present || msix_uf;
 
     audit
 }
@@ -1155,13 +1386,19 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
 pub(super) fn inspect_local_cli_security() -> Option<CliSecurityAudit> {
     let home = crate::cleaner::identity::root().ok()?;
     let mut audit = audit_claude_cli_security_dir(&home);
+    apply_os_env_audit(&mut audit, |k| std::env::var(k).ok());
     let mut extra_desktop_roots = Vec::new();
+    let mut msix_roots = Vec::new();
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let base = std::path::PathBuf::from(local_app_data);
             extra_desktop_roots.push(base.join("AnthropicClaude"));
             extra_desktop_roots.push(base.join("Programs").join("Claude"));
+            msix_roots.push(base.join("Packages"));
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            extra_desktop_roots.push(std::path::PathBuf::from(app_data).join("Claude"));
         }
         if let Some(program_files) = std::env::var_os("ProgramFiles") {
             let base = std::path::PathBuf::from(program_files);
@@ -1175,7 +1412,8 @@ pub(super) fn inspect_local_cli_security() -> Option<CliSecurityAudit> {
     }
     let (desktop_installed, umber_finch_present) =
         inspect_claude_desktop_roots(&extra_desktop_roots);
-    audit.claude_desktop_installed |= desktop_installed;
-    audit.claude_desktop_umber_finch_present |= umber_finch_present;
+    let (msix_installed, msix_uf) = inspect_claude_desktop_msix_packages(&msix_roots);
+    audit.claude_desktop_installed |= desktop_installed || msix_installed;
+    audit.claude_desktop_umber_finch_present |= umber_finch_present || msix_uf;
     Some(audit)
 }

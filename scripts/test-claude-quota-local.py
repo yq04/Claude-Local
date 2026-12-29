@@ -2779,6 +2779,349 @@ class LocalQuotaTests(unittest.TestCase):
             if os.getppid() > 0:
                 self.assertIn(os.getppid(), live_anc)
 
+    def test_corrupt_and_unreadable_ledger_refuse_write_and_quarantine(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "app"
+            app.mkdir()
+            ledger_path = app / "quota_ledger.json"
+            now_dt = datetime.fromtimestamp(1_800_400_000, tz=timezone.utc)
+            item = {
+                "role": "current",
+                "email": "heal@example.invalid",
+                "account_uuid": "uuid-heal",
+                "used_5h": 25,
+                "reset_5h_ts": 1_800_403_600,
+                "quota_5h_source": "server_anchor",
+                "quota_5h_observed_at_ms": 1_800_400_000_000,
+            }
+
+            # Corrupt JSON: read-only display returns empty without touching disk.
+            ledger_path.write_text("{truncated", encoding="utf-8")
+            self.assertEqual(quota.load_ledger(str(app)), {"accounts": {}})
+            self.assertEqual(ledger_path.read_text(encoding="utf-8"), "{truncated")
+
+            # Write path quarantines corrupt ledger and refuses this write.
+            wrote = quota.save_ledger_and_sync_sqlite(str(app), str(root / "no-db"), [item], now_dt)
+            self.assertFalse(wrote)
+            self.assertFalse(ledger_path.exists())
+            quarantined = list(app.glob("quota_ledger.json.corrupt.*"))
+            self.assertEqual(len(quarantined), 1)
+            self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{truncated")
+
+            # Next write self-heals from an empty ledger.
+            self.assertTrue(quota.save_ledger_and_sync_sqlite(str(app), str(root / "no-db"), [item], now_dt))
+            self.assertIn("heal@example.invalid", quota.load_ledger(str(app))["accounts"])
+
+            # Valid JSON with wrong top-level shape is also quarantined and refused.
+            ledger_path.write_text(json.dumps({"accounts": []}), encoding="utf-8")
+            self.assertFalse(quota.save_ledger_and_sync_sqlite(str(app), str(root / "no-db"), [item], now_dt))
+            self.assertFalse(ledger_path.exists())
+            self.assertEqual(len(list(app.glob("quota_ledger.json.corrupt.*"))), 2)
+
+            # Transient OSError (not FileNotFoundError) refuses write without quarantining.
+            ledger_path.write_text(json.dumps({"accounts": {}}), encoding="utf-8")
+            real_open = open
+            def fail_ledger_open(path, *args, **kwargs):
+                if os.fspath(path) == os.fspath(ledger_path):
+                    raise PermissionError("simulated transient lock")
+                return real_open(path, *args, **kwargs)
+            with patch("builtins.open", side_effect=fail_ledger_open):
+                self.assertFalse(quota.save_ledger_and_sync_sqlite(str(app), str(root / "no-db"), [item], now_dt))
+            self.assertTrue(ledger_path.exists())
+            self.assertEqual(len(list(app.glob("quota_ledger.json.corrupt.*"))), 2)
+
+    def test_sqlite_summary_merge_preserves_unknown_rust_keys_and_propagates_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "app"
+            vault = app / "identity-vault"
+            vault.mkdir(parents=True)
+            db_path = vault / "identities.sqlite"
+            ident_id = "11111111111111111111111111111111"
+            acc = {"accountUuid": "uuid-merge", "emailAddress": "merge@example.invalid", "organizationUuid": "org-m"}
+            qi = quota.quota_identity(acc)
+            now_sec = 1_800_400_000
+            prev_summary = {
+                "email": "merge@example.invalid",
+                "quota_identity": qi,
+                "plan": "Pro",
+                "quota_5h_rested": True,
+                "quota_7d_fable_used": 42,
+                "quota_7d_fable_reset_at": now_sec + 10000,
+                "manual_resets_source": "manual",
+                "manual_resets_expiry_ymd": "2027-01-31",
+                "subscription_expiry_ymd": "2027-02-01",
+                "subscription_recharge_ymd": "2026-12-01",
+                "subscription_date_source": "web",
+                "kyc_status": "verified",
+                "kyc_check_kind": "identity",
+                "kyc_observed_at_ms": now_sec * 1000,
+                "proxy": "http://127.0.0.1:7902",
+            }
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                "CREATE TABLE identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, empty INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE identity_summaries(id TEXT PRIMARY KEY, summary TEXT NOT NULL);"
+            )
+            conn.execute("INSERT INTO identities(id, name, empty) VALUES(?, 'CardM', 0)", (ident_id,))
+            conn.execute("INSERT INTO identity_summaries(id, summary) VALUES(?, ?)", (ident_id, json.dumps(prev_summary)))
+            conn.commit()
+            conn.close()
+
+            item = {
+                "role": "current",
+                "id": ident_id,
+                "email": "merge@example.invalid",
+                "account_uuid": "uuid-merge",
+                "organization_uuid": "org-m",
+                "quota_identity": qi,
+                "plan": "Pro",
+                "used_5h": 15,
+                "reset_5h_ts": now_sec + 3600,
+                "quota_5h_source": "server_anchor",
+                "quota_5h_observed_at_ms": now_sec * 1000,
+                "quota_5h_rested": False,
+                "quota_7d_fable_used": None,
+                "quota_7d_fable_reset_at": None,
+            }
+            self.assertTrue(quota.save_ledger_and_sync_sqlite(
+                str(app), str(vault), [item], datetime.fromtimestamp(now_sec, tz=timezone.utc)))
+            conn = sqlite3.connect(str(db_path))
+            merged = json.loads(conn.execute("SELECT summary FROM identity_summaries WHERE id=?", (ident_id,)).fetchone()[0])
+            conn.close()
+            for key in (
+                "manual_resets_source",
+                "manual_resets_expiry_ymd",
+                "subscription_expiry_ymd",
+                "subscription_recharge_ymd",
+                "subscription_date_source",
+                "kyc_status",
+                "kyc_check_kind",
+                "kyc_observed_at_ms",
+                "proxy",
+            ):
+                self.assertEqual(merged.get(key), prev_summary[key], f"lost summary key: {key}")
+            # Python-owned nullable keys not in _SUMMARY_KEEP_KEYS still clear when None.
+            self.assertNotIn("quota_5h_rested", merged)
+            self.assertNotIn("quota_7d_fable_used", merged)
+            self.assertNotIn("quota_7d_fable_reset_at", merged)
+
+            # sqlite3.Error propagates from _save_ledger_and_sync_sqlite and makes wrapper return False.
+            with patch.object(quota, "_sync_identity_summaries", side_effect=sqlite3.OperationalError("database is locked")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    quota._save_ledger_and_sync_sqlite(
+                        str(app), str(vault), [item], datetime.fromtimestamp(now_sec, tz=timezone.utc))
+                self.assertFalse(quota.save_ledger_and_sync_sqlite(
+                    str(app), str(vault), [item], datetime.fromtimestamp(now_sec, tz=timezone.utc)))
+
+    def test_connect_sqlite_readonly_never_creates_missing_db_and_max_web_meta_is_2mib(self):
+        self.assertEqual(quota._MAX_WEB_META_BYTES, 2 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "does-not-exist.sqlite"
+            with self.assertRaises(sqlite3.OperationalError):
+                quota._connect_sqlite_readonly(str(missing_db), timeout=0.5)
+            self.assertFalse(missing_db.exists())
+
+    def test_scenario_g_blocks_on_db_error_missing_disk_identity_and_slot_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, appdata = root / "home", root / "appdata"
+            app = appdata / "ai.local.claude-local"
+            vault = app / "identity-vault"
+            home.mkdir()
+            vault.mkdir(parents=True)
+            now = int(datetime.now(timezone.utc).timestamp())
+            id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            slot_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            acc_a = {"accountUuid": "uuid-a", "emailAddress": "a@example.invalid"}
+            acc_b = {"accountUuid": "uuid-b", "emailAddress": "b@example.invalid"}
+            qi_a = quota.quota_identity(acc_a)
+            qi_b = quota.quota_identity(acc_b)
+
+            db_path = vault / "identities.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                "CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, empty INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE identity_summaries(id TEXT PRIMARY KEY, summary TEXT NOT NULL);"
+            )
+            conn.execute("INSERT INTO state(key, value) VALUES('active', ?)", (id_a,))
+            conn.execute("INSERT INTO identities(id, name, empty) VALUES(?, 'A', 0)", (id_a,))
+            conn.execute("INSERT INTO identity_summaries(id, summary) VALUES(?, ?)",
+                         (id_a, json.dumps({"email": "a@example.invalid", "quota_identity": qi_a})))
+            conn.execute("INSERT INTO identities(id, name, empty) VALUES(?, 'SlotB', 0)", (slot_id,))
+            conn.execute("INSERT INTO identity_summaries(id, summary) VALUES(?, ?)",
+                         (slot_id, json.dumps({"email": "b@example.invalid", "quota_identity": qi_b})))
+            conn.commit()
+            conn.close()
+
+            payload = {
+                "model": {"display_name": "Sonnet 5.5"},
+                "rate_limits": {"five_hour": {"used_percentage": 55, "resets_at": now + 3600}},
+            }
+
+            # 1. Non-slot mode with DB read failure (locked/unreadable) must refuse ledger write.
+            (home / ".claude.json").write_text(json.dumps({"oauthAccount": acc_a}), encoding="utf-8")
+            with patch.object(quota, "_connect_sqlite_readonly", side_effect=sqlite3.OperationalError("database is locked")), \
+                    patch.dict(os.environ, {"USERPROFILE": str(home), "APPDATA": str(appdata)}, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline", "--quiet"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                quota.handle_statusline()
+            self.assertFalse((app / "quota_ledger.json").exists())
+
+            # 2. Non-slot mode where active has quota_identity but disk ~/.claude.json has no quota_identity.
+            (home / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"emailAddress": "a@example.invalid"}}), encoding="utf-8")
+            with patch.dict(os.environ, {"USERPROFILE": str(home), "APPDATA": str(appdata)}, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline", "--quiet"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                quota.handle_statusline()
+            self.assertFalse((app / "quota_ledger.json").exists())
+
+            # 3. Managed slot mode where stored quota_identity disagrees with on-disk slot account.
+            slot_dir = app / "cli-slots" / slot_id
+            slot_dir.mkdir(parents=True)
+            (slot_dir / ".claude.json").write_text(json.dumps({"oauthAccount": acc_a}), encoding="utf-8")
+            with patch.dict(os.environ, {
+                    "USERPROFILE": str(home),
+                    "APPDATA": str(appdata),
+                    "CLAUDE_CONFIG_DIR": str(slot_dir),
+            }, clear=True), \
+                    patch.object(sys, "argv", ["claude_quota.py", "--statusline", "--quiet"]), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                quota.handle_statusline()
+            self.assertFalse((app / "quota_ledger.json").exists())
+
+    def test_quota_core_executable_deployed_fallback_only_from_dot_local_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_appdata = root / "localapp"
+            installed = local_appdata / "Programs" / "Claude-Local" / "claude-local.exe"
+            installed.parent.mkdir(parents=True)
+            installed.write_bytes(b"exe")
+
+            repo_script = root / "repo" / "scripts" / "claude_quota.py"
+            repo_script.parent.mkdir(parents=True)
+            deployed_script = root / "home" / ".local" / "bin" / "claude_quota.py"
+            deployed_script.parent.mkdir(parents=True)
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_appdata)}):
+                with patch.object(quota, "__file__", str(repo_script)):
+                    self.assertEqual(quota._quota_core_executable(), repo_script.parent.parent / "claude-local.exe")
+                    self.assertEqual(quota.quota_backend(), "legacy_python")
+                with patch.object(quota, "__file__", str(deployed_script)):
+                    self.assertEqual(quota._quota_core_executable(), installed)
+                    self.assertEqual(quota.quota_backend(), "rust")
+
+    def test_relay_live_filetime_rejects_pid_reuse_and_keeps_legacy_compat(self):
+        now = 1_800_500_000
+        base_ft = 134_000_000_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td)
+            relay_live = app / "relay-live"
+            relay_live.mkdir()
+            record_path = relay_live / "relay-66001.json"
+
+            def check(extra, actual_map):
+                record_path.write_text(json.dumps({
+                    "schema": 1,
+                    "relay_pid": 66001,
+                    "child_pid": 66002,
+                    "threshold_pct": 85,
+                    "updated_at_sec": now - 5,
+                    **extra,
+                }), encoding="utf-8")
+                with patch.object(quota.sys, "platform", "win32"), \
+                        patch.object(quota, "_process_creation_filetime", side_effect=lambda pid: actual_map.get(pid)), \
+                        patch.dict(os.environ, {}, clear=True):
+                    return quota._resolve_relay_live_context(app, now, ancestor_pids={os.getpid(), 66001, 66002})
+
+            # Legacy record with absent FILETIME stays compatible.
+            self.assertEqual(check({}, {}), (True, 85))
+            # Null FILETIME also stays compatible.
+            self.assertEqual(check({"relay_start_filetime": None, "child_start_filetime": None}, {}), (True, 85))
+            # Matching within 2s tolerance passes.
+            self.assertEqual(check({"child_start_filetime": base_ft}, {66002: base_ft + 15_000_000, 66001: base_ft}), (True, 85))
+            # Both PIDs reused (delta > 2s) fails closed.
+            self.assertEqual(
+                check({"relay_start_filetime": base_ft, "child_start_filetime": base_ft},
+                      {66001: base_ft + 30_000_000, 66002: base_ft + 30_000_000}),
+                (False, None),
+            )
+            # Process cannot be opened (None) fails closed when FILETIME is recorded.
+            self.assertEqual(
+                check({"relay_start_filetime": base_ft, "child_start_filetime": base_ft}, {}),
+                (False, None),
+            )
+
+    def test_quota_cache_validates_baga_stamp_and_same_email_different_org(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, appdata = root / "home", root / "appdata"
+            app = appdata / "ai.local.claude-local"
+            vault = app / "identity-vault"
+            (home / ".claude").mkdir(parents=True)
+            vault.mkdir(parents=True)
+            live_acc = {"accountUuid": "uuid-org-a", "emailAddress": "shared@example.invalid", "organizationUuid": "org-a"}
+            saved_acc = {"accountUuid": "uuid-org-b", "emailAddress": "shared@example.invalid", "organizationUuid": "org-b"}
+            (home / ".claude.json").write_text(json.dumps({"oauthAccount": live_acc}), encoding="utf-8")
+            (home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {}}), encoding="utf-8")
+            (vault / "key.bin").write_bytes(b"k" * 32)
+            archive_name = "c" * 32 + ".baga"
+            archive_path = vault / archive_name
+            archive_path.write_bytes(b"stub-1")
+            ident_id = "d" * 32
+            conn = sqlite3.connect(str(vault / "identities.sqlite"))
+            conn.executescript(
+                "CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, archive TEXT NOT NULL, saved_at INTEGER NOT NULL, empty INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE identity_summaries(id TEXT PRIMARY KEY, summary TEXT NOT NULL);"
+            )
+            conn.execute("INSERT INTO identities VALUES(?, 'OrgB', ?, 1800000000000, 0)", (ident_id, archive_name))
+            conn.execute(
+                "INSERT INTO identity_summaries VALUES(?, ?)",
+                (ident_id, json.dumps({"email": "shared@example.invalid", "quota_identity": quota.quota_identity(saved_acc)})),
+            )
+            conn.commit()
+            conn.close()
+
+            def fake_inspect(_vault, _key, _archive):
+                return (
+                    {"oauthAccount": saved_acc, "cachedUsageUtilization": {}},
+                    {"claudeAiOauth": {"subscriptionType": "pro"}},
+                    [],
+                    None,
+                )
+
+            def run_main():
+                buf = io.StringIO()
+                with patch.dict(os.environ, {"USERPROFILE": str(home), "APPDATA": str(appdata)}, clear=True), \
+                        patch.object(quota, "detect_active_sessions", return_value=[]), \
+                        patch.object(quota, "inspect_baga_archive", side_effect=fake_inspect) as inspect_mock, \
+                        patch.object(sys, "argv", ["claude_quota.py", "--json"]), \
+                        contextlib.redirect_stdout(buf):
+                    quota.main()
+                return json.loads(buf.getvalue()), inspect_mock.call_count
+
+            # First run: same email with different org MUST NOT be skipped; writes v6 cache with stamp.
+            out1, calls1 = run_main()
+            self.assertEqual(calls1, 1)
+            self.assertEqual(len([a for a in out1["accounts"] if a.get("role") == "saved"]), 1)
+            cache = json.loads((app / "quota_cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(cache[archive_name]["v"], 6)
+            self.assertEqual(cache[archive_name]["size"], archive_path.stat().st_size)
+            self.assertEqual(cache[archive_name]["mtime_ns"], archive_path.stat().st_mtime_ns)
+
+            # Second run with unchanged archive hits cache (0 archive parses).
+            _, calls2 = run_main()
+            self.assertEqual(calls2, 0)
+
+            # Changing archive size invalidates the v6 cache and forces re-parse.
+            archive_path.write_bytes(b"stub-modified-size")
+            _, calls3 = run_main()
+            self.assertEqual(calls3, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

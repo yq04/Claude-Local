@@ -53,7 +53,9 @@ pub(crate) fn infer_country_from_dns_geo(geo: &str) -> Option<String> {
         ("russia", "RU"),
         ("russian federation", "RU"),
         ("iran", "IR"),
+        ("democratic people's republic of korea", "KP"),
         ("north korea", "KP"),
+        ("dprk", "KP"),
         ("belarus", "BY"),
         ("cuba", "CU"),
         ("syria", "SY"),
@@ -154,7 +156,7 @@ pub(crate) async fn probe_remote_dns_exit_with_url(
     proxy: &str,
     url: &str,
     exit_country: Option<&str>,
-    unlisted_dns_country: Option<&str>,
+    _unlisted_dns_country: Option<&str>,
 ) -> DnsResolverExitResult {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -168,38 +170,24 @@ pub(crate) async fn probe_remote_dns_exit_with_url(
             builder = builder.proxy(p);
         }
     }
-    let fallback_from_unlisted = |err_code: &str| {
-        if let Some(uc) = unlisted_dns_country
-            .map(str::trim)
-            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
-            let upper = uc.to_ascii_uppercase();
-            return DnsResolverExitResult {
-                checked: true,
-                resolver_ip: None,
-                resolver_country: Some(upper.clone()),
-                resolver_geo: Some(format!("cloudflare-dns ({upper})")),
-                leaked_restricted_region: is_leaked_dns_resolver_country(&upper, exit_country),
-                error: Some(err_code.to_string()),
-            };
-        }
-        DnsResolverExitResult {
-            checked: false,
-            resolver_ip: None,
-            resolver_country: None,
-            resolver_geo: None,
-            leaked_restricted_region: false,
-            error: Some(err_code.to_string()),
-        }
+    // Fail honestly when EDNS resolver probe is unavailable: never fabricate DNS resolver country
+    // from cloudflare-dns.com HTTP exit country (which measures HTTP proxy egress, not recursive DNS).
+    let fail_result = |err_code: &str| DnsResolverExitResult {
+        checked: false,
+        resolver_ip: None,
+        resolver_country: None,
+        resolver_geo: None,
+        leaked_restricted_region: false,
+        error: Some(err_code.to_string()),
     };
     let Ok(client) = builder.build() else {
-        return fallback_from_unlisted("client_error");
+        return fail_result("client_error");
     };
     let resp = match client.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
-        Ok(r) => return fallback_from_unlisted(&format!("HTTP {}", r.status().as_u16())),
+        Ok(r) => return fail_result(&format!("HTTP {}", r.status().as_u16())),
         Err(err) => {
-            return fallback_from_unlisted(if err.is_timeout() {
+            return fail_result(if err.is_timeout() {
                 "timeout"
             } else {
                 "network_error"
@@ -210,15 +198,15 @@ pub(crate) async fn probe_remote_dns_exit_with_url(
     let mut stream = resp;
     while let Ok(Some(chunk)) = stream.chunk().await {
         if bytes.len() + chunk.len() > DNS_RESOLVER_BODY_LIMIT {
-            return fallback_from_unlisted("body_too_large");
+            return fail_result("body_too_large");
         }
         bytes.extend_from_slice(&chunk);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return fallback_from_unlisted("invalid_utf8");
+        return fail_result("invalid_utf8");
     };
     parse_dns_resolver_exit_json(text, exit_country)
-        .unwrap_or_else(|| fallback_from_unlisted("invalid_json"))
+        .unwrap_or_else(|| fail_result("invalid_json"))
 }
 
 fn random_edns_url() -> String {
@@ -553,7 +541,7 @@ pub fn parse_browser_dns_guard(
         return BrowserDnsGuard {
             proxy_configured: true,
             proxy_scheme: Some(scheme),
-            proxy_local_port: if local_host { url.port() } else { None },
+            proxy_local_port: if local_host { url.port_or_known_default() } else { None },
             remote_dns_locked,
             target_country,
             target_timezone,
@@ -580,21 +568,18 @@ pub fn parse_cloudflare_trace(domain: &str, body: &str, latency_ms: u64) -> Trac
         if let Some((k, v)) = line.trim().split_once('=') {
             let v = v.trim();
             match k {
-                "ip" => {
-                    if v.parse::<IpAddr>().is_ok() {
-                        ip = Some(v.to_string());
-                    }
+                "ip" if v.parse::<IpAddr>().is_ok() => {
+                    ip = Some(v.to_string());
                 }
-                "loc" => {
-                    if v.len() == 2 && v.bytes().all(|b| b.is_ascii_uppercase()) {
-                        country = Some(v.to_string());
-                    }
+                "loc" if v.len() == 2 && v.bytes().all(|b| b.is_ascii_uppercase()) => {
+                    country = Some(v.to_string());
                 }
-                "colo" => {
-                    if !v.is_empty() && v.len() <= 8 && v.bytes().all(|b| b.is_ascii_alphanumeric())
-                    {
-                        colo = Some(v.to_ascii_uppercase());
-                    }
+                "colo"
+                    if !v.is_empty()
+                        && v.len() <= 8
+                        && v.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    colo = Some(v.to_ascii_uppercase());
                 }
                 _ => {}
             }
@@ -858,17 +843,6 @@ pub(crate) async fn probe_consistency_urls(
         if let Some(ref rc) = dr.resolver_country {
             dr.leaked_restricted_region =
                 is_leaked_dns_resolver_country(rc, claude.country.as_deref());
-        } else if !dr.checked {
-            if let Some(ref uc) = unlisted_dns.country {
-                let upper = uc.trim().to_ascii_uppercase();
-                if upper.len() == 2 {
-                    dr.checked = true;
-                    dr.resolver_country = Some(upper.clone());
-                    dr.resolver_geo = Some(format!("cloudflare-dns ({upper})"));
-                    dr.leaked_restricted_region =
-                        is_leaked_dns_resolver_country(&upper, claude.country.as_deref());
-                }
-            }
         }
     }
 

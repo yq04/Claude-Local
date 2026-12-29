@@ -267,6 +267,7 @@ export interface OrchestratorStateView {
 }
 
 export type SmartRelayConfig = {
+  schema?: number;
   enabled: boolean;
   strategy: RelayStrategy;
   rateLimitMode: RelayRateLimitMode;
@@ -292,6 +293,7 @@ export type SmartRelayConfig = {
 const STORAGE_KEY = 'claude-local.smart-relay.v1';
 
 export const defaultSmartRelayConfig: SmartRelayConfig = {
+  schema: 1,
   enabled: false,
   strategy: 'smart',
   rateLimitMode: 'keep_position',
@@ -614,11 +616,15 @@ export function findSharedRelayExitPair(
   return best;
 }
 
+function isSafeRecordKey(key: string): boolean {
+  return key.length > 0 && key.length <= 64 && /^[A-Za-z0-9_-]+$/.test(key);
+}
+
 function sanitizeRecordMap(raw: unknown): Record<string, number> {
   if (!raw || typeof raw !== 'object') return {};
   const out: Record<string, number> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof key === 'string' && key.length <= 80 && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+    if (typeof key === 'string' && isSafeRecordKey(key) && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
       out[key] = Math.floor(val);
     }
   }
@@ -630,7 +636,7 @@ function sanitizeSlotProxies(raw: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     const id = typeof key === 'string' ? key.trim() : '';
-    if (!id || id === 'current' || id.length > 80 || typeof val !== 'string') continue;
+    if (!id || id === 'current' || !isSafeRecordKey(id) || typeof val !== 'string') continue;
     const res = validateSlotHttpProxy(val);
     if (res.ok && res.normalized) {
       out[id] = res.normalized;
@@ -761,11 +767,15 @@ export function sanitizeSmartRelayConfig(raw: unknown): SmartRelayConfig {
       ? (input.maxSameExitConcurrency as RelayMaxSameExitConcurrency)
       : defaultSmartRelayConfig.maxSameExitConcurrency;
   const preferredAccountId =
-    typeof input.preferredAccountId === 'string' && input.preferredAccountId.trim().length > 0 && input.preferredAccountId.length <= 80
+    typeof input.preferredAccountId === 'string' &&
+    input.preferredAccountId.trim() !== 'current' &&
+    isSafeRecordKey(input.preferredAccountId.trim())
       ? input.preferredAccountId.trim()
       : null;
   const noReturnAccountId =
-    typeof input.noReturnAccountId === 'string' && input.noReturnAccountId.trim().length > 0 && input.noReturnAccountId.length <= 80
+    typeof input.noReturnAccountId === 'string' &&
+    input.noReturnAccountId.trim() !== 'current' &&
+    isSafeRecordKey(input.noReturnAccountId.trim())
       ? input.noReturnAccountId.trim()
       : null;
   const noReturnUntilSec =
@@ -776,12 +786,17 @@ export function sanitizeSmartRelayConfig(raw: unknown): SmartRelayConfig {
     ? Array.from(
         new Set(
           input.excludedAccountIds.filter(
-            (id): id is string => typeof id === 'string' && id.trim().length > 0 && id.length <= 80,
-          ),
+            (id): id is string => typeof id === 'string' && isSafeRecordKey(id.trim()),
+          ).map(id => id.trim()),
         ),
       ).slice(0, 200)
     : [];
+  const schema =
+    typeof input.schema === 'number' && Number.isInteger(input.schema) && input.schema >= 1
+      ? input.schema
+      : 1;
   return {
+    schema,
     enabled: typeof input.enabled === 'boolean' ? input.enabled : defaultSmartRelayConfig.enabled,
     strategy,
     rateLimitMode,
@@ -1009,7 +1024,10 @@ function enqueueNativeRelayWrite(
 ): void {
   if (typeof window === 'undefined') return;
   const prevWrite = inflightRelayWritePromise;
-  lastNativeRelaySyncError = null;
+  // Preserve any unacknowledged failure from an active queued batch; only reset when starting idle.
+  if (inflightRelayWrites === 0) {
+    lastNativeRelaySyncError = null;
+  }
   inflightRelayWrites += 1;
   let writePromise: Promise<void> | null = null;
   writePromise = (async () => {
@@ -1180,26 +1198,43 @@ export function isAccountInCooldown(
   return (config.cooldownUntilSec?.[accountId] ?? 0) > nowSec;
 }
 
+export function noteRelayAccountsRateLimited(
+  entries: ReadonlyArray<{accountId: string; retryAtMs?: number | null}>,
+  nowSec = Math.floor(Date.now() / 1000),
+): SmartRelayConfig {
+  if (!entries.length) return currentRelayConfig;
+  const cooldownUntilSec = {...currentRelayConfig.cooldownUntilSec};
+  const sinkMode = currentRelayConfig.rateLimitMode === 'sink_to_end';
+  const sunkOrder = sinkMode ? {...currentRelayConfig.sunkOrder} : currentRelayConfig.sunkOrder;
+  let nextSink = sinkMode ? Math.max(0, ...Object.values(sunkOrder)) : 0;
+  let changed = false;
+  for (const {accountId, retryAtMs} of entries) {
+    if (!accountId) continue;
+    const untilSec =
+      typeof retryAtMs === 'number' && Number.isFinite(retryAtMs) && retryAtMs > nowSec * 1000
+        ? Math.ceil(retryAtMs / 1000)
+        : nowSec + 15 * 60;
+    const nextUntil = Math.max(0, Math.floor(untilSec));
+    if (cooldownUntilSec[accountId] !== nextUntil) {
+      cooldownUntilSec[accountId] = nextUntil;
+      changed = true;
+    }
+    if (sinkMode) {
+      nextSink += 1;
+      sunkOrder[accountId] = nextSink;
+      changed = true;
+    }
+  }
+  if (!changed) return currentRelayConfig;
+  return updateSmartRelayConfig(sinkMode ? {cooldownUntilSec, sunkOrder} : {cooldownUntilSec});
+}
+
 export function noteRelayAccountRateLimited(
   accountId: string,
   retryAtMs?: number | null,
   nowSec = Math.floor(Date.now() / 1000),
 ): SmartRelayConfig {
-  const untilSec =
-    typeof retryAtMs === 'number' && Number.isFinite(retryAtMs) && retryAtMs > nowSec * 1000
-      ? Math.ceil(retryAtMs / 1000)
-      : nowSec + 15 * 60;
-  const cooldownUntilSec = {
-    ...currentRelayConfig.cooldownUntilSec,
-    [accountId]: Math.max(0, Math.floor(untilSec)),
-  };
-  if (currentRelayConfig.rateLimitMode === 'sink_to_end') {
-    const sunkOrder = {...currentRelayConfig.sunkOrder};
-    const nextSink = Math.max(0, ...Object.values(sunkOrder)) + 1;
-    sunkOrder[accountId] = nextSink;
-    return updateSmartRelayConfig({cooldownUntilSec, sunkOrder});
-  }
-  return updateSmartRelayConfig({cooldownUntilSec});
+  return noteRelayAccountsRateLimited([{accountId, retryAtMs}], nowSec);
 }
 
 export function shouldPreserveOutgoingOnManualSwitch(

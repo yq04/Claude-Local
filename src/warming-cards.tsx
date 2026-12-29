@@ -120,14 +120,52 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
       return;
     }
     if (!card.registered_country) {
+      let probeErr: string | null = null;
+      try {
+        const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
+        if (res?.state) onProbeState?.(res.state);
+        if (res?.status === 'mismatch') {
+          setMismatchPrompt({
+            card,
+            mode,
+            registeredCountry: res.registered_country || '-',
+            message: res.message,
+            currentIp: res.current_ip ?? undefined,
+            currentCountry: res.current_country || '-',
+          });
+          return;
+        }
+      } catch (err) {
+        probeErr = String(err);
+      }
+      if (probeErr) {
+        setMismatchPrompt({
+          card,
+          mode,
+          registeredCountry: '-',
+          message: probeErr || 'warming.operationFailed',
+          currentCountry: '?',
+        });
+        return;
+      }
       await onOpen(card, mode);
-      const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id}).catch(() => null);
-      if (res?.state) onProbeState?.(res.state);
       return;
     }
     setCheckingId(card.id);
     try {
-      const res = await invoke<WarmingProbeCheckResult & {current_ip?: string}>('identities_warming_probe_check', {id: card.id}).catch(() => null);
+      let res: WarmingProbeCheckResult;
+      try {
+        res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
+      } catch (err) {
+        setMismatchPrompt({
+          card,
+          mode,
+          registeredCountry: card.registered_country || '-',
+          message: String(err) || 'warming.operationFailed',
+          currentCountry: '?',
+        });
+        return;
+      }
       if (res?.state) onProbeState?.(res.state);
       if (res?.status === 'mismatch') {
         const regCountry = res.registered_country || card.registered_country || '-';
@@ -140,7 +178,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
           mode,
           registeredCountry: showTz && regTz ? `${regCountry} (${regTz})` : regCountry,
           message: res.message,
-          currentIp: res.current_ip,
+          currentIp: res.current_ip ?? undefined,
           currentCountry: showTz && curTz ? `${curCountry} (${curTz})` : curCountry,
         });
         return;
@@ -307,7 +345,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
           setMismatchPrompt(null);
           onOpen(card, mode);
         }}>{t('identities.warming.mismatchOpenAnyway')}</Button>
-        <Button variant="secondary" data-warming-mismatch-update-open disabled={busy || blocked || !!checkingId} loading={!!checkingId} onClick={() => void confirmUpdateRegionAndOpen()}>{t('identities.warming.mismatchUpdateAndOpen')}</Button>
+        <Button variant="secondary" data-warming-mismatch-update-open disabled={busy || blocked || !!checkingId || !mismatchPrompt?.currentIp} loading={!!checkingId} onClick={() => void confirmUpdateRegionAndOpen()}>{t('identities.warming.mismatchUpdateAndOpen')}</Button>
       </>}
     >
       <div className="identity-confirm" data-warming-mismatch-dialog>

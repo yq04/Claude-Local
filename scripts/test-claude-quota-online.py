@@ -1392,6 +1392,205 @@ class OnlineQuotaTests(unittest.TestCase):
                 self.assertEqual(entry["kyc_observed_at_ms"], obs_ms)
                 self.assertEqual(entry["metadata_observed_at_ms"], obs_ms)
 
+    def test_corrupt_and_transient_state_and_web_metadata_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            identity = self.expected(account)
+            state_path = online._state_path(app)
+            meta_path = app / "identity-vault" / "quota_web_metadata.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            t0 = int(time.time() * 1000)
+            base = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": t0 // 1000 + 86400,
+                "manual_resets_remaining": None,
+                "manual_resets_valid_until": None,
+                "metadata_observed_at_ms": t0,
+            }
+
+            # 1. Corrupt quota_online_state.json is quarantined and _claim/run fail closed without recreating it.
+            state_path.write_text("{broken-state", encoding="utf-8")
+            with patch.object(online, "_fetch") as fetch_mock:
+                res = online.run(app, home, "current", identity)
+            self.assertEqual(res["status"], "unavailable")
+            fetch_mock.assert_not_called()
+            self.assertFalse(state_path.exists())
+            self.assertEqual(len(list(state_path.parent.glob("quota_online_state.json.corrupt.*"))), 1)
+
+            # 2. Transient OSError reading quota_online_state.json leaves it intact and returns unavailable.
+            state_path.write_text(json.dumps({"version": 1, "accounts": {}}), encoding="utf-8")
+            real_bounded_read = online._bounded_read
+            def fail_state_read(p, limit=online.MAX_LOCAL_JSON_BYTES):
+                if Path(p) == state_path:
+                    raise PermissionError("transient")
+                return real_bounded_read(p, limit)
+            with patch.object(online, "_bounded_read", side_effect=fail_state_read):
+                self.assertEqual(online.run(app, home, "current", identity)["status"], "unavailable")
+            self.assertTrue(state_path.exists())
+            self.assertEqual(len(list(state_path.parent.glob("quota_online_state.json.corrupt.*"))), 1)
+
+            # 3. Corrupt quota_web_metadata.json in import_browser_snapshot (with usage) quarantines & writes nothing.
+            meta_path.write_text("{broken-meta", encoding="utf-8")
+            usage_snap = {
+                **base,
+                "usage": {
+                    "five_hour": {"utilization": 15.0, "resets_at": t0 // 1000 + 3600},
+                    "seven_day": {"utilization": 25.0, "resets_at": t0 // 1000 + 86400},
+                },
+            }
+            imp = online.import_browser_snapshot(app, home, "current", usage_snap, identity)
+            self.assertEqual(imp["status"], "unavailable")
+            self.assertFalse(imp["metadata_updated"])
+            self.assertFalse(meta_path.exists())
+            self.assertFalse((app / "quota_ledger.json").exists())
+            self.assertEqual(len(list(meta_path.parent.glob("quota_web_metadata.json.corrupt.*"))), 1)
+
+            # 4. Corrupt quota_web_metadata.json in _persist_plan_tier_metadata (set & clear) quarantines & raises.
+            for tier in ("Ultra", None):
+                meta_path.write_text(json.dumps({"version": 99, "accounts": {}}), encoding="utf-8")
+                with self.assertRaises(online.StoreUnavailable):
+                    online._persist_plan_tier_metadata(app, identity, tier)
+                self.assertFalse(meta_path.exists())
+            self.assertEqual(len(list(meta_path.parent.glob("quota_web_metadata.json.corrupt.*"))), 3)
+
+    def test_parse_ratelimit_headers_overage_ratio_clamps_to_100(self):
+        now_s = int(time.time())
+        headers_105 = {
+            "anthropic-ratelimit-unified-5h-utilization": "1.05",
+            "anthropic-ratelimit-unified-5h-reset": str(now_s + 18000),
+            "anthropic-ratelimit-unified-7d-utilization": "1.5",
+            "anthropic-ratelimit-unified-7d-reset": str(now_s + 86400),
+        }
+        anchor, updated = online.parse_ratelimit_headers(headers_105, "acct-1", now_s * 1000)
+        self.assertEqual(updated, ["5h", "7d"])
+        self.assertEqual(anchor["utilization"]["five_hour"]["utilization"], 100.0)
+        self.assertEqual(anchor["utilization"]["seven_day"]["utilization"], 100.0)
+
+        headers_pct = {
+            "anthropic-ratelimit-unified-5h-utilization": "0.5",
+            "anthropic-ratelimit-unified-5h-reset": str(now_s + 18000),
+            "anthropic-ratelimit-unified-7d-utilization": "47.5",
+            "anthropic-ratelimit-unified-7d-reset": str(now_s + 86400),
+        }
+        anchor2, _ = online.parse_ratelimit_headers(headers_pct, "acct-1", now_s * 1000)
+        self.assertEqual(anchor2["utilization"]["five_hour"]["utilization"], 50.0)
+        self.assertEqual(anchor2["utilization"]["seven_day"]["utilization"], 47.5)
+
+        with self.assertRaises(ValueError):
+            online.parse_ratelimit_headers({
+                "anthropic-ratelimit-unified-5h-utilization": "105",
+                "anthropic-ratelimit-unified-5h-reset": str(now_s + 18000),
+            }, "acct-1", now_s * 1000)
+
+    def test_wakeup_200_then_usage_failure_reports_outcome_unknown(self):
+        for usage_resp in (("network_error", None, None), (500, None, {})):
+            with self.subTest(usage_resp=usage_resp[0]), tempfile.TemporaryDirectory() as temp:
+                app, home, account = self.fixture(Path(temp))
+                calls = []
+                def fake_fetch(_token, endpoint, _route=None):
+                    calls.append(endpoint)
+                    if endpoint == online.PROFILE_ENDPOINT:
+                        return 200, json.dumps(self.profile(account)).encode(), {}
+                    return usage_resp
+                with patch.object(online, "_fetch", side_effect=fake_fetch), \
+                     patch.object(online, "_post_wakeup", return_value=(200, b"{}", {})):
+                    res = online.run_wakeup(app, home, "current", self.expected(account))
+                self.assertEqual(calls, [online.PROFILE_ENDPOINT, online.ENDPOINT])
+                self.assertEqual(res["stage"], "usage")
+                self.assertEqual(res["wakeup_effect"], "outcome_unknown")
+
+    def test_route_fallback_uses_proxy_baseline_sets_all_four_keys_and_fails_closed_on_corrupt_relay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, cur_acc = self.fixture(Path(temp))
+            aid = "a" * 32
+            saved_acc = {"accountUuid": "saved-a", "emailAddress": "sa@example.invalid", "organizationUuid": "org-a"}
+            self.saved_fixture(app, aid, saved_acc, "")
+            # Host settings holds an active override (:7901).
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"HTTPS_PROXY": "http://127.0.0.1:7901"}}), encoding="utf-8"
+            )
+            db_path = app / "identity-vault" / "identities.sqlite"
+            conn = online.sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            baseline = {
+                "settings_env": {"HTTPS_PROXY": "http://127.0.0.1:7898"},
+                "settings_local_env": {"HTTP_PROXY": "http://127.0.0.1:7899"},
+                "applied_slot_id": "b" * 32,
+                "applied_proxy": "http://127.0.0.1:7901",
+            }
+            conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES('proxy_baseline', ?)", (json.dumps(baseline),))
+            conn.commit()
+            conn.close()
+
+            # 1. state.proxy_baseline beats host settings (:7901) and prefers settings_local_env (:7899); sets all 4 keys.
+            cj_base, *_ = online.resolve_account(app, home, aid)
+            for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "GRPC_PROXY"):
+                self.assertEqual(cj_base["_online_route"][k], "http://127.0.0.1:7899")
+
+            # 2. Explicit direct proxy_baseline blocks leaking active slot's host override (:7901).
+            conn = online.sqlite3.connect(db_path)
+            direct_baseline = {
+                "settings_env": None,
+                "settings_local_env": None,
+                "applied_slot_id": "b" * 32,
+                "applied_proxy": "http://127.0.0.1:7901",
+            }
+            conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES('proxy_baseline', ?)", (json.dumps(direct_baseline),))
+            conn.commit()
+            conn.close()
+            cj_direct, *_ = online.resolve_account(app, home, aid)
+            self.assertEqual(cj_direct["_online_route"], {"HTTPS_PROXY": ""})
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "0"}):
+                with self.assertRaises(online.RouteUnavailable) as err_direct:
+                    online._route(cj_direct)
+                self.assertEqual(err_direct.exception.reason, "route_required")
+
+            # 3. slotProxies overrides everything and sets all 4 keys.
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({"schema": 1, "slotProxies": {aid: "http://127.0.0.1:7905"}}), encoding="utf-8"
+            )
+            cj_slot, *_ = online.resolve_account(app, home, aid)
+            for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "GRPC_PROXY"):
+                self.assertEqual(cj_slot["_online_route"][k], "http://127.0.0.1:7905")
+
+            # 4. Corrupt smart_relay_v1.json fails closed with RouteUnavailable("unsupported_proxy").
+            for bad in ("{corrupt", json.dumps({"slotProxies": "bad"}), " " * (online.MAX_LOCAL_JSON_BYTES + 1)):
+                (app / "smart_relay_v1.json").write_text(bad, encoding="utf-8")
+                with self.assertRaises(online.RouteUnavailable) as err:
+                    online.resolve_account(app, home, aid)
+                self.assertEqual(err.exception.reason, "unsupported_proxy")
+                res = online.run(app, home, aid, self.expected(saved_acc))
+                self.assertEqual(res["status"], "route_unavailable")
+                self.assertEqual(res["reason"], "unsupported_proxy")
+
+    def test_exit_country_denied_list_blocks_even_when_allowed(self):
+        from unittest.mock import Mock
+        trace_resp = Mock()
+        trace_resp.status = 200
+        trace_resp.read.return_value = b"loc=HK\n"
+        trace_resp.__enter__ = Mock(return_value=trace_resp)
+        trace_resp.__exit__ = Mock(return_value=False)
+        opener = Mock()
+        opener.open.return_value = trace_resp
+        with patch.object(online.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(online._verify_exit_country(("account_proxy", (("https", "http://127.0.0.1:7899"),))), (False, "HK"))
+            self.assertEqual(online._verify_exit_country(("account_proxy", (("https", "http://127.0.0.1:7899"),)), ("US", "HK")), (True, "HK"))
+            self.assertEqual(online._verify_exit_country(("account_proxy", (("https", "http://127.0.0.1:7899"),)), ("US", "HK"), ("HK",)), (False, "HK"))
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOWED_COUNTRIES": "US,HK", "CLAUDE_LOCAL_DENIED_COUNTRIES": "cn,hk"}):
+                self.assertEqual(online._check_exit_country_policy(("account_proxy", (("https", "http://127.0.0.1:7899"),)), {}), (False, "HK"))
+
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_VERIFY_EXIT": "1", "CLAUDE_LOCAL_ALLOWED_COUNTRIES": "US,HK", "CLAUDE_LOCAL_DENIED_COUNTRIES": "HK"}), \
+                 patch.object(online.urllib.request, "build_opener", return_value=opener), \
+                 patch.object(online, "_fetch") as fetch_mock:
+                res = online.run(app, home, "current", self.expected(account))
+            self.assertEqual(res["reason"], "non_us_exit")
+            self.assertEqual(res["country"], "HK")
+            fetch_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

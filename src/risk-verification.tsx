@@ -137,6 +137,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   const [copyAttemptId, setCopyAttemptId] = useState('');
   const [copyError, setCopyError] = useState(false);
   const copyTimer = useRef<number | undefined>(undefined);
+  const wakeTimer = useRef<number | undefined>(undefined);
   const live = useRef(false);
   const request = useRef(0);
   const operationBusy = useRef(false);
@@ -144,9 +145,12 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   const touched = useRef({lanIpTouched, portTouched, modeTouched});
   touched.current = {lanIpTouched, portTouched, modeTouched};
 
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(wakeTimer.current);
+  }, []);
 
-  const refreshLocalSnapshot = useCallback(async () => {
+  const refreshLocalSnapshot = useCallback(async (preserveLocal = false) => {
     if (operationBusy.current) return;
     operationBusy.current = true;
     contextInvalidated.current = false;
@@ -154,7 +158,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     const current = () => live.current && request.current === id && !contextInvalidated.current;
     setInspecting(true);
     setInspectError('');
-    setLocal(null);
+    if (!preserveLocal) setLocal(null);
     setProbe(null);
     setProbeError('');
     try {
@@ -193,26 +197,37 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   useEffect(() => {
     live.current = true;
     void refreshLocalSnapshot();
-    const revalidate = () => {
+    // Coalesce back-to-back visibilitychange + focus events into a single refresh without blanking valid data.
+    const scheduleRevalidate = () => {
+      if (document.visibilityState === 'hidden') return;
       setProbe(null);
-      if (operationBusy.current) {
-        contextInvalidated.current = true;
-        setLocal(null);
-      } else void refreshLocalSnapshot();
+      window.clearTimeout(wakeTimer.current);
+      wakeTimer.current = window.setTimeout(() => {
+        if (!live.current || document.visibilityState === 'hidden') return;
+        if (operationBusy.current) {
+          contextInvalidated.current = true;
+        } else {
+          void refreshLocalSnapshot(true);
+        }
+      }, 150);
     };
     const visibility = () => {
       if (document.visibilityState === 'hidden') {
+        window.clearTimeout(wakeTimer.current);
         setProbe(null);
         if (operationBusy.current) contextInvalidated.current = true;
-      } else revalidate();
+      } else {
+        scheduleRevalidate();
+      }
     };
-    window.addEventListener('focus', revalidate);
+    window.addEventListener('focus', scheduleRevalidate);
     document.addEventListener('visibilitychange', visibility);
     return () => {
       live.current = false;
       request.current++;
       operationBusy.current = false;
-      window.removeEventListener('focus', revalidate);
+      window.clearTimeout(wakeTimer.current);
+      window.removeEventListener('focus', scheduleRevalidate);
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [refreshLocalSnapshot]);

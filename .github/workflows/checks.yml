@@ -46,7 +46,7 @@ jobs:
       - name: Install locked dependencies and native tools
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup toolchain install 1.98.1 --profile minimal
+          rustup toolchain install 1.98.1 --profile minimal --component clippy
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.98.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -57,7 +57,7 @@ jobs:
           if (-not (Test-Path "$env:SystemRoot\System32\OpenSSH\ssh.exe")) {
             Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 | Out-Null
           }
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce0c15c1c # v2
         with:
           workspaces: src-tauri -> target
           shared-key: claude-local-source-windows-msvc
@@ -83,6 +83,8 @@ jobs:
             New-Item -ItemType Directory -Path $entry.Value -Force | Out-Null
             "$($entry.Key)=$($entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
+      - name: Static L2 repository guardrails
+        run: python scripts/ci_guard.py
       - name: Frontend tests
         run: bun test
       - name: Build frontend and verify referenced resources
@@ -91,11 +93,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/browser_ui.py dist
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Native clippy lint
+        run: cargo clippy --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml --bin claude-local -- -D warnings
       - name: Native tests with public static resources
+        env:
+          RUSTFLAGS: '-D warnings'
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol -- --test-threads=1
       - name: Offline browser preparation fixtures
         run: python scripts/test-fetch-browser.py
-      - name: Offline quota, runtime resources and migration fixtures
+      - name: Offline quota, orchestrator, runtime resources and migration fixtures
         run: |
           python scripts/test-runtime-resources.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -108,6 +114,8 @@ jobs:
           python scripts/test-claude-quota-local.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-claude-quota-online.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-cli-orchestrator-scripts.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-migrate-local-data.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

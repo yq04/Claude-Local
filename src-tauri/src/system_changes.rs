@@ -56,7 +56,7 @@ fn read(path: &PathBuf) -> Result<History, String> {
         }
     }
 }
-fn save(path: &PathBuf, history: &History) -> Result<(), String> {
+fn save(path: &std::path::Path, history: &History) -> Result<(), String> {
     let bytes = serde_json::to_vec(history).map_err(|_| "系统修改记录无法序列化。")?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("系统修改记录超过大小限制。".into());

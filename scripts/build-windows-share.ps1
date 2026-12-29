@@ -31,9 +31,12 @@ function Assert-NoReparsePoint([string]$Path) {
 }
 
 function Test-IsWithin([string]$Path, [string]$Boundary) {
-    $relative = [IO.Path]::GetRelativePath($Boundary, $Path)
-    return -not [IO.Path]::IsPathRooted($relative) -and $relative -ne '..' -and
-        -not $relative.StartsWith('..' + [IO.Path]::DirectorySeparatorChar)
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $fullBoundary = [IO.Path]::GetFullPath($Boundary).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $comparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if ($fullPath.Equals($fullBoundary, $comparison)) { return $true }
+    $prefix = $fullBoundary + [IO.Path]::DirectorySeparatorChar
+    return $fullPath.StartsWith($prefix, $comparison)
 }
 
 function Copy-PublicRegistryTree([string]$Source, [string]$Destination) {
@@ -67,10 +70,7 @@ if (-not $SevenZipPath -or -not (Test-Path -LiteralPath $SevenZipPath -PathType 
 $SevenZipPath = [IO.Path]::GetFullPath($SevenZipPath)
 if ($PrivateMarkersFile) {
     $PrivateMarkersFile = [IO.Path]::GetFullPath($PrivateMarkersFile)
-    $relativeMarker = [IO.Path]::GetRelativePath($root, $PrivateMarkersFile)
-    if (-not (Test-Path -LiteralPath $PrivateMarkersFile -PathType Leaf) -or
-        (-not [IO.Path]::IsPathRooted($relativeMarker) -and $relativeMarker -ne '..' -and
-         -not $relativeMarker.StartsWith('..' + [IO.Path]::DirectorySeparatorChar))) {
+    if (-not (Test-Path -LiteralPath $PrivateMarkersFile -PathType Leaf) -or (Test-IsWithin $PrivateMarkersFile $root)) {
         throw 'Private marker JSON must exist outside the repository; it is never copied into the artifact.'
     }
 }

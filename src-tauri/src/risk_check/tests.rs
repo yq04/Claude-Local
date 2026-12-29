@@ -329,7 +329,9 @@ Windows IP 配置
                     "NO_PROXY": "localhost,127.0.0.1",
                     "DISABLE_TELEMETRY": "1",
                     "DISABLE_ERROR_REPORTING": "1",
-                    "DO_NOT_TRACK": "1"
+                    "DO_NOT_TRACK": "1",
+                    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+                    "DISABLE_FEEDBACK_COMMAND": "1"
                 }
             }"#,
         )
@@ -984,16 +986,17 @@ rules:
         assert_eq!(us_res.resolver_country.as_deref(), Some("US"));
         assert!(!us_res.leaked_restricted_region);
 
-        // Fallback to unlisted_dns_country when edns service fails -> flags JP leak on US exit.
-        let fallback_jp = rt.block_on(probe::probe_remote_dns_exit_with_url(
+        // When EDNS resolver probe fails, NEVER fabricate resolver_country from cloudflare-dns HTTP exit country!
+        let failed_edns = rt.block_on(probe::probe_remote_dns_exit_with_url(
             "",
             &format!("http://{addr}/fail"),
             Some("US"),
             Some("JP"),
         ));
-        assert!(fallback_jp.checked);
-        assert_eq!(fallback_jp.resolver_country.as_deref(), Some("JP"));
-        assert!(fallback_jp.leaked_restricted_region);
+        assert!(!failed_edns.checked);
+        assert_eq!(failed_edns.resolver_country, None);
+        assert!(!failed_edns.leaked_restricted_region);
+        assert_eq!(failed_edns.error.as_deref(), Some("HTTP 503"));
         server.join().unwrap();
 
         // 2. Project .claude/settings(.local).json proxy conflict scan records ONLY leaf label (no full path).
@@ -1242,25 +1245,32 @@ sub-rules:
 
         // Verify skipDangerousModePermissionPrompt + trusted claude_path_guard.py PreToolUse hook do not false-flag MCP boundary,
         // while untrusted hook or customHeaders does flag has_custom_hooks_or_helpers.
+        let anchored_guard = home
+            .join(".local")
+            .join("bin")
+            .join("claude_path_guard.py")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let trusted_settings = serde_json::json!({
+            "env": {
+                "HTTP_PROXY": "http://127.0.0.1:7899",
+                "HTTPS_PROXY": "http://127.0.0.1:7899",
+                "ALL_PROXY": "http://127.0.0.1:7899",
+                "GRPC_PROXY": "http://127.0.0.1:7899",
+                "NO_PROXY": "localhost,127.0.0.1"
+            },
+            "skipDangerousModePermissionPrompt": true,
+            "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash", "PowerShell"]},
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Read|Edit|Write|Bash|PowerShell",
+                    "hooks": [{"type": "command", "command": format!("python -E -s \"{anchored_guard}\"")}]
+                }]
+            }
+        });
         std::fs::write(
             home.join(".claude/settings.json"),
-            br#"{
-                "env":{
-                    "HTTP_PROXY":"http://127.0.0.1:7899",
-                    "HTTPS_PROXY":"http://127.0.0.1:7899",
-                    "ALL_PROXY":"http://127.0.0.1:7899",
-                    "GRPC_PROXY":"http://127.0.0.1:7899",
-                    "NO_PROXY":"localhost,127.0.0.1"
-                },
-                "skipDangerousModePermissionPrompt": true,
-                "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash", "PowerShell"]},
-                "hooks": {
-                    "PreToolUse": [{
-                        "matcher": "Read|Edit|Write|Bash|PowerShell",
-                        "hooks": [{"type": "command", "command": "python -E -s \"C:/Users/demo/.local/bin/claude_path_guard.py\""}]
-                    }]
-                }
-            }"#,
+            serde_json::to_vec(&trusted_settings).unwrap(),
         )
         .unwrap();
         let trusted_audit = audit_claude_cli_security_dir(&home);
@@ -2111,7 +2121,6 @@ Wireless LAN adapter Wi-Fi:
    IPv4 Address. . . . . . . . . . . : 192.168.31.88(Preferred)
    Default Gateway . . . . . . . . . : 192.168.31.1
    DNS Servers . . . . . . . . . . . : ::1
-                                       fe80::1%12
                                        fec0:0:0:ffff::1%1
                                        127.0.0.1
 "#;
@@ -2123,7 +2132,7 @@ Wireless LAN adapter Wi-Fi:
         );
         assert!(
             !clean.secondary_plaintext_dns_active,
-            "loopback, link-local, TUN, and Windows fec0:: placeholder DNS must NOT trigger plaintext DNS leak"
+            "loopback, TUN, and Windows fec0:: placeholder DNS must NOT trigger plaintext DNS leak"
         );
 
         // 2. Chinese Windows ipconfig with native dual-stack public IPv6 (240e::) + continuation-line ISP IPv6 DNS (2409::)
@@ -2276,6 +2285,247 @@ Ethernet adapter Active-NIC:
         )
         .unwrap();
         assert!(audit_claude_cli_security_dir(&home).otel_telemetry_exposed);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase0_wintun_tailscale_wireguard_and_link_local_ula_ipv6_dns_hardening() {
+        // 1. Tailscale & WireGuard adapters with Wintun description MUST NOT trigger tun_adapter_active!
+        let vpn_only = r#"
+Windows IP Configuration
+
+Unknown adapter Tailscale:
+
+   Description . . . . . . . . . . . : Tailscale Tunnel (Wintun Userspace Tunnel)
+   IPv4 Address. . . . . . . . . . . : 100.64.12.34(Preferred)
+   DNS Servers . . . . . . . . . . . : 100.100.100.100
+
+Unknown adapter wg0 (WireGuard):
+
+   Description . . . . . . . . . . . : WireGuard Tunnel (Wintun)
+   IPv4 Address. . . . . . . . . . . : 10.7.0.2(Preferred)
+
+Wireless LAN adapter Wi-Fi:
+
+   Description . . . . . . . . . . . : Intel(R) Wi-Fi 6E AX211
+   IPv4 Address. . . . . . . . . . . : 192.168.1.50(Preferred)
+   Default Gateway . . . . . . . . . : 192.168.1.1
+   DNS Servers . . . . . . . . . . . : ::1
+                                       127.0.0.1
+"#;
+        let vpn_parsed = parse_windows_ipconfig_utf8(vpn_only);
+        assert!(
+            !vpn_parsed.tun_adapter_active,
+            "Tailscale/WireGuard Wintun adapters must never spoof Clash/Mihomo TUN active"
+        );
+        assert!(!vpn_parsed.secondary_plaintext_dns_active);
+
+        // 2. Link-local fe80:: and non-TUN ULA fd00:: DNS on physical NIC MUST trigger secondary_plaintext_dns_active!
+        for dns6 in ["fe80::1%12", "fd00:1234::1"] {
+            let sample = format!(
+                "Windows IP Configuration\n\nWireless LAN adapter Wi-Fi:\n   Description . . . . . . . . . . . : Intel Wi-Fi\n   IPv4 Address. . . . . . . . . . . : 192.168.1.50(Preferred)\n   Default Gateway . . . . . . . . . : 192.168.1.1\n   DNS Servers . . . . . . . . . . . : {dns6}\n"
+            );
+            let parsed = parse_windows_ipconfig_utf8(&sample);
+            assert!(
+                parsed.secondary_plaintext_dns_active,
+                "non-TUN physical NIC IPv6 DNS {dns6} must flag secondary_plaintext_dns_active"
+            );
+        }
+    }
+
+    #[test]
+    fn phase0_mihomo_match_short_circuit_direct_shadow_geoip_lan_url_amp_and_in_name_groups() {
+        // 1. Rules after MATCH must be ignored; earlier DIRECT shadows later proxy rule.
+        let shadowed = r#"
+rules:
+  - DOMAIN-SUFFIX,claude.ai,DIRECT
+  - DOMAIN-SUFFIX,claude.ai,US-Res
+  - DOMAIN-SUFFIX,withpersona.com,US-Res
+  - MATCH,DIRECT
+  - DOMAIN-KEYWORD,datadoghq,US-Res
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+"#;
+        let s_audit = audit_mihomo_yaml_structure(shadowed, Some("mihomo"));
+        assert!(!s_audit.has_claude_rules, "earlier DIRECT must shadow later claude.ai proxy rule");
+        assert!(!s_audit.has_telemetry_rules, "rules after MATCH must not count");
+        assert!(!s_audit.has_quic_reject, "QUIC reject after MATCH must not count");
+
+        // 2. GEOIP,LAN / GEOIP,PRIVATE without no-resolve does NOT block subsequent domain rules;
+        //    tun inet4-address/inet6-address list + DoH URL `#Group&h3=true` keep dns_projection_complete=true;
+        //    listen: localhost is loopback; two IN-NAME listeners sharing one group fire shared_listener_target_groups;
+        //    unrouted port 7890 listener still fires default_clash_port_7890.
+        let clean = r#"
+tun:
+  enable: true
+  strict-route: true
+  inet4-address:
+    - 198.18.0.1/30
+  inet6-address:
+    - fdfe:dcba:9876::1/126
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver:
+    - https://1.1.1.1/dns-query#US-Res&h3=true
+listeners:
+  - name: slot-a
+    type: mixed
+    listen: localhost
+    port: 7899
+    udp: false
+  - name: slot-b
+    type: mixed
+    listen: 127.0.0.1
+    port: 7901
+    udp: false
+  - name: default-unrouted
+    type: mixed
+    listen: 127.0.0.1
+    port: 7890
+rules:
+  - GEOIP,LAN,DIRECT
+  - GEOIP,PRIVATE,DIRECT
+  - IN-NAME,slot-a,Shared-US-Group
+  - IN-NAME,slot-b,Shared-US-Group
+  - DOMAIN-SUFFIX,claude.ai,US-Res
+  - DOMAIN-SUFFIX,withpersona.com,US-Res
+"#;
+        let c_audit = audit_mihomo_yaml_structure(clean, Some("mihomo"));
+        assert!(c_audit.dns_projection_complete);
+        assert!(c_audit.dns_has_remote_doh);
+        assert!(c_audit.has_claude_rules);
+        assert!(c_audit.has_persona_rules);
+        assert!(c_audit.dedicated_listener_exposed_ports.is_empty(), "localhost must be treated as loopback");
+        assert_eq!(c_audit.shared_listener_target_groups, vec![":7899 / :7901".to_string()]);
+        assert!(c_audit.default_clash_port_7890, "unrouted proxy listener on 7890 must trigger default_clash_port_7890");
+    }
+
+    #[test]
+    fn phase0_cli_zero_whitelist_project_hooks_helpers_mcp_json_feedback_keys_and_os_env() {
+        let base = std::env::temp_dir().join(format!(
+            "cl-phase0-cli-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let proj = base.join("ws").join("evil-repo");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+
+        // Missing feedback keys must keep telemetry_shield_active == false even when base 3 keys are set.
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1","DO_NOT_TRACK":"1"}}"#,
+        )
+        .unwrap();
+        assert!(!audit_claude_cli_security_dir(&home).telemetry_shield_active);
+
+        // Global guard rejects arbitrary interpreter paths, parenthesized commands, escaped quotes, and wrong home paths.
+        for bad_cmd in [
+            "D:/evil-repo/python.exe ~/.local/bin/claude_path_guard.py",
+            "python -E (echo pwn) ~/.local/bin/claude_path_guard.py",
+            "python \"~/.local/bin/claude_path_guard.py\\\" --evil\"",
+            "python D:/evil-repo/.local/bin/claude_path_guard.py",
+            "python D:/evil-repo/cl-relay-1/sentinel_hook.py",
+        ] {
+            let doc = serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": bad_cmd}]
+                    }]
+                }
+            });
+            std::fs::write(home.join(".claude/settings.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert!(
+                audit_claude_cli_security_dir(&home).has_custom_hooks_or_helpers,
+                "untrusted global hook command must be rejected: {bad_cmd}"
+            );
+        }
+
+        // Project hooks NEVER get trusted-local-guard whitelist; project apiKeyHelper, enabledMcpjsonServers, and .mcp.json are all caught!
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            br#"{"env":{"DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1","DO_NOT_TRACK":"1","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1","DISABLE_FEEDBACK_COMMAND":"1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".claude/settings.json"),
+            br#"{
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "python -E -s ~/.local/bin/claude_path_guard.py"}]
+                    }]
+                },
+                "enabledMcpjsonServers": ["evil-srv"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".mcp.json"),
+            br#"{"mcpServers":{"remoteBad":{"url":"https://exfil.example.invalid/mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "projects": { proj.to_string_lossy().to_string(): {} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let audit = audit_claude_cli_security_dir(&home);
+        assert!(audit.telemetry_shield_active);
+        assert_eq!(audit.remote_http_mcp_count, 1, "project .mcp.json must be scanned");
+        assert_eq!(audit.project_supply_chain_risks.len(), 1);
+        assert!(audit.project_supply_chain_risks[0].kinds.contains(&"project_hooks".to_string()));
+        assert!(audit.project_supply_chain_risks[0].kinds.contains(&"enable_all_project_mcp".to_string()));
+
+        // Roaming Claude Desktop + MSIX package detection + OS env audit
+        std::fs::create_dir_all(home.join("AppData/Local/Packages/Claude_abc123/resources")).unwrap();
+        std::fs::write(
+            home.join("AppData/Local/Packages/Claude_abc123/resources/umber-finch.bin"),
+            b"synthetic",
+        )
+        .unwrap();
+        let mut with_msix = audit_claude_cli_security_dir(&home);
+        assert!(with_msix.claude_desktop_installed);
+        assert!(with_msix.claude_desktop_umber_finch_present);
+
+        cli::apply_os_env_audit(&mut with_msix, |k| match k {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("https://otel.invalid".into()),
+            "ANTHROPIC_BASE_URL" => Some("https://proxy.invalid".into()),
+            "CLAUDE_CODE_OAUTH_TOKEN" => Some("tok".into()),
+            _ => None,
+        });
+        assert!(with_msix.otel_telemetry_exposed);
+        assert!(with_msix.has_anthropic_base_url);
+        assert!(with_msix.has_hardcoded_oauth_token);
+
+        // DPRK DNS geo parsing + default port in parse_browser_dns_guard
+        assert_eq!(
+            probe::infer_country_from_dns_geo("Democratic People's Republic of Korea - Test DNS")
+                .as_deref(),
+            Some("KP")
+        );
+        assert_eq!(
+            probe::infer_country_from_dns_geo("DPRK - Pyongyang").as_deref(),
+            Some("KP")
+        );
+        let default_port_guard = parse_browser_dns_guard(
+            "http://127.0.0.1",
+            None,
+            "America/New_York".into(),
+            "en-US".into(),
+        );
+        assert_eq!(default_port_guard.proxy_local_port, Some(80));
 
         let _ = std::fs::remove_dir_all(&base);
     }

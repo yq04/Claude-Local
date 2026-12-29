@@ -94,6 +94,7 @@ import {
   isAccountInCooldown,
   isSlotBrowserProxyAligned,
   noteRelayAccountRateLimited,
+  noteRelayAccountsRateLimited,
   noteRelayAccountSwitch,
   recordRelayLaunchDir,
   removeRelayLaunchDir,
@@ -247,6 +248,9 @@ export function IdentityPanel({
   const batchSummaryRef = useRef(batchSummary);
   batchSummaryRef.current = batchSummary;
   const readSeqRef = useRef(0);
+  const hasResolvedInitialReadRef = useRef(false);
+  const reviewRef = useRef<Target | null>(review);
+  reviewRef.current = review;
   const schedulerRef = useRef<ForegroundQuotaScheduler | null>(null);
   const lockedRef = useRef(false);
   const busyRef = useRef(false);
@@ -990,7 +994,7 @@ export function IdentityPanel({
           const next = await invoke<string>('identities_quota_revision');
           if (!cancelled) {
             const focused = isFixture || document.hasFocus();
-            if (revision === undefined && !isFixture && readSeqRef.current > 0) {
+            if (revision === undefined && !isFixture && hasResolvedInitialReadRef.current) {
               revision = next;
               if (focused) await refreshLiveSessions(false);
             } else if (revision === undefined || next !== revision) {
@@ -1305,11 +1309,17 @@ export function IdentityPanel({
     })), currentTargets);
     const resultsById = Object.fromEntries(validResults.map(item => [item.account_id, item.result]));
     batchResultsMapRef.current = resultsById;
+    const rateLimitedBatch: Array<{accountId: string; retryAtMs?: number | null}> = [];
     for (const item of validResults) {
       if (item.result.status === 'rate_limited' || item.result.reason === 'rate_limited') {
-        const relayAccId = resolveRelayAccountId(item.account_id, item.expected_identity);
-        noteRelayAccountRateLimited(relayAccId, item.result.retry_at_ms);
+        rateLimitedBatch.push({
+          accountId: resolveRelayAccountId(item.account_id, item.expected_identity),
+          retryAtMs: item.result.retry_at_ms,
+        });
       }
+    }
+    if (rateLimitedBatch.length > 0) {
+      noteRelayAccountsRateLimited(rateLimitedBatch);
     }
     setCardStatusMap(previous => {
       const next = {...previous};
@@ -1634,14 +1644,16 @@ export function IdentityPanel({
         stateRef.current = next;
         setState(next);
       }
+      hasResolvedInitialReadRef.current = true;
       setReadReady(true);
       void syncNativeSmartRelayConfigIfLive();
       notifyHudIfTelemetryChanged(next, false);
       if (invalidateResidue) setResidueRevision(value => value + 1);
       setError('');
-      if (review === 'empty') {
-        const resolved = next.current.display_name || next.records.find(row => row.id === next.active)?.name || next.current.email?.split('@')[0] || t('当前身份');
-        setName(old => (old === t('当前身份') ? resolved.slice(0, 64) : old));
+      if (reviewRef.current === 'empty') {
+        const fallbackLabel = tRef.current('当前身份');
+        const resolved = next.current.display_name || next.records.find(row => row.id === next.active)?.name || next.current.email?.split('@')[0] || fallbackLabel;
+        setName(old => (old === fallbackLabel ? resolved.slice(0, 64) : old));
       }
       return true;
     } catch (e) {
@@ -1904,7 +1916,10 @@ export function IdentityPanel({
       await stop();
       const resolvedPrevId = resolveRelayAccountId('current');
       const previousActiveId = resolvedPrevId === 'current' ? null : resolvedPrevId;
-      const previousReset5hSec = stateRef.current?.current?.quota_5h_reset_at ?? null;
+      const preSwitchSnap = stateRef.current;
+      const preSwitchCurrent = preSwitchSnap?.current;
+      const preSwitchBanned = preSwitchSnap?.banned_accounts ?? {};
+      const previousReset5hSec = preSwitchCurrent?.quota_5h_reset_at ?? null;
       let next = warmingPromotion ? await invoke<IdentityState>('identities_warming_promote', {
         id: warmingPromotion.id, currentName: name.trim(), policy, onProgress,
       }) : await invoke<IdentityState>('identities_switch', {
@@ -1921,10 +1936,42 @@ export function IdentityPanel({
       if (typeof target === 'object') {
         const nowSecAfterSwitch = Math.floor(Date.now() / 1000);
         const latestRelayConfig = getSmartRelayConfig();
+        const freshRelayInputs: RelayAccountInput[] = [
+          ...(preSwitchCurrent?.present
+            ? [{
+                id: preSwitchSnap?.active || 'current',
+                name: preSwitchCurrent.display_name || preSwitchCurrent.email?.split('@')[0] || '',
+                email: preSwitchCurrent.email,
+                plan: preSwitchCurrent.plan,
+                auth_status: preSwitchCurrent.auth_status,
+                subscription_expires_at: preSwitchCurrent.subscription_expires_at,
+                isCurrent: true,
+                listIndex: 0,
+                summary: preSwitchCurrent,
+              }]
+            : []),
+          ...(preSwitchSnap?.records ?? [])
+            .filter(rec => !preSwitchCurrent?.present || rec.id !== preSwitchSnap?.active)
+            .map((rec, idx) => {
+              const sum = preSwitchSnap?.summaries?.[rec.id];
+              return {
+                id: rec.id,
+                name: rec.name,
+                email: sum?.email,
+                plan: sum?.plan,
+                auth_status: sum?.auth_status,
+                subscription_expires_at: sum?.subscription_expires_at,
+                isCurrent: false,
+                listIndex: idx + 1,
+                summary: sum,
+              };
+            }),
+        ];
+        const freshRelayEval = evaluateSmartRelay(freshRelayInputs, latestRelayConfig, nowSecAfterSwitch, preSwitchBanned);
         const preserveOutgoing = shouldPreserveOutgoingOnManualSwitch(
-          relayEval.currentCandidate,
+          freshRelayEval.currentCandidate,
           target.id,
-          relayEval,
+          freshRelayEval,
           latestRelayConfig,
           nowSecAfterSwitch,
           previousActiveId,

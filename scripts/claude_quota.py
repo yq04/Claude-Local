@@ -197,15 +197,42 @@ QUOTA_WINDOWS = (("5h", "five_hour"), ("7d", "seven_day"))
 QUOTA_CORE_TIMEOUT_SEC = 2.0
 QUOTA_CORE_MAX_BYTES = 1024 * 1024
 QUOTA_CORE_MAX_ITEMS = 256
+# quota_cache.json entry schema: v6 adds the .baga size/mtime_ns stamp.
+QUOTA_CACHE_VERSION = 6
 
 
 class QuotaCoreError(RuntimeError):
     """The bundled native quota core failed or returned an invalid response."""
 
 
+def _is_plain_regular_file(path: Path) -> bool:
+    """True only for an existing regular file that is neither a symlink nor a reparse point."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    return not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
 def _quota_core_executable() -> Path:
-    """Return the only supported installed layout for the native core."""
-    return Path(__file__).resolve().parent.parent / "claude-local.exe"
+    """Return the native core: sibling layout first, then the installed app for deployed scripts.
+
+    The %LOCALAPPDATA% probe is limited to the deployed ``~/.local/bin`` layout so repository
+    test runs never invoke an executable installed on the host machine.
+    """
+    here = Path(__file__).resolve().parent
+    sibling = here.parent / "claude-local.exe"
+    if sibling.is_file():
+        return sibling
+    if here.name.lower() == "bin" and here.parent.name.lower() == ".local":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            installed = Path(local_app) / "Programs" / "Claude-Local" / "claude-local.exe"
+            if _is_plain_regular_file(installed):
+                return installed
+    return sibling
 
 
 def quota_backend() -> str:
@@ -1233,17 +1260,58 @@ def apply_ledger_fallback_to_account(info: dict, ledger_accounts: dict, saved_at
         info["avail_badge"] = "⚪ 额度未知"
 
 
-def load_ledger(app_dir: str) -> dict:
+class LedgerUnavailable(OSError):
+    """An existing quota store cannot be used as a write base (corrupt or unreadable)."""
+
+
+def quarantine_corrupt_file(path: str | os.PathLike) -> str:
+    """Atomically move a corrupt store aside as ``<name>.corrupt.<UTC>``; caller holds the writer lock."""
+    base = f"{os.fspath(path)}.corrupt.{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
+    target = base
+    suffix = 0
+    while os.path.lexists(target):
+        suffix += 1
+        target = f"{base}-{suffix}"
+    os.replace(os.fspath(path), target)
+    return target
+
+
+def _parse_ledger_bytes(raw: bytes) -> dict | None:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+        return data
+    return None
+
+
+def load_ledger(app_dir: str, *, for_write: bool = False) -> dict:
+    """Read quota_ledger.json.
+
+    Display paths (default) treat any unreadable/corrupt ledger as empty and never write.
+    The writer path (``for_write=True``, writer lock held) only starts empty when the file
+    is absent: transient OSErrors propagate, and a corrupt ledger is quarantined to
+    ``quota_ledger.json.corrupt.<UTC>`` before refusing this write with LedgerUnavailable.
+    """
     ledger_path = os.path.join(app_dir, "quota_ledger.json")
-    if os.path.isfile(ledger_path):
+    if not for_write:
         try:
-            with open(ledger_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
-                return data
-        except Exception:
-            pass
-    return {"accounts": {}}
+            with open(ledger_path, "rb") as f:
+                data = _parse_ledger_bytes(f.read())
+        except OSError:
+            data = None
+        return data if data is not None else {"accounts": {}}
+    try:
+        with open(ledger_path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {"accounts": {}}
+    data = _parse_ledger_bytes(raw)
+    if data is None:
+        quarantine_corrupt_file(ledger_path)
+        raise LedgerUnavailable("quota ledger is corrupt; quarantined and write refused")
+    return data
 
 
 @contextmanager
@@ -1282,16 +1350,18 @@ def ledger_writer_lock(app_dir: str):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def save_ledger_and_sync_sqlite(app_dir: str, vault_dir: str, accounts_out: list[dict], now_utc: datetime) -> None:
+def save_ledger_and_sync_sqlite(app_dir: str, vault_dir: str, accounts_out: list[dict], now_utc: datetime) -> bool:
+    """Locked ledger + summary write; False means this write was abandoned (fail-closed)."""
     # A missing local directory is the migration/staging window: never recreate it
     # or fall back to the official application's data root.
     if not os.path.isdir(app_dir):
-        return
+        return False
     try:
         with ledger_writer_lock(app_dir):
             _save_ledger_and_sync_sqlite(app_dir, vault_dir, accounts_out, now_utc)
-    except (OSError, TimeoutError, QuotaCoreError):
-        return
+    except (OSError, TimeoutError, QuotaCoreError, sqlite3.Error):
+        return False
+    return True
 
 
 def anchor_fetched_at_ms(anchor) -> int:
@@ -1301,7 +1371,7 @@ def anchor_fetched_at_ms(anchor) -> int:
 
 def _save_ledger_and_sync_sqlite(app_dir: str, vault_dir: str, accounts_out: list[dict], now_utc: datetime) -> None:
     now_sec = int(now_utc.timestamp())
-    ledger = load_ledger(app_dir)
+    ledger = load_ledger(app_dir, for_write=True)
     accs = ledger.setdefault("accounts", {})
     accepted_accounts = []
     for item in accounts_out:
@@ -1498,112 +1568,147 @@ def _save_ledger_and_sync_sqlite(app_dir: str, vault_dir: str, accounts_out: lis
     db_path = os.path.join(vault_dir, "identities.sqlite")
     if not os.path.isfile(db_path):
         return
+    # mode=rw never creates a database; BEGIN IMMEDIATE takes the write lock up front so the
+    # read-merge-write of summaries cannot interleave with the Rust writer. sqlite3.Error
+    # propagates: save_ledger_and_sync_sqlite() abandons the write, online callers map it
+    # to `unavailable`.
+    conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=rw", uri=True,
+                           timeout=5.0, isolation_level=None)
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
-        cur = conn.cursor()
-        # Prune orphan rows not matching any non-empty identity record
-        cur.execute("DELETE FROM identity_summaries WHERE id NOT IN (SELECT id FROM identities WHERE empty = 0)")
-        rows = cur.execute("SELECT id, name FROM identities WHERE empty = 0").fetchall()
-        existing_sums = {}
-        for sid, sjson in cur.execute("SELECT id, summary FROM identity_summaries").fetchall():
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _sync_identity_summaries(conn, accepted_accounts)
+            conn.execute("COMMIT")
+        except BaseException:
             try:
-                existing_sums[sid] = json.loads(sjson)
-            except Exception:
-                existing_sums[sid] = {}
-
-        by_email = {
-            (a.get("email") or "").lower(): a
-            for a in accepted_accounts
-            if a.get("role") in ("current", "saved") and a.get("email")
-        }
-        by_identity = {a.get("quota_identity"): a for a in accepted_accounts if a.get("quota_identity")}
-        for ident_id, ident_name in rows:
-            prev = existing_sums.get(ident_id) or {}
-            email_lower = (prev.get("email") or "").lower()
-            matched = by_identity.get(prev.get("quota_identity")) or by_email.get(email_lower)
-            if not matched:
-                for a in accepted_accounts:
-                    if a.get("id") == ident_id:
-                        matched = a
-                        break
-            if not matched:
-                continue
-            if prev.get("quota_identity") and matched.get("quota_identity") != prev["quota_identity"]:
-                continue
-            resolved_plan = matched.get("plan") or prev.get("plan") or "Pro"
-            if prev.get("plan") == "Ultra" and not matched.get("plan_tier_cleared") and resolved_plan in ("Max", "Pro / Max"):
-                resolved_plan = "Ultra"
-            raw_no_5h = bool(matched.get("quota_no_5h_limit")) if matched.get("quota_no_5h_limit") is not None else bool(prev.get("quota_no_5h_limit") and matched.get("used_5h") is None)
-            if _plan_disallows_no_5h(resolved_plan):
-                raw_no_5h = False
-            raw_rested_5h = (
-                bool(matched.get("quota_5h_rested"))
-                if matched.get("quota_5h_rested") is not None
-                else bool(
-                    prev.get("quota_5h_rested") is True
-                    and not raw_no_5h
-                    and matched.get("used_5h") is None
-                    and matched.get("quota_5h_source") in (None, "unknown")
-                    and matched.get("used_7d") is not None
-                    and matched.get("quota_7d_source") not in (None, "unknown")
-                )
-            )
-            new_sum = {
-                "display_name": matched.get("display") or prev.get("display_name"),
-                "email": matched.get("email") or prev.get("email"),
-                "organization": matched.get("organization") or prev.get("organization"),
-                "plan": resolved_plan,
-                "auth_status": matched.get("auth_status") or prev.get("auth_status"),
-                "quota_5h_used": matched.get("used_5h"),
-                "quota_5h_reset_at": matched.get("reset_5h_ts"),
-                "quota_7d_used": matched.get("used_7d"),
-                "quota_7d_reset_at": matched.get("reset_7d_ts"),
-                "quota_no_5h_limit": raw_no_5h,
-                "quota_5h_rested": True if raw_rested_5h else None,
-                "quota_7d_fable_used": matched.get("quota_7d_fable_used"),
-                "quota_7d_fable_reset_at": matched.get("quota_7d_fable_reset_at"),
-                "quota_checked": True,
-                "quota_version": CURRENT_QUOTA_VERSION,
-                "quota_identity": matched.get("quota_identity") or prev.get("quota_identity"),
-                "quota_observed_at_ms": matched.get("quota_observed_at_ms") or prev.get("quota_observed_at_ms"),
-                "quota_source": matched.get("quota_source") or "unknown",
-                "quota_5h_source": matched.get("quota_5h_source") or "unknown",
-                "quota_7d_source": matched.get("quota_7d_source") or "unknown",
-                "quota_5h_observed_at_ms": matched.get("quota_5h_observed_at_ms") or prev.get("quota_5h_observed_at_ms"),
-                "quota_7d_observed_at_ms": matched.get("quota_7d_observed_at_ms") or prev.get("quota_7d_observed_at_ms"),
-                "auth_expires_at": matched.get("auth_expires_at") or prev.get("auth_expires_at"),
-                "refresh_token_expires_at": matched.get("refresh_token_expires_at") or prev.get("refresh_token_expires_at"),
-                "auth_has_refresh": (
-                    matched.get("auth_has_refresh")
-                    if matched.get("auth_has_refresh") is not None
-                    else prev.get("auth_has_refresh")
-                ),
-            }
-            for keep_key in (
-                "proxy",
-                "subscription_expires_at",
-                "subscription_renews_at",
-                "manual_resets_remaining",
-                "manual_resets_valid_until",
-                "manual_resets_grant_ends_at",
-                "manual_resets_grants",
-                "metadata_observed_at_ms",
-                "billing_observed_at_ms",
-                "manual_resets_observed_at_ms",
-            ):
-                if prev.get(keep_key) is not None and new_sum.get(keep_key) is None:
-                    new_sum[keep_key] = prev[keep_key]
-            # Remove None values to match Rust skip_serializing_if = Option::is_none
-            clean_sum = {k: v for k, v in new_sum.items() if v is not None}
-            cur.execute(
-                "INSERT INTO identity_summaries(id, summary) VALUES(?1, ?2) "
-                "ON CONFLICT(id) DO UPDATE SET summary = excluded.summary",
-                (ident_id, json.dumps(clean_sum, ensure_ascii=False)),
-            )
-        conn.commit()
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
         conn.close()
-    except Exception:
-        pass
+
+
+# Rust-owned WebMetadata keys that a None from Python must never clear.
+_SUMMARY_KEEP_KEYS = (
+    "proxy",
+    "subscription_expires_at",
+    "subscription_renews_at",
+    "manual_resets_remaining",
+    "manual_resets_valid_until",
+    "manual_resets_grant_ends_at",
+    "manual_resets_grants",
+    "metadata_observed_at_ms",
+    "billing_observed_at_ms",
+    "manual_resets_observed_at_ms",
+)
+
+
+def _merge_identity_summary(prev: dict, new_sum: dict) -> dict:
+    """Start from every previous key, then overlay Python-owned values.
+
+    Python keys whose new value is None are cleared (unless listed in _SUMMARY_KEEP_KEYS);
+    keys Python does not own (e.g. Rust WebMetadata subscription_*_ymd, kyc_*) survive.
+    """
+    merged = dict(prev)
+    for key, value in new_sum.items():
+        if value is None:
+            if key in _SUMMARY_KEEP_KEYS and prev.get(key) is not None:
+                continue
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    # Remove None values to match Rust skip_serializing_if = Option::is_none
+    return {k: v for k, v in merged.items() if v is not None}
+
+
+def _sync_identity_summaries(conn: sqlite3.Connection, accepted_accounts: list[dict]) -> None:
+    cur = conn.cursor()
+    # Prune orphan rows not matching any non-empty identity record
+    cur.execute("DELETE FROM identity_summaries WHERE id NOT IN (SELECT id FROM identities WHERE empty = 0)")
+    rows = cur.execute("SELECT id, name FROM identities WHERE empty = 0").fetchall()
+    existing_sums = {}
+    for sid, sjson in cur.execute("SELECT id, summary FROM identity_summaries").fetchall():
+        try:
+            parsed_sum = json.loads(sjson)
+        except (TypeError, ValueError):
+            parsed_sum = None
+        existing_sums[sid] = parsed_sum if isinstance(parsed_sum, dict) else {}
+
+    by_email = {
+        (a.get("email") or "").lower(): a
+        for a in accepted_accounts
+        if a.get("role") in ("current", "saved") and a.get("email")
+    }
+    by_identity = {a.get("quota_identity"): a for a in accepted_accounts if a.get("quota_identity")}
+    for ident_id, ident_name in rows:
+        prev = existing_sums.get(ident_id) or {}
+        email_lower = (prev.get("email") or "").lower()
+        matched = by_identity.get(prev.get("quota_identity")) or by_email.get(email_lower)
+        if not matched:
+            for a in accepted_accounts:
+                if a.get("id") == ident_id:
+                    matched = a
+                    break
+        if not matched:
+            continue
+        if prev.get("quota_identity") and matched.get("quota_identity") != prev["quota_identity"]:
+            continue
+        resolved_plan = matched.get("plan") or prev.get("plan") or "Pro"
+        if prev.get("plan") == "Ultra" and not matched.get("plan_tier_cleared") and resolved_plan in ("Max", "Pro / Max"):
+            resolved_plan = "Ultra"
+        raw_no_5h = bool(matched.get("quota_no_5h_limit")) if matched.get("quota_no_5h_limit") is not None else bool(prev.get("quota_no_5h_limit") and matched.get("used_5h") is None)
+        if _plan_disallows_no_5h(resolved_plan):
+            raw_no_5h = False
+        raw_rested_5h = (
+            bool(matched.get("quota_5h_rested"))
+            if matched.get("quota_5h_rested") is not None
+            else bool(
+                prev.get("quota_5h_rested") is True
+                and not raw_no_5h
+                and matched.get("used_5h") is None
+                and matched.get("quota_5h_source") in (None, "unknown")
+                and matched.get("used_7d") is not None
+                and matched.get("quota_7d_source") not in (None, "unknown")
+            )
+        )
+        new_sum = {
+            "display_name": matched.get("display") or prev.get("display_name"),
+            "email": matched.get("email") or prev.get("email"),
+            "organization": matched.get("organization") or prev.get("organization"),
+            "plan": resolved_plan,
+            "auth_status": matched.get("auth_status") or prev.get("auth_status"),
+            "quota_5h_used": matched.get("used_5h"),
+            "quota_5h_reset_at": matched.get("reset_5h_ts"),
+            "quota_7d_used": matched.get("used_7d"),
+            "quota_7d_reset_at": matched.get("reset_7d_ts"),
+            "quota_no_5h_limit": raw_no_5h,
+            "quota_5h_rested": True if raw_rested_5h else None,
+            "quota_7d_fable_used": matched.get("quota_7d_fable_used"),
+            "quota_7d_fable_reset_at": matched.get("quota_7d_fable_reset_at"),
+            "quota_checked": True,
+            "quota_version": CURRENT_QUOTA_VERSION,
+            "quota_identity": matched.get("quota_identity") or prev.get("quota_identity"),
+            "quota_observed_at_ms": matched.get("quota_observed_at_ms") or prev.get("quota_observed_at_ms"),
+            "quota_source": matched.get("quota_source") or "unknown",
+            "quota_5h_source": matched.get("quota_5h_source") or "unknown",
+            "quota_7d_source": matched.get("quota_7d_source") or "unknown",
+            "quota_5h_observed_at_ms": matched.get("quota_5h_observed_at_ms") or prev.get("quota_5h_observed_at_ms"),
+            "quota_7d_observed_at_ms": matched.get("quota_7d_observed_at_ms") or prev.get("quota_7d_observed_at_ms"),
+            "auth_expires_at": matched.get("auth_expires_at") or prev.get("auth_expires_at"),
+            "refresh_token_expires_at": matched.get("refresh_token_expires_at") or prev.get("refresh_token_expires_at"),
+            "auth_has_refresh": (
+                matched.get("auth_has_refresh")
+                if matched.get("auth_has_refresh") is not None
+                else prev.get("auth_has_refresh")
+            ),
+        }
+        clean_sum = _merge_identity_summary(prev, new_sum)
+        cur.execute(
+            "INSERT INTO identity_summaries(id, summary) VALUES(?1, ?2) "
+            "ON CONFLICT(id) DO UPDATE SET summary = excluded.summary",
+            (ident_id, json.dumps(clean_sum, ensure_ascii=False)),
+        )
 
 
 _SLOT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -1702,7 +1807,7 @@ _MANUAL_EXPIRY_EOD_GRACE_SEC = 20 * 3600 - 1
 _MAX_MANUAL_RESETS = 100
 _MAX_U32 = 0xFFFFFFFF
 _MAX_VALID_EPOCH_SEC = 253402300799
-_MAX_WEB_META_BYTES = 1024 * 1024
+_MAX_WEB_META_BYTES = 2 * 1024 * 1024
 _MAX_MANUAL_SUB_BYTES = 256 * 1024
 _CANONICAL_MANUAL_PLANS = {
     p.lower(): p
@@ -2114,46 +2219,83 @@ def _read_saved_identity_records(
     return records_by_id
 
 
-def _read_active_identity_guard(vault_dir: str) -> tuple[str | None, str | None]:
-    """Read-only lookup of state.active and its stored identity_summaries quota_identity."""
+def _is_missing_table_error(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and str(exc).lower().startswith("no such table")
+
+
+def _read_identity_guard_state(vault_dir: str, record_id: str | None = None) -> tuple[str, str | None, str | None]:
+    """Read-only identity guard: (status, record_id, stored quota_identity).
+
+    status is "missing" (no identities.sqlite), "ok", or "error" (database present but
+    unreadable, locked past the timeout, or not a regular file). With record_id=None the
+    record is state.active; otherwise the given managed slot id.
+    """
     db_path = os.path.join(vault_dir, "identities.sqlite")
-    if not os.path.isfile(db_path):
-        return None, None
+    try:
+        db_info = os.stat(db_path)
+    except FileNotFoundError:
+        return "missing", None, None
+    except OSError:
+        return "error", None, None
+    if not stat.S_ISREG(db_info.st_mode):
+        return "error", None, None
     conn = None
     try:
         conn = _connect_sqlite_readonly(db_path, timeout=2.0)
-        row = conn.execute("SELECT value FROM state WHERE key = 'active'").fetchone()
-        if not row or not row[0]:
-            return None, None
-        active_id = str(row[0]).strip()
-        if not _SLOT_ID_RE.fullmatch(active_id):
-            return None, None
-        sum_row = conn.execute(
-            "SELECT summary FROM identity_summaries WHERE id = ?", (active_id,)
-        ).fetchone()
+        if record_id is None:
+            try:
+                row = conn.execute("SELECT value FROM state WHERE key = 'active'").fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return "ok", None, None
+                raise
+            if not row or not row[0]:
+                return "ok", None, None
+            target = str(row[0]).strip()
+            if not _SLOT_ID_RE.fullmatch(target):
+                return "ok", None, None
+        else:
+            target = record_id
+        try:
+            sum_row = conn.execute(
+                "SELECT summary FROM identity_summaries WHERE id = ?", (target,)
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if _is_missing_table_error(exc):
+                return "ok", target, None
+            raise
         if not sum_row or not sum_row[0]:
-            return active_id, None
-        sobj = json.loads(sum_row[0])
+            return "ok", target, None
+        try:
+            sobj = json.loads(sum_row[0])
+        except (TypeError, ValueError):
+            return "ok", target, None
         if not isinstance(sobj, dict):
-            return active_id, None
+            return "ok", target, None
         stored_qi = str(sobj.get("quota_identity") or "").strip() or None
-        return active_id, stored_qi
-    except Exception:
-        return None, None
+        return "ok", target, stored_qi
+    except (sqlite3.Error, OSError, ValueError):
+        return "error", None, None
     finally:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
 
 
+def _read_active_identity_guard(vault_dir: str) -> tuple[str | None, str | None]:
+    """Read-only lookup of state.active and its stored identity_summaries quota_identity."""
+    status, active_id, stored_qi = _read_identity_guard_state(vault_dir)
+    if status != "ok":
+        return None, None
+    return active_id, stored_qi
+
+
 def _connect_sqlite_readonly(db_path: str, timeout: float = 5.0) -> sqlite3.Connection:
-    try:
-        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-        return sqlite3.connect(uri, uri=True, timeout=timeout)
-    except Exception:
-        return sqlite3.connect(db_path, timeout=timeout)
+    """Open strictly read-only (never creates or writes a database); failures propagate."""
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
 
 
 def _load_smart_relay_filter(app_dir: str, now_sec: int) -> dict:
@@ -2315,6 +2457,75 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+# 2 seconds in FILETIME 100ns units.
+_RELAY_FILETIME_TOLERANCE = 20_000_000
+_KERNEL32 = None
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def _kernel32():
+    """Private kernel32 binding with complete 64-bit-safe prototypes (HANDLE = c_void_p)."""
+    global _KERNEL32
+    if _KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(_FILETIME)] * 4
+        k32.GetProcessTimes.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        _KERNEL32 = k32
+    return _KERNEL32
+
+
+def _process_creation_filetime(pid: int) -> int | None:
+    """Real process creation time as a UTC FILETIME (100ns since 1601), or None when unavailable."""
+    if sys.platform != "win32" or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+        return None
+    try:
+        k32 = _kernel32()
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            return None
+        try:
+            created, exited, kernel_t, user_t = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel_t), ctypes.byref(user_t)):
+                return None
+            value = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+            return value if value > 0 else None
+        finally:
+            k32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+_RELAY_FILETIME_ABSENT = object()
+
+
+def _relay_pid_start_matches(pid: int, recorded) -> bool:
+    """Fail-closed PID-reuse check for relay-live records.
+
+    Absent/null FILETIME keeps the legacy PID-only match; a positive int must agree with the
+    live process creation time within 2s; any other value never matches. Non-Windows skips.
+    """
+    if recorded is _RELAY_FILETIME_ABSENT or recorded is None:
+        return True
+    if sys.platform != "win32":
+        return True
+    if isinstance(recorded, bool) or not isinstance(recorded, int) or recorded <= 0:
+        return False
+    actual = _process_creation_filetime(pid)
+    return actual is not None and abs(actual - recorded) <= _RELAY_FILETIME_TOLERANCE
+
+
 def _resolve_relay_live_context(
     app_dir: Path | str,
     now_sec: int,
@@ -2333,10 +2544,14 @@ def _resolve_relay_live_context(
                 if _is_symlink_or_reparse(entry):
                     continue
                 try:
-                    st = os.lstat(entry)
-                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+                    with open(entry, "rb") as fh:
+                        st = os.fstat(fh.fileno())
+                        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+                            continue
+                        raw_bytes = fh.read(4097)
+                    if not raw_bytes or len(raw_bytes) > 4096:
                         continue
-                    data = json.loads(entry.read_text(encoding="utf-8"))
+                    data = json.loads(raw_bytes.decode("utf-8-sig"))
                 except Exception:
                     continue
                 if not isinstance(data, dict) or data.get("schema") != 1:
@@ -2353,6 +2568,12 @@ def _resolve_relay_live_context(
                 child_pid = int(raw_cpid) if isinstance(raw_cpid, int) and not isinstance(raw_cpid, bool) and raw_cpid > 0 else None
                 matched_child = child_pid is not None and child_pid in ancestors
                 matched_relay = relay_pid is not None and relay_pid in ancestors
+                if matched_child and not _relay_pid_start_matches(
+                        child_pid, data.get("child_start_filetime", _RELAY_FILETIME_ABSENT)):
+                    matched_child = False
+                if matched_relay and not _relay_pid_start_matches(
+                        relay_pid, data.get("relay_start_filetime", _RELAY_FILETIME_ABSENT)):
+                    matched_relay = False
                 if not (matched_child or matched_relay):
                     continue
                 raw_thresh = data.get("threshold_pct")
@@ -2582,15 +2803,24 @@ def handle_statusline() -> None:
     source7, observed7 = status_window_provenance("7d", "seven_day", used7, r7_int)
     resolved_status_plan = None
 
+    # Scenario G (fail-closed): never attribute live headers to a record whose stored
+    # quota_identity disagrees with the on-disk account, and never write when the
+    # identity database exists but cannot be read (locked/unreadable).
     skip_persist_for_mismatch = False
     disk_qi = account_info.get("quota_identity")
-    if not is_managed_slot:
-        active_guard_id, active_guard_qi = _read_active_identity_guard(vault_dir)
-        if (
+    if is_managed_slot:
+        if slot_id:
+            guard_status, _, slot_guard_qi = _read_identity_guard_state(vault_dir, slot_id)
+            if guard_status == "error" or (slot_guard_qi and slot_guard_qi != disk_qi):
+                skip_persist_for_mismatch = True
+    else:
+        guard_status, active_guard_id, active_guard_qi = _read_identity_guard_state(vault_dir)
+        if guard_status == "error":
+            skip_persist_for_mismatch = True
+        elif (
             active_guard_id
             and _SLOT_ID_RE.fullmatch(active_guard_id)
             and active_guard_qi
-            and disk_qi
             and active_guard_qi != disk_qi
         ):
             skip_persist_for_mismatch = True
@@ -3154,16 +3384,21 @@ def select_best_relay_candidate(valid_accounts: list[dict], now_sec: int, hyster
 
 def is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
             return False
-        exit_code = ctypes.c_ulong()
-        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-        kernel32.CloseHandle(handle)
-        return bool(ok and exit_code.value == 259)
+        try:
+            kernel32 = _kernel32()
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_uint32()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            finally:
+                kernel32.CloseHandle(handle)
+            return bool(ok and exit_code.value == _STILL_ACTIVE)
+        except (OSError, AttributeError, ValueError):
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -3234,6 +3469,7 @@ def main():
     live_active_since_dt = None
     saved_rows = None
     summary_emails = {}
+    summary_qids = {}
     if os.path.isfile(db_path):
         try:
             conn_ro = _connect_sqlite_readonly(db_path, timeout=5.0)
@@ -3252,6 +3488,8 @@ def main():
                         sobj = json.loads(sjson)
                         if isinstance(sobj, dict) and sobj.get("email"):
                             summary_emails[sid] = str(sobj["email"]).lower()
+                            if sobj.get("quota_identity"):
+                                summary_qids[sid] = str(sobj["quota_identity"])
                 except Exception:
                     pass
             finally:
@@ -3296,14 +3534,23 @@ def main():
                     quota_cache = json.load(cf)
             except Exception:
                 quota_cache = {}
+            if not isinstance(quota_cache, dict):
+                quota_cache = {}
         cache_dirty = False
+        live_qi = quota_identity(live_cj.get("oauthAccount") or {}) if live_email else None
 
         for ident_id, name, archive, saved_at in rows:
-            if live_email and summary_emails.get(ident_id) == live_email:
+            # Same e-mail in a different organization is a different quota account.
+            if (live_email and summary_emails.get(ident_id) == live_email
+                    and live_qi and summary_qids.get(ident_id) == live_qi):
                 continue
             try:
-                cached_entry = quota_cache.get(archive)
-                if isinstance(cached_entry, dict) and cached_entry.get("v") == 5:
+                archive_stat = os.stat(os.path.join(vault, archive))
+                archive_stamp = {"size": int(archive_stat.st_size), "mtime_ns": int(archive_stat.st_mtime_ns)}
+                cached_entry = quota_cache.get(archive) if isinstance(quota_cache, dict) else None
+                if (isinstance(cached_entry, dict) and cached_entry.get("v") == QUOTA_CACHE_VERSION
+                        and cached_entry.get("size") == archive_stamp["size"]
+                        and cached_entry.get("mtime_ns") == archive_stamp["mtime_ns"]):
                     baga_cj = cached_entry["cj"]
                     baga_cred = cached_entry["cred"]
                     baga_slices = [
@@ -3340,7 +3587,8 @@ def main():
                         }
                     }
                     quota_cache[archive] = {
-                        "v": 5,
+                        "v": QUOTA_CACHE_VERSION,
+                        **archive_stamp,
                         "cj": baga_cj,
                         "cred": baga_cred,
                         "slices": [[dt.timestamp(), round(c, 6)] for dt, c in baga_slices],
@@ -3371,15 +3619,17 @@ def main():
             try:
                 active_archives = {r[2] for r in rows}
                 quota_cache = {k: v for k, v in quota_cache.items() if k in active_archives}
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=vault, prefix=".quota-cache-", suffix=".tmp", delete=False
-                ) as cf:
-                    tmp_cache_path = cf.name
-                    json.dump(quota_cache, cf, ensure_ascii=False)
-                    cf.flush()
-                    os.fsync(cf.fileno())
-                os.replace(tmp_cache_path, cache_path)
-                tmp_cache_path = None
+                # Same-directory temp + os.replace under the shared writer lock.
+                with ledger_writer_lock(app_dir):
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", dir=app_dir, prefix=".quota-cache-", suffix=".tmp", delete=False
+                    ) as cf:
+                        tmp_cache_path = cf.name
+                        json.dump(quota_cache, cf, ensure_ascii=False)
+                        cf.flush()
+                        os.fsync(cf.fileno())
+                    os.replace(tmp_cache_path, cache_path)
+                    tmp_cache_path = None
             except Exception:
                 pass
             finally:

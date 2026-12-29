@@ -103,6 +103,8 @@ pub struct Current {
     pub quota_7d_fable_reset_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
 }
 pub const CURRENT_QUOTA_VERSION: u8 = 7;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -370,15 +372,15 @@ fn extract_refresh_token_expires_at(value: &Value) -> Option<i64> {
         .filter(|&v| v > 0)
         .map(normalize_epoch_sec)
 }
-fn extract_credentials_meta(
-    value: &Value,
-) -> (
+type CredentialsMeta = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<i64>,
     Option<bool>,
-) {
+);
+
+fn extract_credentials_meta(value: &Value) -> CredentialsMeta {
     let oauth = value.get("claudeAiOauth").unwrap_or(value);
     let sub = oauth.get("subscriptionType").and_then(Value::as_str);
     let tier = oauth.get("rateLimitTier").and_then(Value::as_str);
@@ -431,7 +433,7 @@ fn extract_settings_meta(value: &Value) -> (Option<String>, bool) {
     ] {
         let candidate = value
             .pointer(&format!("/env/{key}"))
-            .or_else(|| value.get(&format!("env.{key}")))
+            .or_else(|| value.get(format!("env.{key}")))
             .and_then(Value::as_str)
             .and_then(sanitize_proxy);
         if candidate.is_some() {
@@ -448,7 +450,7 @@ fn extract_settings_meta(value: &Value) -> (Option<String>, bool) {
     .any(|k| {
         value
             .pointer(&format!("/env/{k}"))
-            .or_else(|| value.get(&format!("env.{k}")))
+            .or_else(|| value.get(format!("env.{k}")))
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
     }) || value
@@ -494,6 +496,7 @@ fn current_from_config(config: Config) -> Current {
             quota_7d_fable_used: None,
             quota_7d_fable_reset_at: None,
             subscription_expires_at: None,
+            banned: false,
         },
         None => Current {
             present: config.api_key.is_some(),

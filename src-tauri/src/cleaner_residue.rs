@@ -137,10 +137,10 @@ pub async fn claude_residue_scan(
     app: tauri::AppHandle,
     on_progress: Channel<Progress>,
 ) -> Result<Scan, String> {
-    let state = app.state::<Cleaner>();
-    state.enter()?;
+    let write_guard = Cleaner::acquire_write_app(&app)?;
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         let state = worker.state::<Cleaner>();
         *state.residue_plan.lock().unwrap() = None;
@@ -170,9 +170,7 @@ pub async fn claude_residue_scan(
     })
     .await
     .map_err(|_| "文件残留扫描被中断，请重试。".to_string())
-    .and_then(|result| result);
-    state.leave();
-    result
+    .and_then(|result| result)
 }
 
 #[tauri::command]
@@ -181,10 +179,11 @@ pub async fn claude_residue_clean(
     ids: Vec<String>,
     on_progress: Channel<Progress>,
 ) -> Result<CleanResult, String> {
-    let state = app.state::<Cleaner>();
-    state.enter()?;
+    let write_guard = Cleaner::acquire_write_app(&app)?;
+    app.state::<Cleaner>().begin_identity_change();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
         let state = worker.state::<Cleaner>();
         let result = (|| {
@@ -195,11 +194,12 @@ pub async fn claude_residue_clean(
                 .unwrap()
                 .take()
                 .ok_or("请先扫描当前 Claude 文件残留。")?;
-            let vault = worker
+            let app_dir = worker
                 .path()
                 .app_data_dir()
-                .map_err(|_| "身份保险库无法定位。")?
-                .join("identity-vault");
+                .map_err(|_| "身份保险库无法定位。")?;
+            let _orch_lock = crate::identities::orchestrator::acquire_orchestrate_lock(&app_dir)?;
+            let vault = app_dir.join("identity-vault");
             clean(&home()?, &vault, &plan, &ids, &state, running, &reporter)
         })();
         if let Err(error) = &result {
@@ -209,9 +209,7 @@ pub async fn claude_residue_clean(
     })
     .await
     .map_err(|_| "文件清理中断，请重新扫描检查剩余项目。".to_string())
-    .and_then(|result| result);
-    state.leave();
-    result
+    .and_then(|result| result)
 }
 
 #[cfg(test)]

@@ -267,9 +267,14 @@ function buildDoubleHopMergeLines(groups: readonly string[]): string[] {
     used.add(name);
     return name;
   };
-  const transit = unusedName('Claude-Transit-Fallback');
-  const exits = groups.map((_, index) => unusedName(`Claude-Residential-${index + 1}`));
-  const transitNodes = [unusedName('REPLACE-Transit-Primary'), unusedName('REPLACE-Transit-Backup')];
+  const transitPrimary = unusedName('REPLACE-Transit-Primary');
+  const transitBackup = unusedName('REPLACE-Transit-Backup');
+  // End-to-end dual-hop fallback: probe health across the full transit -> residential chain
+  // rather than putting `type: fallback` solely on the first hop.
+  const chains = groups.map((_, index) => ({
+    primary: unusedName(`Claude-Residential-${index + 1}-Primary`),
+    backup: unusedName(`Claude-Residential-${index + 1}-Backup`),
+  }));
   return [
     '# Replace each .example.invalid endpoint and both transit node names before merging.',
     'disable-keep-alive: false',
@@ -277,28 +282,31 @@ function buildDoubleHopMergeLines(groups: readonly string[]): string[] {
     'keep-alive-interval: 15',
     '',
     'proxies:',
-    ...exits.flatMap((exit, index) => [
-      `  - name: ${JSON.stringify(exit)}`,
+    ...chains.flatMap((chain, index) => [
+      `  - name: ${JSON.stringify(chain.primary)}`,
       '    type: socks5',
       `    server: residential-${index + 1}.example.invalid`,
       '    port: 1080',
       '    udp: false',
-      `    dialer-proxy: ${JSON.stringify(transit)}`,
+      `    dialer-proxy: ${JSON.stringify(transitPrimary)}`,
+      `  - name: ${JSON.stringify(chain.backup)}`,
+      '    type: socks5',
+      `    server: residential-${index + 1}.example.invalid`,
+      '    port: 1080',
+      '    udp: false',
+      `    dialer-proxy: ${JSON.stringify(transitBackup)}`,
     ]),
     '',
     'proxy-groups:',
-    `  - name: ${JSON.stringify(transit)}`,
-    '    type: fallback',
-    '    url: https://www.gstatic.com/generate_204',
-    '    interval: 300',
-    '    lazy: true',
-    '    proxies:',
-    ...transitNodes.map(name => `      - ${JSON.stringify(name)}`),
     ...groups.flatMap((group, index) => [
       `  - name: ${JSON.stringify(group)}`,
-      '    type: select',
+      '    type: fallback',
+      '    url: https://www.gstatic.com/generate_204',
+      '    interval: 300',
+      '    lazy: true',
       '    proxies:',
-      `      - ${JSON.stringify(exits[index])}`,
+      `      - ${JSON.stringify(chains[index].primary)}`,
+      `      - ${JSON.stringify(chains[index].backup)}`,
     ]),
     '',
   ];

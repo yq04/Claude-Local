@@ -146,7 +146,7 @@ function Resolve-ClaudeExe {
 function Format-WinCmdArg {
     param([string]$Arg)
     if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
-    if ($Arg -notmatch '[\s"]') { return $Arg }
+    if ($Arg -notmatch '[\s"&|<>^%!()]') { return $Arg }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('"')
     $backslashes = 0
@@ -615,9 +615,34 @@ function Inspect-SubagentFailure {
         }
     }
 
-    $combined = (@($ParsedOut.Text, $ParsedOut.ErrorText, $RawStdout, $RawStderr) | Where-Object { $_ }) -join "`n"
-    $isRateLimit = [bool]($combined -match '(?i)((?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|"apiErrorStatus"\s*:\s*529\b|rate_limit_error|rate[\s_-]?limit|billing_error|you''ve hit your limit|you have hit your limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|usage credits required|exceeded your current quota|out of extra usage|overloaded_error|\boverloaded\b)')
-    $isAuthError = [bool]($combined -match '(?i)(\b401\b|authentication_error|authentication_failed|invalid_grant|oauth token has expired|invalid api key|not logged in|please run /login)')
+    $hasStructuredError = [bool]$ParsedOut.IsError -or ([bool]$ParsedOut.ErrorText)
+    $rateLimitPattern = '(?i)((?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|"apiErrorStatus"\s*:\s*529\b|rate_limit_error|rate[\s_-]?limit|billing_error|you''ve hit your limit|you have hit your limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|usage credits required|exceeded your current quota|out of extra usage|overloaded_error|\boverloaded\b)'
+    $authErrorPattern = '(?i)(\b401\b|authentication_error|authentication_failed|invalid_grant|oauth token has expired|invalid api key|not logged in|please run /login)'
+    $signalParts = New-Object System.Collections.Generic.List[string]
+    if ($RawStderr) { [void]$signalParts.Add($RawStderr) }
+    if ($ParsedOut.ErrorText) { [void]$signalParts.Add($ParsedOut.ErrorText) }
+    if ($hasStructuredError) {
+        if ($ParsedOut.Text) { [void]$signalParts.Add($ParsedOut.Text) }
+        if ($RawStdout) { [void]$signalParts.Add($RawStdout) }
+    } elseif ($ParsedOut.Text) {
+        # On unstructured non-zero exits, inspect only short banner lines so ordinary body prose
+        # mentioning 401/rate_limit does not falsely cool down a healthy slot.
+        $trimmedSignal = $ParsedOut.Text.Trim()
+        if ($trimmedSignal.Length -le 400) {
+            [void]$signalParts.Add($trimmedSignal)
+        } else {
+            $nonEmptyLines = @($trimmedSignal -split "\r?\n" | Where-Object { $_.Trim() })
+            if ($nonEmptyLines.Count -gt 0) {
+                $tailSignal = $nonEmptyLines[$nonEmptyLines.Count - 1].Trim()
+                if ($tailSignal.Length -le 300 -and ($tailSignal -match '(?i)^\s*(?:[\u25CF\u2022\u23FA\uFFFD?]{1,4}\s*)?(?:API Error:|HTTP\s+(?:401|429|529)\b|You(?:''ve| have) hit your (?:5-hour |weekly )?limit\b|Usage limit reached\b|Session limit reached\b|Not logged in\b|Please run /login\b)')) {
+                    [void]$signalParts.Add($tailSignal)
+                }
+            }
+        }
+    }
+    $combined = ($signalParts.ToArray() -join "`n")
+    $isRateLimit = [bool]($combined -match $rateLimitPattern)
+    $isAuthError = [bool]($combined -match $authErrorPattern)
     $isTransientStream = (-not $isRateLimit) -and (-not $isAuthError) -and [bool]($combined -match $transientStreamPattern)
     $retrySec = if ($isRateLimit -or $isAuthError) { Get-MaxResetDelaySec $combined } else { 0 }
 
@@ -659,6 +684,85 @@ if ([string]::IsNullOrWhiteSpace($promptText)) {
 } catch {
     [Console]::Error.WriteLine((Format-NeutralRunnerError $_.Exception.Message))
     exit 1
+}
+
+function Test-SubagentProtectedIpToken {
+    param([string]$Token)
+    if (-not $Token) { return $false }
+    $ipMatch = [regex]::Match($Token, '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?$')
+    if (-not $ipMatch.Success) { return $false }
+    [uint64]$ipVal = 0
+    for ($g = 1; $g -le 4; $g++) {
+        $oct = [int]$ipMatch.Groups[$g].Value
+        if ($oct -gt 255) { return $false }
+        $ipVal = ($ipVal * 256) + [uint64]$oct
+    }
+    $bits = if ($ipMatch.Groups[5].Success) { [int]$ipMatch.Groups[5].Value } else { 32 }
+    if ($bits -gt 32) { return $false }
+    $blockSize = [uint64][Math]::Pow(2, 32 - $bits)
+    $tokStart = $ipVal - ($ipVal % $blockSize)
+    $tokEnd = $tokStart + $blockSize - 1
+    foreach ($range in @(
+        @('160.79.104.0', 21),
+        @('153.61.208.0', 20),
+        @('153.61.224.0', 22)
+    )) {
+        [uint64]$rangeStart = 0
+        foreach ($octText in ([string]$range[0] -split '\.')) { $rangeStart = ($rangeStart * 256) + [uint64]$octText }
+        $rangeEnd = $rangeStart + [uint64][Math]::Pow(2, 32 - [int]$range[1]) - 1
+        if (($tokStart -le $rangeEnd) -and ($tokEnd -ge $rangeStart)) { return $true }
+    }
+    return $false
+}
+
+function Merge-SubagentSafeNoProxy {
+    param([string]$BaseNoProxy, [string[]]$ExistingValues)
+    $protectedDomains = @(
+        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
+        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
+        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
+        'claudestudio.com', 'claudeacademy.com', 'chatbotclaude.com',
+        'claude-media.com', 'servd-anthropic-website.b-cdn.net',
+        'anthropic-com.ghost.io', 'anthropic.auth0.com',
+        'anthropic.com.cdn.cloudflare.net', 'claude.ai.cdn.cloudflare.net',
+        'claude.com.cdn.cloudflare.net', 'ant.dev', 'antspace.dev',
+        'anthropic.dev', 'anthropic.team', 'clau.de', 'datadoghq.com',
+        'segment.com', 'anthropic-api.com', 'a-cdn.claude.ai'
+    )
+    $tokens = New-Object System.Collections.Generic.List[string]
+    foreach ($baseTok in ($BaseNoProxy -split ',')) {
+        $bt = $baseTok.Trim()
+        if ($bt) { [void]$tokens.Add($bt) }
+    }
+    foreach ($rawVal in @($ExistingValues)) {
+        if (-not $rawVal) { continue }
+        foreach ($part in ($rawVal -split ',')) {
+            $trimmed = $part.Trim()
+            if (-not $trimmed -or $trimmed -eq '*') { continue }
+            $lower = $trimmed.ToLowerInvariant()
+            $hostPart = if ($lower.StartsWith('[')) {
+                ($lower -split '\]')[0].TrimStart('[')
+            } elseif ($lower.IndexOf(':') -ne $lower.LastIndexOf(':')) {
+                $lower
+            } else {
+                ($lower -split ':')[0]
+            }
+            $clean = $hostPart.TrimStart('*').TrimStart('.').TrimEnd('.')
+            if (-not $clean) { continue }
+            if (Test-SubagentProtectedIpToken $clean) { continue }
+            $isProtected = $false
+            foreach ($p in $protectedDomains) {
+                if ($clean -eq $p -or $clean.EndsWith('.' + $p) -or $p.EndsWith('.' + $clean)) { $isProtected = $true; break }
+            }
+            if ($isProtected) { continue }
+            $exists = $false
+            foreach ($t in $tokens) {
+                if ($t.Equals($trimmed, [System.StringComparison]::OrdinalIgnoreCase)) { $exists = $true; break }
+            }
+            if (-not $exists) { [void]$tokens.Add($trimmed) }
+        }
+    }
+    return ($tokens -join ',')
 }
 
 function Test-NotReparsePoint {
@@ -1306,7 +1410,8 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         }
 
         $normalizedSlotProxy = Normalize-HttpProxyUri $effectiveSlotProxy
-        $subagentFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+        $subagentBaseNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+        $subagentFullNoProxy = Merge-SubagentSafeNoProxy -BaseNoProxy $subagentBaseNoProxy -ExistingValues @($env:NO_PROXY, $env:no_proxy)
         $subagentTempSettingsDir = ''
         $subagentSettingsPath = ''
         $subagentTempSettingsDir = Join-Path ([IO.Path]::GetTempPath()) ('cl-subagent-' + [guid]::NewGuid().ToString('N'))
@@ -1321,6 +1426,9 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $slotEnvObj['DISABLE_TELEMETRY'] = '1'
         $slotEnvObj['DISABLE_ERROR_REPORTING'] = '1'
         $slotEnvObj['DO_NOT_TRACK'] = '1'
+        $slotEnvObj['CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'] = '1'
+        $slotEnvObj['DISABLE_FEEDBACK_COMMAND'] = '1'
+        $slotEnvObj['CLAUDE_CODE_DISABLE_CRON'] = '1'
         $slotRootObj = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
         $slotRootObj['env'] = $slotEnvObj
         $slotSettingsJson = ($slotRootObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
@@ -1399,6 +1507,10 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
             'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
             'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
             'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+            'CLAUDE_CODE_HIDE_ACCOUNT_INFO',
+            'CLAUDE_CODE_DISABLE_CRON',
+            'ENABLE_CLAUDEAI_MCP_SERVERS',
+            'DISABLE_FEEDBACK_COMMAND',
             'CLAUDE_CODE_EFFORT_LEVEL',
             'CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE',
             'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
@@ -1435,6 +1547,9 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $psi.Environment['DISABLE_TELEMETRY'] = '1'
         $psi.Environment['DISABLE_ERROR_REPORTING'] = '1'
         $psi.Environment['DO_NOT_TRACK'] = '1'
+        $psi.Environment['CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'] = '1'
+        $psi.Environment['DISABLE_FEEDBACK_COMMAND'] = '1'
+        $psi.Environment['CLAUDE_CODE_DISABLE_CRON'] = '1'
 
         $softWaitSec = if ($MaxWaitSeconds -gt 30) { $MaxWaitSeconds - 30 } else { [Math]::Max(1, $MaxWaitSeconds) }
         $slotDeadlineUtc = [DateTime]::UtcNow.AddSeconds($softWaitSec)

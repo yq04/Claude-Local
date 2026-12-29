@@ -215,6 +215,10 @@ pub struct SmartRelayConfig {
     pub no_return_until_sec: u64,
     #[serde(default = "default_relay_handoff_mode", alias = "relay_handoff_mode")]
     pub relay_handoff_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_slot_isolation: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for SmartRelayConfig {
@@ -241,6 +245,8 @@ impl Default for SmartRelayConfig {
             no_return_account_id: None,
             no_return_until_sec: 0,
             relay_handoff_mode: default_relay_handoff_mode(),
+            strict_slot_isolation: None,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -514,6 +520,8 @@ pub(crate) fn validate_config_strict(mut cfg: SmartRelayConfig) -> Result<SmartR
         clean_proxies.insert(key.to_string(), validated);
     }
     cfg.slot_proxies = clean_proxies;
+    // Strip legacy deprecated UI field so it does not leak into forward-compat `extra`.
+    cfg.extra.remove("autoSwitchWhenIdle");
     Ok(cfg)
 }
 
@@ -573,6 +581,7 @@ fn normalize_config_lenient(mut cfg: SmartRelayConfig) -> SmartRelayConfig {
         }
     }
     cfg.slot_proxies = clean_proxies;
+    cfg.extra.remove("autoSwitchWhenIdle");
     cfg
 }
 
@@ -708,6 +717,7 @@ pub(crate) fn acquire_orchestrate_lock(app_data_dir: &Path) -> Result<Orchestrat
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .share_mode(0)
             .open(&lock_path)
         {

@@ -56,6 +56,7 @@ fn clear_readonly_non_linked(path: &Path) {
     }
     if meta.permissions().readonly() {
         let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }
@@ -133,7 +134,8 @@ pub(crate) fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let temporary = path.with_file_name(format!(".rf-cleanup-{}", generation()));
+    let suffix = crate::identities::new_id().unwrap_or_else(|_| generation().to_string());
+    let temporary = path.with_file_name(format!(".rf-cleanup-{suffix}"));
     let result = (|| {
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);

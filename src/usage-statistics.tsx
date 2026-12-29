@@ -187,7 +187,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
   }, [period, account, revision, queryKey, timezone]);
 
   const totals = snapshot?.totals;
-  const accounts = (result?.value.accounts ?? snapshot?.accounts) ?? [];
+  const accounts = snapshot?.accounts ?? [];
   const days = dailySeries(snapshot?.daily ?? [], period, snapshot ? new Date(snapshot.generated_at * 1000) : new Date(), snapshot?.generated_at);
   const models = sortUsageModels(snapshot?.models ?? []);
   const dominantModel = [...(snapshot?.models ?? [])].sort((a, b) => b.totals.total_tokens - a.totals.total_tokens)[0]?.model;
@@ -305,7 +305,8 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
     const contents = makeExport();
     if (download) {
       const url = URL.createObjectURL(new Blob([contents], {type: 'text/tab-separated-values;charset=utf-8'}));
-      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'claude-local-usage.tsv'; anchor.click(); URL.revokeObjectURL(url);
+      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'claude-local-usage.tsv'; document.body.append(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setExportStatus(t('usage.exportDownloaded')); return;
     }
     try { await invoke('copy_result', {text: contents}); }

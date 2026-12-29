@@ -185,14 +185,14 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
     effectiveTimezone || `offset:${-new Date().getTimezoneOffset()}`,
   ].join('|');
 
+  // Never substitute another query's rows (especially when the new query fails or is uncached).
   const snapshot =
     result?.key === queryKey
       ? result.value
-      : (logsSnapshotCache.get(queryKey) ?? result?.value ?? null);
+      : (logsSnapshotCache.get(queryKey) ?? null);
   const busy = status.key !== queryKey || status.busy;
-  const isTransitioning =
-    snapshot !== null && busy && result?.key !== queryKey && !logsSnapshotCache.has(queryKey);
   const error = status.key === queryKey ? status.error : '';
+  const isTransitioning = snapshot !== null && busy && result?.key !== queryKey;
 
   usePageRefresh(() => {
     if (!busy) setRevision(v => v + 1);

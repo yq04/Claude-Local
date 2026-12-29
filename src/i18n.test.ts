@@ -74,7 +74,9 @@ test('原生错误、参数和原始路径可切换语言，未知消息原样�
   expect(translate(raw)).toBe('Found 12 selectable items.');
   setLocale('zh');expect(translate(raw)).toBe(raw);
   setLocale('fr');expect(translate('网络环境')).toBe('网络环境');
-  setLocale('en');expect(translate('时区已核验。{v0}',{v0:'首选语言与地区格式已保存，部分应用需重启或注销。'})).toBe('Time zone verified. Preferred language and region saved. Some apps require restarting or signing out.');
+  setLocale('en');expect(translate('时区已核验。{v0}',{v0:translate('首选语言与地区格式已保存，部分应用需重启或注销。')})).toBe('Time zone verified. Preferred language and region saved. Some apps require restarting or signing out.');
+  expect(translate('identity.count',{v0:'网络环境'})).toBe('网络环境 identity cards');
+  expect(translate('identity.count',{v0:'甲：乙'})).toBe('甲：乙 identity cards');
   setLocale('zh');
 });
 test('YAML 目录中无重复顶级键',()=>{

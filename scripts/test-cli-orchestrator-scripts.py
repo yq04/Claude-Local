@@ -2849,7 +2849,7 @@ class CliOrchestratorScriptsTests(unittest.TestCase):
         self.assertEqual(inject.count("::TrySendStandaloneEscape()"), 1)
         live = relay_text.split("function Invoke-ClaudeRelayChild", 1)[1].split("\nfunction ", 1)[0]
         self.assertNotIn("Write-Host", live)
-        self.assertEqual(live.count("Write-LiveRelayNotice -Message"), 8)
+        self.assertEqual(live.count("Write-LiveRelayNotice -Message"), 9)
         self.assertIn("[Console]::Title = $originalConsoleTitle", live)
         self.assertIn("$bgChoiceGraceUntilUtc = [DateTime]::UtcNow.AddMilliseconds(4000)", relay_text)
 
@@ -6594,6 +6594,325 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                 self.assertEqual(len(rl_vals), 1)
                 self.assertEqual(rl_vals[0]["threshold_pct"], 90)
                 self.assertGreater(rl_vals[0]["relay_pid"], 0)
+                self.assertIsInstance(rl_vals[0].get("relay_start_filetime"), int)
+                self.assertGreater(rl_vals[0]["relay_start_filetime"], 130_000_000_000_000_000)
+                self.assertIsInstance(rl_vals[0].get("child_start_filetime"), int)
+                self.assertGreater(rl_vals[0]["child_start_filetime"], 130_000_000_000_000_000)
+
+    def test_phase0_cli_scripts_hardening_regressions(self):
+        shells = [s for s in (shutil.which("pwsh"), shutil.which("powershell.exe")) if s]
+        self.assertTrue(shells, "no PowerShell executable found")
+        relay_text = RELAY_PS1.read_text(encoding="utf-8-sig")
+        subagent_text = SUBAGENT_PS1.read_text(encoding="utf-8-sig")
+
+        def extract_block(text: str, prefix: str) -> str:
+            lines = text.splitlines()
+            start = next(i for i, ln in enumerate(lines) if ln.startswith(prefix))
+            if "@(" in lines[start] and ")" not in lines[start]:
+                end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == ")")
+                return "\n".join(lines[start:end + 1])
+            return lines[start]
+
+        def extract_fn(text: str, name: str) -> str:
+            lines = text.splitlines()
+            start = next(i for i, ln in enumerate(lines) if ln.startswith(f"function {name}"))
+            end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+            return "\n".join(lines[start:end + 1])
+
+        # Static checks: 22 benign slot env keys matching slots.rs, 3 injected env vars, cooked-mode timeout.
+        repo_root = SCRIPTS_DIR.parent
+        slots_rs = (repo_root / "src-tauri" / "src" / "identities" / "orchestrator" / "slots.rs").read_text(encoding="utf-8")
+        m_slots = re.search(r"const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER:\s*&\[&str\]\s*=\s*&\[(.*?)\];", slots_rs, re.S)
+        self.assertIsNotNone(m_slots)
+        expected_benign = set(re.findall(r'"([A-Z0-9_]+)"', m_slots.group(1)))
+        self.assertEqual(len(expected_benign), 22)
+        m_sub = re.search(r"\$benignSlotClaudeEnvUpper\s*=\s*@\((.*?)\)", subagent_text, re.S)
+        self.assertIsNotNone(m_sub)
+        actual_benign = set(re.findall(r"'([A-Z0-9_]+)'", m_sub.group(1)))
+        self.assertEqual(actual_benign, expected_benign)
+        for env_key in ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "DISABLE_FEEDBACK_COMMAND", "CLAUDE_CODE_DISABLE_CRON"):
+            self.assertIn(f"$slotEnvObj['{env_key}'] = '1'", subagent_text)
+            self.assertIn(f"$psi.Environment['{env_key}'] = '1'", subagent_text)
+        self.assertIn("CLAUDE_RELAY_COOKED_TIMEOUT_SEC", relay_text)
+        self.assertIn("Auto-exit timed out in cooked mode; exit claude.exe manually to switch to", relay_text)
+
+        # Extract embedded sentinel_hook.py and sentinel_hook.ps1 directly from claude-relay.ps1.
+        py_match = re.search(r"\$pyCode\s*=\s*@'\r?\n(.*?)\r?\n'@", relay_text, re.S)
+        ps_match = re.search(r"\$psCode\s*=\s*@'\r?\n(.*?)\r?\n'@", relay_text, re.S)
+        self.assertIsNotNone(py_match, "embedded sentinel_hook.py not found")
+        self.assertIsNotNone(ps_match, "embedded sentinel_hook.ps1 not found")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. sentinel_hook.py and sentinel_hook.ps1: StopFailure prose ignored, short banner triggers,
+            #    and >1 MiB PostToolUse preserves has_bg (both explicit tail key and truncated fail-safe).
+            py_hook = root / "sentinel_hook.py"
+            ps_hook = root / "sentinel_hook.ps1"
+            py_hook.write_text(py_match.group(1) + "\n", encoding="utf-8")
+            ps_hook.write_text(ps_match.group(1) + "\n", encoding="utf-8")
+            long_prose = ("We reviewed the incident report discussing unsupported country checks and rate_limit backoff. " * 8)
+            self.assertGreater(len(long_prose), 500)
+            pad_1_1m = "x" * (1_150_000)
+
+            hook_runners = [("py", [sys.executable, str(py_hook)])]
+            for sh in shells:
+                hook_runners.append((Path(sh).stem, [sh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_hook)]))
+            for label, cmd_base in hook_runners:
+                with self.subTest(hook=label):
+                    hd = root / f"hook-{label}"
+                    hd.mkdir()
+                    trig = hd / "trigger.json"
+                    te = hd / "turn_end.json"
+                    pro = hd / "proactive.json"
+                    armed = hd / "armed.json"
+
+                    def run_hook(event: str, payload: str) -> subprocess.CompletedProcess:
+                        if label == "py":
+                            args = cmd_base + [str(trig), str(te), str(pro), str(armed), event]
+                        else:
+                            args = cmd_base + ["-TriggerPath", str(trig), "-TurnEndPath", str(te), "-ProactiveStatePath", str(pro), "-ThresholdArmedPath", str(armed), "-ExpectedEvent", event]
+                        return subprocess.run(args, input=payload.encode("utf-8"), capture_output=True, timeout=30)
+
+                    r_prose = run_hook("StopFailure", json.dumps({"hook_event_name": "StopFailure", "last_assistant_message": long_prose}))
+                    self.assertEqual(r_prose.returncode, 0, r_prose.stderr.decode("utf-8", "replace"))
+                    self.assertFalse(trig.exists(), f"{label}: StopFailure prose must not trigger")
+
+                    r_banner = run_hook("StopFailure", json.dumps({"hook_event_name": "StopFailure", "last_assistant_message": "API Error: 429 rate_limit_error"}))
+                    self.assertEqual(r_banner.returncode, 0, r_banner.stderr.decode("utf-8", "replace"))
+                    self.assertTrue(trig.exists(), f"{label}: short StopFailure banner must trigger")
+                    self.assertEqual(json.loads(trig.read_text(encoding="utf-8"))["reason"], "rate_limit")
+                    trig.unlink()
+
+                    armed.write_text(json.dumps({"armed": True, "threshold_pct": 90, "hard_cap_pct": 95, "used_5h": 91, "defer_forced_stop": False}), encoding="utf-8")
+                    # Tail bg key placed after 1 MiB cutoff must keep stage=wrapping_up (not forced_stop).
+                    pro.write_text(json.dumps({"stage": "wrapping_up", "post_notice_tools": 2, "max_wrapup_tools": 3, "session_id": "sess-bg-tail"}), encoding="utf-8")
+                    huge_with_bg = '{"hook_event_name":"PostToolUse","session_id":"sess-bg-tail","tool_response":"' + pad_1_1m + '","background_tasks":[{"id":"bg1"}]}'
+                    r_bg = run_hook("PostToolUse", huge_with_bg)
+                    self.assertEqual(r_bg.returncode, 0, r_bg.stderr.decode("utf-8", "replace"))
+                    self.assertEqual(json.loads(pro.read_text(encoding="utf-8"))["stage"], "wrapping_up", f"{label}: tail background_tasks after 1 MiB must defer forced_stop")
+
+                    # Truncated >1 MiB payload without bg key must fail safe and also defer forced_stop.
+                    pro.write_text(json.dumps({"stage": "wrapping_up", "post_notice_tools": 2, "max_wrapup_tools": 3, "session_id": "sess-bg-trunc"}), encoding="utf-8")
+                    huge_no_bg = '{"hook_event_name":"PostToolUse","session_id":"sess-bg-trunc","tool_response":"' + pad_1_1m + '"}'
+                    r_nobg = run_hook("PostToolUse", huge_no_bg)
+                    self.assertEqual(r_nobg.returncode, 0, r_nobg.stderr.decode("utf-8", "replace"))
+                    self.assertEqual(json.loads(pro.read_text(encoding="utf-8"))["stage"], "wrapping_up", f"{label}: truncated >1 MiB PostToolUse must fail safe to has_bg=True")
+
+            # 2. >4 MiB truncated tail JSONL fails closed for 429, auth_failure, and auto-continue.
+            huge_429 = root / "huge-429.jsonl"
+            huge_429.write_text('{"type":"assistant","isApiErrorMessage":true,"message":{"content":"' + ("a" * 4_300_000) + ' You\'ve hit your limit API Error: 401 authentication_error auto-continue"}}\n', encoding="utf-8")
+
+            # 3. Synthetic .cmd Python shim inside a path with spaces, &, and ().
+            cmd_dir = root / "py dir (x86)&test"
+            cmd_dir.mkdir()
+            fake_py_cmd = cmd_dir / "python.cmd"
+            fake_py_cmd.write_text("@echo off\r\necho 1\r\n", encoding="ascii")
+
+            # 4. Fork transcript fixture with secrets, paths, dangling logicalParentUuid and sourceToolAssistantUUID.
+            fork_src = root / "fork-hardening.jsonl"
+            old_sid = "66666666-6666-4666-8666-666666666666"
+            jwt_tok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart"
+            hex64 = "a1b2c3d4" * 8
+            hex32 = "deadbeef" * 4
+            fork_rows = [
+                {
+                    "type": "user",
+                    "uuid": "11111111-1111-4111-8111-111111111111",
+                    "parentUuid": None,
+                    "logicalParentUuid": "99999999-9999-4999-8999-999999999999",
+                    "sourceToolAssistantUUID": "88888888-8888-4888-8888-888888888888",
+                    "sessionId": old_sid,
+                    "message": {
+                        "role": "user",
+                        "content": f"key=sk-ant-api03-SECRET123456 auth=Bearer abcdef12345678 jwt={jwt_tok} h64={hex64} h32={hex32} win=C:\\Users\\Alice\\proj\\a.txt nix=/home/alice/proj/b.txt",
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "22222222-2222-4222-8222-222222222222",
+                    "parentUuid": "11111111-1111-4111-8111-111111111111",
+                    "logicalParentUuid": "77777777-7777-4777-8777-777777777777",
+                    "sessionId": old_sid,
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+                },
+            ]
+            fork_src.write_text("\n".join(json.dumps(r) for r in fork_rows) + "\n", encoding="utf-8")
+
+            settings_equiv = root / "equiv-settings.json"
+            settings_equiv.write_text(json.dumps({"env": {"HTTPS_PROXY": "http://localhost:7899/"}}), encoding="utf-8")
+            settings_conflict = root / "conflict-settings.json"
+            settings_conflict.write_text(json.dumps({"env": {"HTTPS_PROXY": "http://127.0.0.1:9999"}}), encoding="utf-8")
+
+            prelude_relay = "\n\n".join([
+                "$script:RelayFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'",
+                extract_block(relay_text, "$script:RelayRatePattern"),
+                extract_block(relay_text, "$script:RelayAuthFailurePattern"),
+                extract_block(relay_text, "$script:RelayNonResponseRecordTypes"),
+                extract_block(relay_text, "$script:RelayPartialSkipTypePattern"),
+                extract_block(relay_text, "$script:RelayPartialErrorMarkerPattern"),
+                extract_block(relay_text, "$script:RelayProtectedNoProxyDomains"),
+                extract_block(relay_text, "$script:RelayProtectedIpv4Ranges"),
+                extract_block(relay_text, "$script:ForkUuidPropNames"),
+                extract_block(relay_text, "$script:ForkDropPropNames"),
+                extract_fn(relay_text, "Get-SafeProp"),
+                extract_fn(relay_text, "Format-WinCmdArg"),
+                extract_fn(relay_text, "Normalize-HttpProxyUri"),
+                extract_fn(relay_text, "Get-CanonicalProxyEndpointKey"),
+                extract_fn(relay_text, "Test-RelayProtectedIpToken"),
+                extract_fn(relay_text, "Test-RelayNoProxySafe"),
+                extract_fn(relay_text, "Merge-RelaySafeNoProxy"),
+                extract_fn(relay_text, "ConvertTo-RelayOrderedObject"),
+                extract_fn(relay_text, "ConvertFrom-RelayJsonObject"),
+                extract_fn(relay_text, "Read-MergedUserSettingsForProxy"),
+                extract_fn(relay_text, "Write-RelayAtomicJsonFile"),
+                extract_fn(relay_text, "Resolve-WorkingPythonPath"),
+                extract_fn(relay_text, "Get-EntryText"),
+                extract_fn(relay_text, "Test-EntryHasMeaningfulContent"),
+                extract_fn(relay_text, "Read-JsonlTailLines"),
+                extract_fn(relay_text, "Get-JsonlEntryErrorState"),
+                extract_fn(relay_text, "Test-PartialJsonLineHasRateLimit"),
+                extract_fn(relay_text, "Test-SingleJsonlRateLimited"),
+                extract_fn(relay_text, "Test-PartialJsonLineHasAuthFailure"),
+                extract_fn(relay_text, "Test-SingleJsonlAuthFailed"),
+                extract_fn(relay_text, "Test-TranscriptAutoContinueNotice"),
+                extract_fn(relay_text, "Remove-RelayAndChineseSwitchMarkers"),
+                extract_fn(relay_text, "Remove-HandoffAliasLiterals"),
+                extract_fn(relay_text, "Remove-ForkVisibleSensitiveText"),
+                extract_fn(relay_text, "Get-RemappedForkToolId"),
+                extract_fn(relay_text, "Get-RemappedForkUuid"),
+                extract_fn(relay_text, "Test-IsPureLocalSlashExitRow"),
+                extract_fn(relay_text, "Remove-TranscriptForkMarkers"),
+                extract_fn(relay_text, "Register-ForkIgnoreSession"),
+                extract_fn(relay_text, "New-ScrubbedForkTranscript"),
+                extract_fn(relay_text, "Test-HasLiveChildShellOrWork"),
+                extract_fn(relay_text, "Test-HasConfirmedBackgroundModalWork"),
+            ])
+            prelude_sub = "\n\n".join([
+                "function Format-SubagentWinCmdArg { " + "\n".join(extract_fn(subagent_text, "Format-WinCmdArg").splitlines()[1:-1]) + "\n}",
+                extract_fn(subagent_text, "Get-MaxResetDelaySec"),
+                extract_fn(subagent_text, "Inspect-SubagentFailure"),
+                extract_fn(subagent_text, "Test-SubagentProtectedIpToken"),
+                extract_fn(subagent_text, "Merge-SubagentSafeNoProxy"),
+            ])
+
+            for ps_exe in shells:
+                with self.subTest(shell=Path(ps_exe).name):
+                    app_fk = root / f"appdata-fk-{Path(ps_exe).stem}"
+                    handoff_fk = app_fk / "handoff"
+                    handoff_fk.mkdir(parents=True)
+                    now_sec = int(time.time())
+                    (handoff_fk / "fork-ignore-sessions.json").write_text(
+                        json.dumps({
+                            "schema": 1,
+                            "entries": [
+                                {"session_id": "stale-old-sid", "created_at_sec": now_sec - 700_000},
+                                {"session_id": "fresh-keep-sid", "created_at_sec": now_sec - 60},
+                            ],
+                        }),
+                        encoding="utf-8",
+                    )
+                    out_json = root / f"phase0-out-{Path(ps_exe).stem}.json"
+                    driver = root / f"phase0-driver-{Path(ps_exe).stem}.ps1"
+                    driver.write_text(
+                        "$ErrorActionPreference = 'Stop'\n"
+                        + prelude_relay + "\n\n"
+                        + prelude_sub + "\n\n"
+                        + f"$tail = @(Read-JsonlTailLines -JsonlPath '{huge_429}' -StartOffset 0 -MaxTail 10)\n"
+                        + "$tailTagged = ($tail.Count -eq 1) -and ($tail[0].StartsWith('[jsonl-tail-truncated] '))\n"
+                        + "$pRl = Test-PartialJsonLineHasRateLimit $tail[0]\n"
+                        + "$pAu = Test-PartialJsonLineHasAuthFailure $tail[0]\n"
+                        + f"$sRl = Test-SingleJsonlRateLimited -JsonlPath '{huge_429}' -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-5))\n"
+                        + f"$sAu = Test-SingleJsonlAuthFailed -JsonlPath '{huge_429}' -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-5))\n"
+                        + f"$sAc = Test-TranscriptAutoContinueNotice -JsonlPath '{huge_429}' -StartOffset 0 -RunStartUtc ([DateTime]::UtcNow.AddMinutes(-5))\n"
+                        + "$qRelay = Format-WinCmdArg 'a&b|c<d>e^f%g!h(i)j'\n"
+                        + "$qSub = Format-SubagentWinCmdArg 'a&b|c<d>e^f%g!h(i)j'\n"
+                        + f"$oldPath = $env:PATH; $env:PATH = '{cmd_dir}'; $resolvedPy = Resolve-WorkingPythonPath; $env:PATH = $oldPath\n"
+                        + "$npDot = Test-RelayNoProxySafe 'localhost,127.0.0.1,claude.ai.'\n"
+                        + "$npIp = Test-RelayNoProxySafe 'localhost,127.0.0.1,160.79.104.5'\n"
+                        + "$npCidr = Test-RelayNoProxySafe 'localhost,127.0.0.1,153.61.208.0/24'\n"
+                        + "$mergedRelay = Merge-RelaySafeNoProxy @('claude.ai.,160.79.104.5,153.61.208.0/24,intranet.corp')\n"
+                        + "$mergedSub = Merge-SubagentSafeNoProxy -BaseNoProxy $script:RelayFullNoProxy -ExistingValues @('claude.ai.,160.79.104.5,153.61.208.0/24,intranet.corp')\n"
+                        + f"$mergedSettings = Read-MergedUserSettingsForProxy -UserSettingsArgs @('{settings_equiv}') -NormalizedProxy 'http://127.0.0.1:7899'\n"
+                        + f"$conflictThrew = $false; try {{ $null = Read-MergedUserSettingsForProxy -UserSettingsArgs @('{settings_conflict}') -NormalizedProxy 'http://127.0.0.1:7899' }} catch {{ $conflictThrew = $true }}\n"
+                        + "function Test-HasUnfinishedSubagentMeta { $false }\n"
+                        + "function Get-DescendantProcessInfo { @([pscustomobject]@{ Name = 'bash.exe'; CommandLine = 'bash -c \"python train.py\"' }) }\n"
+                        + "$bgBashLive = Test-HasLiveChildShellOrWork -ChildPid 99 -JsonlPath ''\n"
+                        + "$bgBashModal = Test-HasConfirmedBackgroundModalWork -ChildPid 99 -JsonlPath ''\n"
+                        + "function Get-DescendantProcessInfo { @([pscustomobject]@{ Name = 'claude.exe'; CommandLine = 'claude.exe --bg-pty-host' }) }\n"
+                        + "$bgHostModal = Test-HasConfirmedBackgroundModalWork -ChildPid 99 -JsonlPath ''\n"
+                        + f"$fk = New-ScrubbedForkTranscript -SourceJsonl '{fork_src}' -Aliases @('AcctA') -AppDataDir '{app_fk}'\n"
+                        + "$fkText = [IO.File]::ReadAllText($fk.Path, [Text.Encoding]::UTF8)\n"
+                        + "Remove-Item -LiteralPath $fk.Path -Force -ErrorAction SilentlyContinue\n"
+                        + f"$subProse = Inspect-SubagentFailure -ChildExit 1 -ParsedOut @{{ IsError = $false; ErrorText = ''; ParsedJson = $false; Text = '{long_prose} HTTP 401' }} -RawStdout '' -RawStderr ''\n"
+                        + "$subErrJson = Inspect-SubagentFailure -ChildExit 1 -ParsedOut @{ IsError = $true; ErrorText = ''; ParsedJson = $true; Text = 'API Error: 401 authentication_error: invalid_grant' } -RawStdout '' -RawStderr ''\n"
+                        + "@{ tailTagged=$tailTagged; pRl=$pRl; pAu=$pAu; sRl=$sRl; sAu=$sAu; sAc=$sAc; qRelay=$qRelay; qSub=$qSub; resolvedPy=$resolvedPy; npDot=$npDot; npIp=$npIp; npCidr=$npCidr; mergedRelay=$mergedRelay; mergedSub=$mergedSub; equivProxy=[string]$mergedSettings['env']['HTTPS_PROXY']; conflictThrew=$conflictThrew; bgBashLive=$bgBashLive; bgBashModal=$bgBashModal; bgHostModal=$bgHostModal; fkSid=$fk.SessionId; fkText=$fkText; subProseRl=[bool]$subProse.RateLimited; subProseAu=[bool]$subProse.AuthError; subErrAu=[bool]$subErrJson.AuthError } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '" + str(out_json) + "' -Encoding UTF8\n",
+                        encoding="utf-8-sig",
+                    )
+                    res = subprocess.run([ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(driver)], capture_output=True, text=True, encoding="utf-8", timeout=45)
+                    self.assertEqual(res.returncode, 0, f"{ps_exe}: {res.stderr}\n{res.stdout}")
+                    got = json.loads(out_json.read_text(encoding="utf-8-sig"))
+                    self.assertTrue(got["tailTagged"])
+                    for k in ("pRl", "pAu", "sRl", "sAu", "sAc"):
+                        self.assertFalse(got[k], f"{ps_exe}: expected {k}=False on >4 MiB truncated tail")
+                    self.assertEqual(got["qRelay"], '"a&b|c<d>e^f%g!h(i)j"')
+                    self.assertEqual(got["qSub"], '"a&b|c<d>e^f%g!h(i)j"')
+                    self.assertEqual(got["resolvedPy"], str(fake_py_cmd))
+                    self.assertFalse(got["npDot"])
+                    self.assertFalse(got["npIp"])
+                    self.assertFalse(got["npCidr"])
+                    for merged in (got["mergedRelay"], got["mergedSub"]):
+                        self.assertNotIn("claude.ai", merged)
+                        self.assertNotIn("160.79.104.5", merged)
+                        self.assertNotIn("153.61.208.0/24", merged)
+                        self.assertIn("intranet.corp", merged)
+                    self.assertTrue(got["bgBashLive"])
+                    self.assertFalse(got["bgBashModal"])
+                    self.assertTrue(got["bgHostModal"])
+                    self.assertEqual(got["equivProxy"], "http://localhost:7899/")
+                    self.assertTrue(got["conflictThrew"])
+                    self.assertFalse(got["subProseRl"])
+                    self.assertFalse(got["subProseAu"])
+                    self.assertTrue(got["subErrAu"])
+
+                    fk_text = got["fkText"]
+                    for leak in ("sk-ant-api03-SECRET123456", "abcdef12345678", jwt_tok, hex64, hex32, "Alice", "alice", old_sid, "99999999-9999-4999-8999-999999999999", "88888888-8888-4888-8888-888888888888", "77777777-7777-4777-8777-777777777777"):
+                        self.assertNotIn(leak, fk_text, f"{ps_exe}: fork leaked {leak!r}")
+                    fk_rows = [json.loads(ln) for ln in fk_text.splitlines() if ln.strip()]
+                    self.assertEqual(len(fk_rows), 2)
+                    self.assertIsNone(fk_rows[0]["logicalParentUuid"])
+                    self.assertNotIn("sourceToolAssistantUUID", fk_rows[0])
+                    self.assertEqual(fk_rows[1]["logicalParentUuid"], fk_rows[0]["uuid"])
+
+                    reg = json.loads((handoff_fk / "fork-ignore-sessions.json").read_text(encoding="utf-8-sig"))
+                    self.assertEqual(reg["schema"], 1)
+                    reg_ids = [e["session_id"] for e in reg["entries"]]
+                    self.assertIn(got["fkSid"], reg_ids)
+                    self.assertIn("fresh-keep-sid", reg_ids)
+                    self.assertNotIn("stale-old-sid", reg_ids)
+
+                    # 5. deploy-local.ps1 and build-windows-share.ps1 PS 5.1 / PS 7 compatibility.
+                    dep_inst = root / f"dep-inst-{Path(ps_exe).stem}"
+                    dep_cmd = (
+                        "$ErrorActionPreference='Stop'; "
+                        f". '{repo_root / 'scripts' / 'deploy-local.ps1'}'; "
+                        f"Sync-QuotaRuntimeResources -ProjectRoot '{repo_root}' -InstallRoot '{dep_inst}' -ManifestPath '{repo_root / 'scripts' / 'runtime-resources.json'}'"
+                    )
+                    r_dep = subprocess.run([ps_exe, "-NoProfile", "-Command", dep_cmd], capture_output=True, text=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(r_dep.returncode, 0, f"{ps_exe} deploy-local: {r_dep.stderr}\n{r_dep.stdout}")
+                    share_text = (repo_root / "scripts" / "build-windows-share.ps1").read_text(encoding="utf-8")
+                    self.assertNotIn("GetRelativePath", share_text)
+                    fn_within = extract_fn(share_text, "Test-IsWithin")
+                    w_cmd = (
+                        "$ErrorActionPreference='Stop'; "
+                        + fn_within + "; "
+                        + "if (-not (Test-IsWithin 'C:\\A\\b\\c.txt' 'C:\\A')) { throw 'expected within' }; "
+                        + "if (Test-IsWithin 'C:\\AB\\c.txt' 'C:\\A') { throw 'expected outside prefix' }; "
+                        + "if (Test-IsWithin 'D:\\A\\c.txt' 'C:\\A') { throw 'expected outside drive' }; "
+                        + "Write-Output 'WITHIN_OK'"
+                    )
+                    r_within = subprocess.run([ps_exe, "-NoProfile", "-Command", w_cmd], capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertEqual(r_within.returncode, 0, f"{ps_exe} Test-IsWithin: {r_within.stderr}\n{r_within.stdout}")
+                    self.assertIn("WITHIN_OK", r_within.stdout)
 
 
 if __name__ == "__main__":

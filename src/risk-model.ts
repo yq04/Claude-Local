@@ -639,6 +639,9 @@ export function evaluateRiskChecks(
     const add = (reason: string) => issues.push(`risk.check.mihomoDnsLeak.${reason}`);
     const unknown = (reason: string) => unknowns.push(`risk.check.mihomoDnsLeak.${reason}`);
     if (probe?.dns_resolver?.leaked_restricted_region) add('dnsResolverLeaked');
+    else if (probe?.dns_resolver && (probe.dns_resolver.checked === false || Boolean(probe.dns_resolver.error))) {
+      unknown('projectionIncomplete');
+    }
     if (probe?.unlisted_same_country === false && probe.claude.ok && probe.unlisted_dns.ok) add('unlistedMismatch');
     if (!m.detected) {
       unknown('notDetected');
@@ -1472,7 +1475,11 @@ function isSafeNoProxyValue(rawValue: string): boolean {
         hostPart = token;
       }
     }
-    const clean = hostPart.replace(/^\*\./, '').replace(/^\./, '');
+    let clean = hostPart;
+    while (clean.startsWith('*.') || clean.startsWith('.')) {
+      clean = clean.startsWith('*.') ? clean.slice(2) : clean.slice(1);
+    }
+    clean = clean.replace(/\.+$/, '');
     if (!clean) return false;
     if (!hasPort && clean === 'localhost') {
       hasLocalhost = true;
@@ -1661,10 +1668,11 @@ export function auditClaudeCliSecurityBoundary(input: {
       return false;
     }
     if (expectedScript === 'claude_path_guard.py') {
-      return norm.includes('/.local/bin/claude_path_guard.py');
+      return /^(?:~\/|[a-z]:\/users\/[^/]+\/|\/(?:home|users)\/[^/]+\/)\.local\/bin\/claude_path_guard\.py$/.test(norm);
     }
     if (expectedScript === 'sentinel_hook.py' || expectedScript === 'sentinel_hook.ps1') {
-      return norm.includes('/cl-relay-') || norm.includes('/claude-local-relay-');
+      return /\/appdata\/local\/temp\/(?:cl-relay-|claude-local-relay-)[^/]+\/(?:sentinel_hook\.py|sentinel_hook\.ps1)$/.test(norm) ||
+        /^\/(?:tmp|var\/folders\/[^/]+\/[^/]+\/t)\/(?:cl-relay-|claude-local-relay-)[^/]+\/(?:sentinel_hook\.py|sentinel_hook\.ps1)$/.test(norm);
     }
     return false;
   };
@@ -1672,7 +1680,7 @@ export function auditClaudeCliSecurityBoundary(input: {
   const isTrustedLocalGuardCommand = (cmdRaw: unknown): boolean => {
     if (typeof cmdRaw !== 'string') return false;
     const cmd = cmdRaw.trim();
-    if (!cmd || cmd.length > 2048 || /[\x00-\x1f\x7f&|;`$><%]/.test(cmd)) {
+    if (!cmd || cmd.length > 2048 || /[()\x00-\x1f\x7f&|;`$><%]/.test(cmd)) {
       return false;
     }
     const tokens = tokenizeSimpleCommand(cmd);
@@ -1727,12 +1735,13 @@ export function auditClaudeCliSecurityBoundary(input: {
     return false;
   };
 
-  const hasUntrustedHooks = (hooksRaw: unknown): boolean => {
+  const hasUntrustedHooks = (hooksRaw: unknown, allowTrustedLocalGuard: boolean): boolean => {
     if (typeof hooksRaw === 'string') return hooksRaw.trim().length > 0;
     if (Array.isArray(hooksRaw)) return hooksRaw.length > 0;
     if (!hooksRaw || typeof hooksRaw !== 'object') return false;
     const entries = Object.values(hooksRaw as Record<string, unknown>);
     if (entries.length === 0) return false;
+    if (!allowTrustedLocalGuard) return true;
     for (const matcherGroup of entries) {
       if (!Array.isArray(matcherGroup)) return true;
       for (const groupItem of matcherGroup) {
@@ -1763,7 +1772,7 @@ export function auditClaudeCliSecurityBoundary(input: {
         typeof doc.customHeaders === 'object' &&
         !Array.isArray(doc.customHeaders) &&
         Object.keys(doc.customHeaders as Record<string, unknown>).length > 0);
-    const hasHooks = hasUntrustedHooks(doc.hooks);
+    const hasHooks = hasUntrustedHooks(doc.hooks, true);
     const hasDangerousPerms = doc.dangerouslySkipPermissions === true;
     if (
       hasApiKeyHelper ||
@@ -1807,6 +1816,8 @@ export function auditClaudeCliSecurityBoundary(input: {
       truthy(mergedEnv.DISABLE_TELEMETRY) &&
       truthy(mergedEnv.DISABLE_ERROR_REPORTING) &&
       truthy(mergedEnv.DO_NOT_TRACK) &&
+      truthy(mergedEnv.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY) &&
+      truthy(mergedEnv.DISABLE_FEEDBACK_COMMAND) &&
       !nonessential_traffic_blocked;
 
     const hasKey = (key: string) => Object.prototype.hasOwnProperty.call(mergedEnv, key);
@@ -1897,7 +1908,7 @@ export function auditClaudeCliSecurityBoundary(input: {
         if (doc.env && typeof doc.env === 'object' && !Array.isArray(doc.env)) {
           Object.assign(projEnv, doc.env as Record<string, unknown>);
         }
-        if (hasUntrustedHooks(doc.hooks)) {
+        if (hasUntrustedHooks(doc.hooks, false)) {
           hasProjHooks = true;
         }
         if (Object.prototype.hasOwnProperty.call(doc, 'enableAllProjectMcpServers')) {

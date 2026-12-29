@@ -435,27 +435,42 @@ pub(crate) fn ensure_launch_route_healthy_when_triggered(
         return Err("断线保护处于告警状态，仍有受管浏览器进程未关闭，已阻止启动。".into());
     }
     let tun_mode = config.proxy.trim().is_empty();
-    let global_tun_drop = global.as_ref().is_some_and(|a| a.reason_code == "tun_dropped");
-    let tun_active = if tun_mode || global_tun_drop {
+    let tun_active = if tun_mode {
         crate::risk_check::system_tun_and_dns_status().0
     } else {
         super::config::preflight_loopback_proxy(&config.proxy)?;
         true
     };
-    if (tun_mode || global_tun_drop) && !tun_active {
+    if tun_mode && !tun_active {
         return Err("断线保护处于告警状态，当前未检测到活跃 TUN 通道，已阻止启动。".into());
     }
     if let Some(alert) = global.as_ref() {
         let origin = resolve_recovery_slot(app, None, alert)?;
         if Some(origin.as_str()) != slot {
-            let route = recovery_route(app, &origin, alert)?;
-            let proxy = route.route.effective_proxy.clone();
-            let exit = super::config::block_on_exit_probe(async move {
-                super::network::probe_fresh(&proxy).await
-            })
-            .and_then(Result::ok);
-            if !recovery_exit_is_healthy(alert, &route, exit.as_ref()) {
-                return Err("断线保护处于全局告警状态，触发槽位出口复核未通过。".into());
+            let origin_exists = root
+                .as_deref()
+                .and_then(|r| super::workspaces::slot_path(r, &origin).ok())
+                .is_some_and(|scope| scope.join("config.json").is_file());
+            if origin_exists {
+                match recovery_route(app, &origin, alert) {
+                    Ok(route) => {
+                        let proxy = route.route.effective_proxy.clone();
+                        let exit = super::config::block_on_exit_probe(async move {
+                            super::network::probe_country_fast(&proxy).await
+                        })
+                        .and_then(Result::ok);
+                        if !recovery_exit_is_healthy(alert, &route, exit.as_ref()) {
+                            return Err("断线保护处于全局告警状态，触发槽位出口复核未通过。".into());
+                        }
+                    }
+                    Err(err) if alert.reason_code != "tun_dropped" || tun_mode => {
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        // Trigger slot is still on broken TUN while current slot uses an explicit proxy:
+                        // allow launching this explicit-proxy slot after verifying its own proxy exit below.
+                    }
+                }
             }
         }
     }
@@ -465,7 +480,7 @@ pub(crate) fn ensure_launch_route_healthy_when_triggered(
         .or_else(|| slot_expected_country(root.as_deref(), slot, config, machine));
     let probe_proxy = config.proxy.trim().to_string();
     let exit_probe = super::config::block_on_exit_probe(async move {
-        super::network::probe_fresh(&probe_proxy).await
+        super::network::probe_country_fast(&probe_proxy).await
     })
     .and_then(Result::ok);
     evaluate_triggered_launch_route(
@@ -875,7 +890,7 @@ impl MonitorTracker {
                 } else {
                     plan.recheck_tun_slots.push(route.slot.clone());
                 }
-            } else if st.tick_count == 1 {
+            } else if st.tick_count == 1 || st.tick_count.is_multiple_of(2) {
                 plan.startup_tun_verify_slots.push(route.slot.clone());
                 force_exit_probe = true;
             }
@@ -883,7 +898,7 @@ impl MonitorTracker {
             let exit_probe_mod = if route.explicit_proxy { 2 } else { 8 };
             if force_exit_probe
                 || st.tick_count == 1
-                || st.tick_count % exit_probe_mod == 0
+                || st.tick_count.is_multiple_of(exit_probe_mod)
                 || route_changed
             {
                 plan.probe_exit_slots.push(route.slot.clone());
@@ -1105,35 +1120,53 @@ impl MonitorTracker {
     }
 }
 
-fn resolve_slot_registered_country(root: &Path, slot: &str) -> Option<String> {
-    let vault = root.parent()?.join("identity-vault");
-    let cards = crate::identities::warming::read_cards(&vault).ok()?;
-    let db_path = vault.join("identities.sqlite");
-    crate::identities::private::safe(&db_path).ok()?;
-    let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(100));
+fn load_slot_registered_countries(root: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(vault) = root.parent().map(|p| p.join("identity-vault")) else {
+        return map;
+    };
+    let Ok(cards) = crate::identities::warming::read_cards(&vault) else {
+        return map;
+    };
+    let mut card_countries = BTreeMap::new();
     for card in cards {
-        let card_slot: Option<String> = conn
-            .query_row(
-                "SELECT slot FROM browser_bindings WHERE identity=?1",
-                [&card.id],
-                |row| row.get(0),
-            )
-            .ok();
-        if card_slot.as_deref() == Some(slot) {
-            if let Some(cc) = card
-                .registered_country
-                .filter(|c| !c.trim().is_empty() && !crate::regions::is_unsupported_exit_country(c))
-            {
-                return Some(cc);
-            }
+        if let Some(cc) = card
+            .registered_country
+            .filter(|c| !c.trim().is_empty() && !crate::regions::is_unsupported_exit_country(c))
+        {
+            card_countries.insert(card.id, cc);
         }
     }
-    None
+    if card_countries.is_empty() {
+        return map;
+    }
+    let db_path = vault.join("identities.sqlite");
+    if crate::identities::private::safe(&db_path).is_err() {
+        return map;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return map;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    let Ok(mut stmt) = conn.prepare("SELECT identity, slot FROM browser_bindings") else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) else {
+        return map;
+    };
+    for (identity, slot) in rows.flatten() {
+        if let Some(cc) = card_countries.get(&identity) {
+            map.entry(slot).or_insert_with(|| cc.clone());
+        }
+    }
+    map
+}
+
+fn resolve_slot_registered_country(root: &Path, slot: &str) -> Option<String> {
+    load_slot_registered_countries(root).remove(slot)
 }
 
 pub(crate) fn inspect_slot_routes_for_profiles(
@@ -1141,6 +1174,7 @@ pub(crate) fn inspect_slot_routes_for_profiles(
     profiles: &[(String, PathBuf)],
     machine: Option<&super::config::Machine>,
 ) -> Vec<RunningSlotRoute> {
+    let registered_countries = load_slot_registered_countries(root);
     let mut routes = Vec::with_capacity(profiles.len());
     for (slot, profile_dir) in profiles {
         let scope = profile_dir.parent().unwrap_or(root);
@@ -1173,7 +1207,10 @@ pub(crate) fn inspect_slot_routes_for_profiles(
                 }
                 Err(_) => (String::new(), false, None, None),
             };
-        let expected_country = resolve_slot_registered_country(root, slot).or(fallback_country);
+        let expected_country = registered_countries
+            .get(slot)
+            .cloned()
+            .or(fallback_country);
         routes.push(RunningSlotRoute {
             slot: slot.clone(),
             effective_proxy,
@@ -1319,7 +1356,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                 mut routes,
                 running_count,
                 host_restricted,
-                mut slot_baselines,
+                slot_baselines,
             )) = tauri::async_runtime::spawn_blocking(move || {
                 let Ok(root) = super::root(&snap_app) else {
                     return (
@@ -1423,7 +1460,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                 }).await.unwrap_or(true);
                 next_interval = if still_failed { Duration::from_secs(3) } else { ACTIVE_POLL };
                 routes.retain(|route| !retried.contains(&route.slot));
-                if routes.is_empty() {
+                if still_failed || routes.is_empty() {
                     continue;
                 }
             }
@@ -1498,9 +1535,9 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                 > = std::collections::BTreeMap::new();
                 for route in routes.iter().filter(|r| probe_set.contains(r.slot.as_str())) {
                     let key = route.effective_proxy.trim().to_string();
-                    if !probe_cache.contains_key(&key) {
-                        let res = super::network::probe_exit_trace(&key).await;
-                        probe_cache.insert(key, res);
+                    if let std::collections::btree_map::Entry::Vacant(entry) = probe_cache.entry(key) {
+                        let res = super::network::probe_exit_trace(entry.key()).await;
+                        entry.insert(res);
                     }
                 }
 
@@ -1528,15 +1565,10 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                     }
                 }
 
+                type IpVerifySlot = (String, String, Option<String>, String, Option<String>);
                 let mut immediate_drift: Option<(String, String, String)> = None;
                 let mut recheck_slots: Vec<String> = Vec::new();
-                let mut ip_verify_slots: Vec<(
-                    String,
-                    String,
-                    Option<String>,
-                    String,
-                    Option<String>,
-                )> = Vec::new();
+                let mut ip_verify_slots: Vec<IpVerifySlot> = Vec::new();
                 for route in routes.iter().filter(|r| probe_set.contains(r.slot.as_str())) {
                     let key = route.effective_proxy.trim();
                     let Some(res) = probe_cache.get(key) else {
@@ -1684,24 +1716,36 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                     }
                 }
 
-                // 首次基线 IP 与运行中 IP 跳变仅复核受限地区与预期国家一致性，不再按纯净度/机房/ASN 触发强熔断。
+                // 首次基线 IP 与运行中 IP 跳变仅复核受限地区与预期国家一致性，不再调用 4 源验纯接口，
+                // 也不在无锁后台线程覆盖磁盘 exit-baseline.json（避免与 browser_save 形成 TOCTOU）。
                 if !ip_verify_slots.is_empty() {
-                    let mut hosting_cache: std::collections::BTreeMap<
+                    let mut fast_exit_cache: std::collections::BTreeMap<
                         String,
                         Result<super::network::Exit, String>,
                     > = std::collections::BTreeMap::new();
                     for (_, key, _, _, _) in &ip_verify_slots {
-                        if !hosting_cache.contains_key(key) {
-                            hosting_cache.insert(key.clone(), super::network::probe(key).await);
+                        if !fast_exit_cache.contains_key(key) {
+                            let reused = probe_cache
+                                .get(key)
+                                .and_then(|res| res.as_ref().ok())
+                                .filter(|t| !t.country.trim().is_empty())
+                                .map(|t| super::network::Exit {
+                                    ip: t.ip.clone().unwrap_or_default(),
+                                    country: t.country.clone(),
+                                    ..super::network::Exit::default()
+                                });
+                            let entry = match reused {
+                                Some(exit) => Ok(exit),
+                                None => super::network::probe_country_fast(key).await,
+                            };
+                            fast_exit_cache.insert(key.clone(), entry);
                         }
                     }
                     let mut immediate_country_drift: Option<(Option<String>, String, String)> = None;
                     let mut suspect_country_slots: Vec<(String, String, String)> = Vec::new();
-                    let mut persist_baselines: Vec<(String, super::network::ExitBaseline)> =
-                        Vec::new();
 
                     for (slot, key, exp, observed_ip, ack_ip) in &ip_verify_slots {
-                        match hosting_cache.get(key) {
+                        match fast_exit_cache.get(key) {
                             Some(Ok(exit)) => {
                                 let obs_cc = exit.country.trim().to_ascii_uppercase();
                                 if crate::regions::is_unsupported_exit_country(&obs_cc) {
@@ -1731,38 +1775,12 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                 .is_none()
                                 {
                                     tracker.accept_slot_exit_verified(slot, exit);
-                                    if !slot_baselines.contains_key(slot) {
-                                        let new_base =
-                                            super::network::ExitBaseline::from_exit(exit, now());
-                                        slot_baselines.insert(slot.clone(), new_base.clone());
-                                        persist_baselines.push((slot.clone(), new_base));
-                                    }
                                 }
                             }
                             Some(Err(_)) | None => {
-                                // 429/瞬态失败时不标记 baseline_ip_verified = true，留待下轮继续核验。
+                                // 瞬态失败时不标记 baseline_ip_verified = true，留待下轮轻量 trace 核验。
                             }
                         }
-                    }
-
-                    if !persist_baselines.is_empty() {
-                        let save_app = app.clone();
-                        let _ = tauri::async_runtime::spawn_blocking(move || {
-                            if let Ok(root) = super::root(&save_app) {
-                                for (slot, base) in persist_baselines {
-                                    if let Ok(scope) = super::workspaces::slot_path(&root, &slot) {
-                                        if super::workspaces::load_slot_exit_baseline(&root, &scope)
-                                            .is_none()
-                                        {
-                                            let _ = super::workspaces::save_slot_exit_baseline(
-                                                &root, &scope, &base,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                        .await;
                     }
 
                     if let Some((exp, obs, slot)) = immediate_country_drift {
@@ -1815,7 +1833,7 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                             tracker.reset();
                             continue;
                         }
-                        let mut rehosting_cache: std::collections::BTreeMap<
+                        let mut recheck_cache: std::collections::BTreeMap<
                             String,
                             Result<super::network::Exit, String>,
                         > = std::collections::BTreeMap::new();
@@ -1827,11 +1845,11 @@ pub fn spawn_monitor(app: tauri::AppHandle) {
                                 continue;
                             };
                             let key = route2.effective_proxy.trim().to_string();
-                            if !rehosting_cache.contains_key(&key) {
-                                rehosting_cache
-                                    .insert(key.clone(), super::network::probe_fresh(&key).await);
+                            if !recheck_cache.contains_key(&key) {
+                                recheck_cache
+                                    .insert(key.clone(), super::network::probe_country_fast(&key).await);
                             }
-                            if let Some(Ok(exit2)) = rehosting_cache.get(&key) {
+                            if let Some(Ok(exit2)) = recheck_cache.get(&key) {
                                 let obs2 = exit2.country.trim().to_ascii_uppercase();
                                 if crate::regions::is_unsupported_exit_country(&obs2)
                                     || (!obs2.is_empty() && !obs2.eq_ignore_ascii_case(expected_cc))
@@ -1935,10 +1953,11 @@ fn recovery_route(
     let mut route = inspect_slot_routes_for_profiles(
         &root, &[(slot.to_string(), scope.join("profile"))], Some(&machine),
     ).pop().ok_or_else(|| "无法确定触发告警的浏览器槽位。".to_string())?;
-    if (!route.explicit_proxy || alert.reason_code == "tun_dropped")
-        && !crate::risk_check::system_tun_and_dns_status().0
-    {
+    if !route.explicit_proxy && !crate::risk_check::system_tun_and_dns_status().0 {
         return Err("当前未检测到活跃 TUN 通道。".into());
+    }
+    if route.explicit_proxy {
+        super::config::preflight_loopback_proxy(&route.effective_proxy)?;
     }
     if alert.reason_code == "country_drift" || alert.reason_code == "tun_dropped" {
         route.expected_country = alert.expected_country.clone().or(route.expected_country);
@@ -1971,9 +1990,12 @@ fn recovery_alert(
 }
 
 async fn probe_recovery_route(route: &RecoveryRoute) -> Result<super::network::Exit, String> {
-    tokio::time::timeout(Duration::from_secs(8), super::network::probe_fresh(&route.route.effective_proxy))
-        .await
-        .map_err(|_| "复核出口超时，请稍后重试。".to_string())?
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        super::network::probe_country_fast(&route.route.effective_proxy),
+    )
+    .await
+    .map_err(|_| "复核出口超时，请稍后重试。".to_string())?
 }
 
 fn recovery_still_current(
@@ -2984,5 +3006,32 @@ mod tests {
         assert_eq!(ks.triggered_slot.as_deref(), Some("slot-b"));
         assert_eq!(ks.reason_code.as_deref(), Some("exit_non_residential"));
         assert_eq!(ks.observed_ip.as_deref(), Some("198.51.100.42"));
+    }
+
+    #[test]
+    fn phase0_tun_startup_offline_continues_probing_on_even_ticks_without_120s_blind_window() {
+        let mut tracker = MonitorTracker::default();
+        let tun_route = vec![RunningSlotRoute {
+            slot: "slot-tun".into(),
+            effective_proxy: String::new(),
+            explicit_proxy: false,
+            expected_country: Some("US".into()),
+            acknowledged_purity_ip: None,
+        }];
+        let t1 = tracker.on_slots_tick(true, &tun_route, false, false);
+        assert_eq!(t1.startup_tun_verify_slots, vec!["slot-tun"]);
+        assert_eq!(t1.probe_exit_slots, vec!["slot-tun"]);
+
+        // Tick 2 still !tun_active -> must STILL schedule startup_tun_verify_slots + probe_exit_slots!
+        let t2 = tracker.on_slots_tick(true, &tun_route, false, false);
+        assert_eq!(t2.startup_tun_verify_slots, vec!["slot-tun"]);
+        assert_eq!(t2.probe_exit_slots, vec!["slot-tun"]);
+
+        // Tick 3 -> odd tick skips; Tick 4 -> probes again every 2 ticks (~30s, never 120s).
+        let t3 = tracker.on_slots_tick(true, &tun_route, false, false);
+        assert!(t3.startup_tun_verify_slots.is_empty());
+        let t4 = tracker.on_slots_tick(true, &tun_route, false, false);
+        assert_eq!(t4.startup_tun_verify_slots, vec!["slot-tun"]);
+        assert_eq!(t4.probe_exit_slots, vec!["slot-tun"]);
     }
 }

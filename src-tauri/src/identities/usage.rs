@@ -1,4 +1,4 @@
-// [INPUT]: Bounded Claude Code usage JSONL (both `~/.claude/projects` and active/idle `cli-slots/<record_id>/projects`), identity HMAC keys, private SQLite ledger and optional IANA display timezone.
+// [INPUT]: Bounded Claude Code usage JSONL (both `~/.claude/projects` and active/idle `cli-slots/<record_id>/projects`), optional `<app_data>/handoff/fork-ignore-sessions.json` registry, identity HMAC keys, private SQLite ledger, quota/subscription/slot-lease side files and optional IANA display timezone.
 // [OUTPUT]: Conserved scoped aggregates (100% preserving banned-account historical tokens/sessions/costs with `banned` badge flag), per-account model/effort breakdowns, proven session/activity counts, live HMAC identity registration, historical-only fallback, live subagent slot usage attribution and account-isolated HUD telemetry (15s incremental project-ingest throttle).
 // [POS]: Read-only Claude source consumer and pre-switch collection boundary; never writes credentials, Claude configuration, archives or quota ledgers.
 // [PROTOCOL]: Complete-line offsets, zero-open unchanged cursor fast path (no per-file owner query before skip), damaged-cursor caching with warning replay, write-free empty scans, bounded prefix/tail hashes, validated in-process snapshot cache, and v3 object/string cursor effort context live only in the usage ledger; identity database user_version remains 3. See identities/CLAUDE.md.
@@ -843,11 +843,7 @@ fn recover_prefix_effort(path: &Path, start_offset: u64) -> String {
         }
     }
     let mut recovered = String::new();
-    loop {
-        let pos = match reader.stream_position() {
-            Ok(p) => p,
-            Err(_) => break,
-        };
+    while let Ok(pos) = reader.stream_position() {
         if pos >= start_offset {
             break;
         }
@@ -928,6 +924,31 @@ fn bounded_line(reader: &mut BufReader<File>) -> io::Result<Option<(Vec<u8>, boo
 }
 
 #[cfg(test)]
+pub(super) fn parse_file_with_fork_cutoff(
+    path: &Path,
+    file_tag: &str,
+    events: &mut HashMap<String, Event>,
+    warnings: &mut Vec<String>,
+    fork_weak_cutoff_sec: Option<u64>,
+) -> Option<(u64, u64, bool)> {
+    let outcome = parse_file_core(
+        path,
+        file_tag,
+        events,
+        warnings,
+        0,
+        "",
+        "main",
+        fork_weak_cutoff_sec,
+    )?;
+    Some((
+        outcome.size,
+        outcome.mtime,
+        outcome.io_complete && !outcome.damaged && outcome.offset == outcome.size,
+    ))
+}
+
+#[cfg(test)]
 pub(super) fn parse_file(
     path: &Path,
     file_tag: &str,
@@ -969,6 +990,7 @@ pub(super) fn parse_file_from_with_context(
         start_offset,
         initial_effort,
         "main",
+        None,
     )?;
     Some((
         outcome.size,
@@ -991,6 +1013,11 @@ pub(super) struct ParseOutcome {
     pub last_effort: String,
 }
 
+/// `fork_weak_cutoff_sec` is the newest active `fork-ignore-sessions.json` registration. When it
+/// is set, assistant records carrying neither `message.id` nor `requestId` and stamped at or
+/// before it are treated as scrubbed fork-resume history copies: their uuid still joins the
+/// duration chain, but no usage event is produced. `None` keeps the historical behavior.
+#[allow(clippy::too_many_arguments)]
 fn parse_file_core(
     path: &Path,
     file_tag: &str,
@@ -999,6 +1026,7 @@ fn parse_file_core(
     start_offset: u64,
     initial_effort: &str,
     source_kind: &str,
+    fork_weak_cutoff_sec: Option<u64>,
 ) -> Option<ParseOutcome> {
     let meta = match fs::symlink_metadata(path) {
         Ok(v) => v,
@@ -1229,6 +1257,25 @@ fn parse_file_core(
         let speed = clean_speed(usage_obj);
         let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let request_id = obj.get("requestId").and_then(Value::as_str).unwrap_or("");
+        if msg_id.is_empty()
+            && request_id.is_empty()
+            && fork_weak_cutoff_sec.is_some_and(|cutoff| current_ts <= cutoff)
+        {
+            // Scrubbed fork-resume history replay: the original session already counted it.
+            if let Some(u) = line_uuid {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms: current_ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: false,
+                        request_start_ms: None,
+                    },
+                );
+            }
+            continue;
+        }
         let explicit_session = obj
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1391,6 +1438,111 @@ fn cursor_guard(path: &Path, offset: u64) -> io::Result<String> {
     Ok(hex_hash(&sample))
 }
 
+/// Local fork-session registry written by `claude-relay.ps1` before a cross-account
+/// `--resume <id> --fork-session`; it never lives inside a Claude `.jsonl`.
+const FORK_IGNORE_FILE: &str = "fork-ignore-sessions.json";
+const FORK_IGNORE_MAX_BYTES: u64 = 256 * 1024;
+const FORK_IGNORE_TTL_SEC: u64 = 7 * 24 * 3600;
+const FORK_IGNORE_FUTURE_SKEW_SEC: u64 = 300;
+const FORK_IGNORE_MAX_ID_LEN: usize = 128;
+
+/// Read-only scan context derived from `<app_data>/handoff/fork-ignore-sessions.json`.
+/// An empty value (missing, oversized, linked or malformed registry) keeps every legacy rule.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ForkIgnore {
+    sessions: HashSet<String>,
+    weak_cutoff_sec: Option<u64>,
+}
+
+impl ForkIgnore {
+    pub(super) fn load(vault: &Path, clock: u64) -> Self {
+        vault
+            .parent()
+            .map(|app_data| {
+                Self::load_file(&app_data.join("handoff").join(FORK_IGNORE_FILE), clock)
+            })
+            .unwrap_or_default()
+    }
+
+    fn load_file(path: &Path, clock: u64) -> Self {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if crate::cleaner::linked(&meta) || !meta.is_file() || meta.len() > FORK_IGNORE_MAX_BYTES
+        {
+            return Self::default();
+        }
+        let Ok(file) = File::open(path) else {
+            return Self::default();
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(FORK_IGNORE_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > FORK_IGNORE_MAX_BYTES
+        {
+            return Self::default();
+        }
+        Self::parse(&bytes, clock)
+    }
+
+    /// Only `schema==1` entries registered within the last 7 days (and at most 5 minutes in the
+    /// future) are active. Any structural error yields an empty registry instead of an error.
+    pub(super) fn parse(bytes: &[u8], clock: u64) -> Self {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+            return Self::default();
+        };
+        if root.get("schema").and_then(Value::as_u64) != Some(1) {
+            return Self::default();
+        }
+        let Some(entries) = root.get("entries").and_then(Value::as_array) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        for entry in entries {
+            let Some(id) = entry
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= FORK_IGNORE_MAX_ID_LEN
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            else {
+                continue;
+            };
+            let Some(created) = entry.get("created_at_sec").and_then(Value::as_u64) else {
+                continue;
+            };
+            if created > clock.saturating_add(FORK_IGNORE_FUTURE_SKEW_SEC)
+                || clock.saturating_sub(created) > FORK_IGNORE_TTL_SEC
+            {
+                continue;
+            }
+            out.sessions.insert(id.to_ascii_lowercase());
+            out.weak_cutoff_sec = Some(out.weak_cutoff_sec.map_or(created, |c| c.max(created)));
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn weak_cutoff_sec(&self) -> Option<u64> {
+        self.weak_cutoff_sec
+    }
+
+    pub(super) fn skips(&self, path: &Path) -> bool {
+        !self.sessions.is_empty()
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| self.sessions.contains(&stem.to_ascii_lowercase()))
+    }
+}
+
+#[cfg(test)]
 fn scan_dir(
     dir: &Path,
     depth: usize,
@@ -1399,6 +1551,29 @@ fn scan_dir(
     cache: &mut Vec<CursorUpdate>,
     known: &HashMap<String, FileCursor>,
     source_kind: &str,
+) {
+    scan_dir_with(
+        dir,
+        depth,
+        events,
+        warnings,
+        cache,
+        known,
+        source_kind,
+        &ForkIgnore::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dir_with(
+    dir: &Path,
+    depth: usize,
+    events: &mut HashMap<String, Event>,
+    warnings: &mut Vec<String>,
+    cache: &mut Vec<CursorUpdate>,
+    known: &HashMap<String, FileCursor>,
+    source_kind: &str,
+    fork: &ForkIgnore,
 ) {
     if depth > MAX_DEPTH {
         warnings.push("partial_scan".into());
@@ -1429,8 +1604,22 @@ fn scan_dir(
                 warnings.push("partial_scan".into());
                 continue;
             }
-            scan_dir(&path, depth + 1, events, warnings, cache, known, source_kind);
+            scan_dir_with(
+                &path,
+                depth + 1,
+                events,
+                warnings,
+                cache,
+                known,
+                source_kind,
+                fork,
+            );
         } else if meta.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+            if fork.skips(&path) {
+                // Registered scrubbed fork transcript: its history was counted in the source
+                // session, so it never produces events (nor a cursor) while registered.
+                continue;
+            }
             let tag = hex_hash(path.to_string_lossy().as_bytes());
             let mtime = meta
                 .modified()
@@ -1489,6 +1678,7 @@ fn scan_dir(
                 start_offset,
                 &initial_effort,
                 source_kind,
+                fork.weak_cutoff_sec,
             ) {
                 // Read failures retry from the old cursor. Invalid or oversized terminated
                 // lines are permanent in an append-only log, so their cursor is cached with a
@@ -1528,12 +1718,13 @@ fn ingest_projects(
     attribution::observe(conn, vault, home, clock);
     mark_external_gap(conn, vault, home);
     let known = load_cursors(conn);
+    let fork = ForkIgnore::load(vault, clock);
     let mut events = HashMap::new();
     let mut cache = Vec::new();
     let projects = home.join(".claude").join("projects");
     if let Ok(meta) = fs::symlink_metadata(&projects) {
         if meta.is_dir() && !crate::cleaner::linked(&meta) && private::safe(&projects).is_ok() {
-            scan_dir(
+            scan_dir_with(
                 &projects,
                 0,
                 &mut events,
@@ -1541,6 +1732,7 @@ fn ingest_projects(
                 &mut cache,
                 &known,
                 "main",
+                &fork,
             );
         }
     }
@@ -1550,13 +1742,14 @@ fn ingest_projects(
     if persist_scan(conn, events, boundaries.as_slice(), &cache).is_err() {
         warnings.push("partial_scan".into());
     }
-    ingest_live_slots(conn, vault, &known, warnings);
+    ingest_live_slots(conn, vault, &known, &fork, warnings);
 }
 
 fn ingest_live_slots(
     conn: &Connection,
     vault: &Path,
     known: &HashMap<String, FileCursor>,
+    fork: &ForkIgnore,
     warnings: &mut Vec<String>,
 ) {
     let Some(slots_root) = vault.parent().map(|app_dir| app_dir.join("cli-slots")) else {
@@ -1621,7 +1814,7 @@ fn ingest_live_slots(
         }
         let mut slot_events = HashMap::new();
         let mut slot_cache = Vec::new();
-        scan_dir(
+        scan_dir_with(
             &slot_projects,
             0,
             &mut slot_events,
@@ -1629,6 +1822,7 @@ fn ingest_live_slots(
             &mut slot_cache,
             known,
             "slot",
+            fork,
         );
         if slot_events.is_empty() && slot_cache.is_empty() {
             continue;
@@ -2472,7 +2666,8 @@ pub(crate) fn collect_slot_usage(vault: &Path, slot_dir: &Path, account_key: &st
     let mut warnings = Vec::new();
     let mut cache = Vec::new();
     let known = load_cursors(&conn);
-    scan_dir(
+    let fork = ForkIgnore::load(vault, now());
+    scan_dir_with(
         &projects,
         0,
         &mut events,
@@ -2480,6 +2675,7 @@ pub(crate) fn collect_slot_usage(vault: &Path, slot_dir: &Path, account_key: &st
         &mut cache,
         &known,
         "slot",
+        &fork,
     );
     let event_count = events.len();
     if persist_scan_with_resolver(&conn, events, &cache, false, |_, _| {
@@ -2890,6 +3086,7 @@ pub(super) fn read_at_with_fallback(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_at_with_timezone_now(
     vault: &Path,
     home: &Path,
@@ -2993,7 +3190,7 @@ fn file_stamp(path: &Path) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn snapshot_cache_key(
+pub(super) fn snapshot_cache_key(
     vault: &Path,
     home: &Path,
     ledger: &Path,
@@ -3009,10 +3206,12 @@ fn snapshot_cache_key(
         file_stamp(&vault.join("identities.sqlite")).unwrap_or_else(|| "none".into());
     let banned_stamp =
         file_stamp(&vault.join(super::banned::FILE_NAME)).unwrap_or_else(|| "none".into());
+    // Account plan/quota projections and slot badges read these side files during aggregation.
+    let side_stamp = snapshot_side_stamp(vault);
     let live = live_account_key(vault, home).unwrap_or_default();
     Some(hex_hash(
         format!(
-            "{}\0{ledger_stamp}\0{catalog_stamp}\0{banned_stamp}\0{live}\0{period}\0{}\0{offset}\0{}\0{}\0{}",
+            "{}\0{ledger_stamp}\0{catalog_stamp}\0{banned_stamp}\0{side_stamp}\0{live}\0{period}\0{}\0{offset}\0{}\0{}\0{}",
             ledger.to_string_lossy(),
             account_id.unwrap_or("*"),
             fallback_name.unwrap_or(""),
@@ -3021,6 +3220,44 @@ fn snapshot_cache_key(
         )
         .as_bytes(),
     ))
+}
+
+/// Stamps of the non-ledger inputs consumed by `aggregate_snapshot`: `<app_data>/quota_ledger.json`
+/// (`profile::read_ledger_root`), `<vault>/quota_web_metadata.json` (`online::read_metadata_root`),
+/// `<vault>/manual_subscriptions.json` (`subscription::read_store`) and every
+/// `<app_data>/cli-slots/<id>/.slot-lease.json` (stamp plus mtime freshness for `slot_active`).
+fn snapshot_side_stamp(vault: &Path) -> String {
+    let stamp = |path: &Path| file_stamp(path).unwrap_or_else(|| "none".into());
+    let mut parts = vec![
+        stamp(&vault.join("quota_web_metadata.json")),
+        stamp(&vault.join(super::subscription::FILE_NAME)),
+    ];
+    let Some(app_data) = vault.parent() else {
+        return parts.join("\0");
+    };
+    parts.push(stamp(&app_data.join("quota_ledger.json")));
+    let slots_root = app_data.join("cli-slots");
+    let mut leases: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&slots_root) {
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !super::valid_id(&id) {
+                continue;
+            }
+            let slot_dir = entry.path();
+            let fresh = super::orchestrator::slots::slot_lease_fresh_by_mtime(&slot_dir);
+            leases.push(format!(
+                "{id}={}:{}",
+                stamp(&slot_dir.join(".slot-lease.json")),
+                u8::from(fresh)
+            ));
+        }
+    }
+    leases.sort_unstable();
+    parts.push(leases.join(","));
+    parts.join("\0")
 }
 
 fn cached_snapshot(key: &str) -> Option<UsageSnapshot> {
@@ -3153,7 +3390,7 @@ fn aggregate_snapshot(
             }
         }
     }
-    attribution::append_registry(&conn, live.as_deref(), &mut account_map, &mut key_to_id);
+    attribution::append_registry(conn, live.as_deref(), &mut account_map, &mut key_to_id);
     if !unbound_accounts.is_empty() {
         warnings.push("attribution_gap".into());
     }
@@ -3181,7 +3418,7 @@ fn aggregate_snapshot(
                 None
             }
         });
-    let fallback_before = attribution::fallback_before(&conn, fallback_id.is_some())?;
+    let fallback_before = attribution::fallback_before(conn, fallback_id.is_some())?;
     let weak_from = start.unwrap_or(0).min(i64::MAX as u64) as i64;
     let weak_to = end
         .map(|e| e.saturating_sub(1))
@@ -3217,10 +3454,8 @@ fn aggregate_snapshot(
                 ))
             })
             .map_err(|_| "usage ledger unavailable")?;
-        for row in mapped {
-            if let Ok(x) = row {
-                rows.push(x);
-            }
+        for x in mapped.flatten() {
+            rows.push(x);
         }
     }
     let mut totals = UsageTotals::default();
@@ -3517,7 +3752,7 @@ fn aggregate_snapshot(
                 .map(|a| a.name.clone())
         });
         let (unassigned_requests, unassigned_tokens) =
-            count_unassigned_events(&conn, |owner| key_to_id.contains_key(owner));
+            count_unassigned_events(conn, |owner| key_to_id.contains_key(owner));
         UsageAttributionConfig {
             fallback_account_id: effective_id,
             fallback_account_name,

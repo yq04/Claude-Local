@@ -278,29 +278,48 @@ impl Database {
         Ok(())
     }
     pub fn compact(&mut self) -> Result<(), String> {
-        if self.get("recovery")?.is_some() {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        let recovery: Option<String> = tx
+            .query_row("SELECT value FROM state WHERE key='recovery'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(error)?;
+        if recovery.is_some() {
             return Ok(());
         }
-        let records = self.records()?;
-        let tx = self.connection.transaction().map_err(error)?;
+        let records: Vec<(String, bool, Option<String>)> = {
+            let mut query = tx
+                .prepare("SELECT id,empty,account_key FROM identities ORDER BY saved_at DESC")
+                .map_err(error)?;
+            let rows = query
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            rows
+        };
         tx.execute("DELETE FROM identities WHERE empty != 0", [])
             .map_err(error)?;
         let mut seen = std::collections::HashMap::<String, String>::new();
-        for record in records.into_iter().filter(|r| !r.empty) {
-            if let Some(key) = record.account_key.filter(|k| !k.is_empty()) {
+        for (rec_id, _empty, account_key) in records.into_iter().filter(|(_, e, _)| !*e) {
+            if let Some(key) = account_key.filter(|k| !k.is_empty()) {
                 if let Some(id) = seen.get(&key) {
-                    super::browser_link::merge(&tx, &record.id, id)?;
+                    super::browser_link::merge(&tx, &rec_id, id)?;
                     tx.execute(
                         "UPDATE state SET value=?2 WHERE key='active' AND value=?1",
-                        params![record.id, id],
+                        params![rec_id, id],
                     )
                     .map_err(error)?;
-                    tx.execute("DELETE FROM identity_summaries WHERE id=?1", [&record.id])
+                    tx.execute("DELETE FROM identity_summaries WHERE id=?1", [&rec_id])
                         .map_err(error)?;
-                    tx.execute("DELETE FROM identities WHERE id=?1", [record.id])
+                    tx.execute("DELETE FROM identities WHERE id=?1", [&rec_id])
                         .map_err(error)?;
                 } else {
-                    seen.insert(key, record.id);
+                    seen.insert(key, rec_id);
                 }
             }
         }
@@ -397,7 +416,11 @@ impl Database {
     pub fn pending(&mut self, record: &Record, target: &str) -> Result<(), String> {
         let saved_at = i64::try_from(record.saved_at).map_err(|_| "身份元数据无效。")?;
         let bytes = i64::try_from(record.bytes).map_err(|_| "身份元数据无效。")?;
-        let tx = self.connection.transaction().map_err(error)?;
+        let warming_active = self.current_browser_is_warming().unwrap_or(false);
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
         let existed: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM identities WHERE id=?1)",
@@ -437,7 +460,7 @@ impl Database {
             )
             .map_err(error)?;
         }
-        super::browser_link::pending(&tx, record, target)?;
+        super::browser_link::pending(&tx, record, target, warming_active)?;
         tx.commit().map_err(error)
     }
     pub(super) fn abort_pending(
@@ -446,7 +469,10 @@ impl Database {
         record_id: &str,
         target: &str,
     ) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
         if let Some(prev) = &snap.prior_record {
             let saved_at = i64::try_from(prev.saved_at).map_err(|_| "身份元数据无效。")?;
             let bytes = i64::try_from(prev.bytes).map_err(|_| "身份元数据无效。")?;
@@ -527,7 +553,10 @@ impl Database {
         transient_id: &str,
         restored_empty: bool,
     ) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
         let previous_slot: Option<String> = tx
             .query_row(
                 "SELECT value FROM state WHERE key='browser.previous'",
@@ -592,8 +621,20 @@ impl Database {
         active: &str,
         pending_device_id: Option<&str>,
     ) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
-        super::browser_link::complete(&tx, active)?;
+        self.complete_with_pending_and_state(active, pending_device_id, &[])
+    }
+    pub(super) fn complete_with_pending_and_state(
+        &mut self,
+        active: &str,
+        pending_device_id: Option<&str>,
+        extra_state: &[(&str, Option<&str>)],
+    ) -> Result<(), String> {
+        let warming_active = self.current_browser_is_warming().unwrap_or(false);
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        super::browser_link::complete(&tx, active, warming_active)?;
         let pending_target: Option<String> = tx
             .query_row("SELECT value FROM state WHERE key='target'", [], |row| {
                 row.get(0)
@@ -634,10 +675,25 @@ impl Database {
                 .map_err(error)?;
             }
         }
+        for (key, value) in extra_state {
+            match value {
+                Some(v) => {
+                    tx.execute("INSERT OR REPLACE INTO state VALUES(?1,?2)", params![key, v])
+                        .map_err(error)?;
+                }
+                None => {
+                    tx.execute("DELETE FROM state WHERE key=?1", [key])
+                        .map_err(error)?;
+                }
+            }
+        }
         tx.commit().map_err(error)
     }
     pub fn forget(&mut self, id: &str) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
         if tx
             .execute("DELETE FROM identities WHERE id=?1", [id])
             .map_err(error)?
@@ -646,6 +702,8 @@ impl Database {
             return Err("身份不存在。".into());
         }
         tx.execute("DELETE FROM identity_summaries WHERE id=?1", [id])
+            .map_err(error)?;
+        tx.execute("DELETE FROM browser_bindings WHERE identity=?1", [id])
             .map_err(error)?;
         tx.execute(
             "UPDATE state SET value='current' WHERE key='active' AND value=?1",

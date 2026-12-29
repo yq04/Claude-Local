@@ -410,11 +410,14 @@ pub(crate) fn launch_scope_url_with_options_locked(
         .spawn()
         .map_err(|_| "无法启动已绑定的浏览器资料。")?;
     if !running {
-        super::launch::wait_scope_launch_ready(&profile, &mut child)?;
+        if let Err(err) = super::launch::wait_scope_launch_ready(&profile, &mut child) {
+            super::launch::cleanup_unverified_pending(&state, scope, &slot, child, true);
+            return Err(err);
+        }
         state.record_launched_config(scope, &slot, &desired);
     }
     super::kill_switch::on_managed_browser_spawned(app, &slot, true);
-    if let Some(t) = timings.as_deref_mut() {
+    if let Some(t) = timings {
         t.launch_spawn_ms = t_spawn.elapsed().as_millis() as u64;
     }
     std::thread::spawn(move || {

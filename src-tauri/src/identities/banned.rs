@@ -58,54 +58,66 @@ fn sanitize_entry(entry: BannedAccountEntry) -> BannedAccountEntry {
     }
 }
 
-pub fn read_store(vault: &Path) -> BannedIdentitiesFile {
-    let path = vault.join(FILE_NAME);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return BannedIdentitiesFile {
-            version: 1,
-            by_id: BTreeMap::new(),
-        };
-    };
-    if !meta.is_file()
-        || crate::cleaner::linked(&meta)
-        || meta.len() > MAX_STORE_BYTES
-        || super::private::safe(&path).is_err()
-    {
-        return BannedIdentitiesFile {
-            version: 1,
-            by_id: BTreeMap::new(),
-        };
+fn backup_corrupt_store(path: &Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = path.with_file_name(format!("{FILE_NAME}.corrupt.{ts}"));
+    if fs::symlink_metadata(&backup).is_err() {
+        let _ = fs::copy(path, &backup);
     }
-    let Ok(file) = fs::File::open(&path) else {
-        return BannedIdentitiesFile {
+}
+
+pub fn read_store(vault: &Path) -> BannedIdentitiesFile {
+    match read_store_strict(vault) {
+        Ok(store) => store,
+        Err(_) => BannedIdentitiesFile {
             version: 1,
             by_id: BTreeMap::new(),
-        };
-    };
+        },
+    }
+}
+
+/// Fail-closed read for security-critical gates (switch / slot acquire / write):
+/// returns `Ok(empty)` only on `NotFound`; preserves `.corrupt.<ts>` and returns `Err`
+/// on malformed JSON, unsupported schema, or transient I/O errors (never silently unbans).
+pub fn read_store_strict(vault: &Path) -> Result<BannedIdentitiesFile, String> {
+    let path = vault.join(FILE_NAME);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BannedIdentitiesFile {
+                version: 1,
+                by_id: BTreeMap::new(),
+            })
+        }
+        Err(_) => return Err("无法读取封禁归档记录。".into()),
+        Ok(meta)
+            if !meta.is_file()
+                || crate::cleaner::linked(&meta)
+                || meta.len() > MAX_STORE_BYTES =>
+        {
+            return Err("封禁归档记录无效。".into())
+        }
+        Ok(_) => (),
+    }
+    super::private::safe(&path)?;
     let mut bytes = Vec::new();
-    if file
+    fs::File::open(&path)
+        .map_err(|_| "无法读取封禁归档记录。")?
         .take(MAX_STORE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_STORE_BYTES
-    {
-        return BannedIdentitiesFile {
-            version: 1,
-            by_id: BTreeMap::new(),
-        };
+        .map_err(|_| "无法读取封禁归档记录。")?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("封禁归档记录无效。".into());
     }
-    let Ok(parsed) = serde_json::from_slice::<BannedIdentitiesFile>(&bytes) else {
-        return BannedIdentitiesFile {
-            version: 1,
-            by_id: BTreeMap::new(),
-        };
+    let parsed = match serde_json::from_slice::<BannedIdentitiesFile>(&bytes) {
+        Ok(v) if v.version == 1 => v,
+        _ => {
+            backup_corrupt_store(&path);
+            return Err("封禁归档记录损坏，已备份原文件并拒绝静默解封。".into());
+        }
     };
-    if parsed.version != 1 {
-        return BannedIdentitiesFile {
-            version: 1,
-            by_id: BTreeMap::new(),
-        };
-    }
     let mut clean = BannedIdentitiesFile {
         version: 1,
         by_id: BTreeMap::new(),
@@ -115,7 +127,11 @@ pub fn read_store(vault: &Path) -> BannedIdentitiesFile {
             clean.by_id.insert(id, sanitize_entry(entry));
         }
     }
-    clean
+    Ok(clean)
+}
+
+pub fn load_ids_strict(vault: &Path) -> Result<BTreeSet<String>, String> {
+    Ok(read_store_strict(vault)?.by_id.into_keys().collect())
 }
 
 pub(crate) fn read_store_checked(vault: &Path) -> Result<BannedIdentitiesFile, String> {
@@ -147,14 +163,20 @@ pub(crate) fn read_store_checked(vault: &Path) -> Result<BannedIdentitiesFile, S
     if bytes.len() as u64 > MAX_STORE_BYTES {
         return Err("封禁归档记录无效。".into());
     }
-    let store: BannedIdentitiesFile =
-        serde_json::from_slice(&bytes).map_err(|_| "封禁归档记录无效。")?;
+    let store: BannedIdentitiesFile = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            backup_corrupt_store(&path);
+            return Err("封禁归档记录损坏，已备份原文件并拒绝静默解封。".into());
+        }
+    };
     if store.version != 1
         || store
             .by_id
             .iter()
             .any(|(id, entry)| !super::valid_id(id) || &sanitize_entry(entry.clone()) != entry)
     {
+        backup_corrupt_store(&path);
         return Err("封禁归档记录无效。".into());
     }
     Ok(store)
@@ -233,7 +255,9 @@ pub fn remove_record_entry(vault: &Path, record_id: &str) {
     if !super::valid_id(record_id) || !vault.join(FILE_NAME).exists() {
         return;
     }
-    let mut store = read_store(vault);
+    let Ok(mut store) = read_store_strict(vault) else {
+        return;
+    };
     if store.by_id.remove(record_id).is_some() {
         let _ = write_store(vault, &store);
     }
@@ -242,6 +266,7 @@ pub fn remove_record_entry(vault: &Path, record_id: &str) {
 /// Core mutation executed while holding Cleaner gate and `.orchestrate.lock`.
 /// Returns the target record's `quota_identity` (if known) so the caller can also
 /// notify an in-memory `WakeupOwner` when running inside Tauri.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_banned_locked(
     app_data_dir: &Path,
     vault: &Path,

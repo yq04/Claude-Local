@@ -101,7 +101,14 @@ function Get-SafeProp {
     if ($null -eq $Obj) { return $Default }
     foreach ($n in $Names) {
         if ($Obj -is [System.Collections.IDictionary]) {
-            if ($Obj.Contains($n) -and $null -ne $Obj[$n]) {
+            $hasKey = if ($Obj -is [System.Collections.Specialized.OrderedDictionary]) {
+                $Obj.Contains($n)
+            } elseif ($null -ne $Obj.PSObject.Methods['ContainsKey']) {
+                $Obj.ContainsKey($n)
+            } else {
+                $Obj.Contains($n)
+            }
+            if ($hasKey -and $null -ne $Obj[$n]) {
                 return $Obj[$n]
             }
         } else {
@@ -158,7 +165,9 @@ function Resolve-ClaudeExe {
 function Format-WinCmdArg {
     param([string]$Arg)
     if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
-    if ($Arg -notmatch '[\s"]') { return $Arg }
+    # Quote cmd.exe metacharacters too: npm/bun `claude.cmd` shims re-parse the line via `cmd /d /s /c`,
+    # where an unquoted & | < > ^ ( ) would split, redirect or escape the command.
+    if ($Arg -notmatch '[\s"&|<>^%!()]') { return $Arg }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('"')
     $backslashes = 0
@@ -956,9 +965,11 @@ function Read-JsonlTailLines {
                 continue
             }
             if (($completeCount -eq 0) -and ($endIdx -ge 0)) {
-                # Single >4MiB trailing line with no internal newline: preserve tail slice for partial-JSON marker guards.
+                # Single >4MiB trailing line with no internal newline. Its head (record type and error
+                # markers) is outside the window, so tag the slice as truncated: every partial-JSON guard
+                # fails closed on it instead of matching quoted text inside a large tool output.
                 $fallbackLine = ([string]$parts[$endIdx]).TrimEnd("`r")
-                if ($fallbackLine) { return [string[]]@($fallbackLine) }
+                if ($fallbackLine) { return [string[]]@('[jsonl-tail-truncated] ' + $fallbackLine) }
                 return @()
             }
             $takeStart = [Math]::Max($firstIdx, ($endIdx - $MaxTail + 1))
@@ -1023,20 +1034,24 @@ function Test-PartialJsonLineHasRateLimit {
     <#
     .SYNOPSIS
         Guard unparseable JSONL tail lines against metadata/prose rate-limit false positives.
+    .NOTES
+        A line that does not begin with '{' is a mid-record slice (for example the tail window of a
+        >4 MiB single-line tool output). Its record type and error markers are unknowable, so it
+        fails closed instead of matching free text that may merely quote a rate-limit message.
     #>
     param([string]$RawLine)
     if (-not $RawLine) { return $false }
-    if ($RawLine.TrimStart().StartsWith('{')) {
-        if ($RawLine -match $script:RelayPartialSkipTypePattern) {
-            return $false
-        }
-        if (-not ($RawLine -match $script:RelayPartialErrorMarkerPattern)) {
-            return $false
-        }
-        if ($RawLine -match '(?i)(?:"apiErrorStatus"\s*:\s*429|"error"\s*:\s*"rate_limit")') {
-            return $true
-        }
-        return ($RawLine -match $script:RelayRatePattern)
+    if (-not $RawLine.TrimStart().StartsWith('{')) {
+        return $false
+    }
+    if ($RawLine -match $script:RelayPartialSkipTypePattern) {
+        return $false
+    }
+    if (-not ($RawLine -match $script:RelayPartialErrorMarkerPattern)) {
+        return $false
+    }
+    if ($RawLine -match '(?i)(?:"apiErrorStatus"\s*:\s*429|"error"\s*:\s*"rate_limit")') {
+        return $true
     }
     return ($RawLine -match $script:RelayRatePattern)
 }
@@ -1158,17 +1173,18 @@ function Test-TranscriptRateLimited {
 function Test-PartialJsonLineHasAuthFailure {
     param([string]$RawLine)
     if (-not $RawLine) { return $false }
-    if ($RawLine.TrimStart().StartsWith('{')) {
-        if ($RawLine -match $script:RelayPartialSkipTypePattern) {
-            return $false
-        }
-        if (-not ($RawLine -match $script:RelayPartialErrorMarkerPattern)) {
-            return $false
-        }
-        if ($RawLine -match '(?i)(?:"apiErrorStatus"\s*:\s*(?:401|403)|"error"\s*:\s*"(?:authentication_failed|authentication_error|invalid_grant)")') {
-            return $true
-        }
-        return ($RawLine -match $script:RelayAuthFailurePattern)
+    # Fail closed on mid-record slices: a false auth_failure quarantines a healthy account for 5h.
+    if (-not $RawLine.TrimStart().StartsWith('{')) {
+        return $false
+    }
+    if ($RawLine -match $script:RelayPartialSkipTypePattern) {
+        return $false
+    }
+    if (-not ($RawLine -match $script:RelayPartialErrorMarkerPattern)) {
+        return $false
+    }
+    if ($RawLine -match '(?i)(?:"apiErrorStatus"\s*:\s*(?:401|403)|"error"\s*:\s*"(?:authentication_failed|authentication_error|invalid_grant)")') {
+        return $true
     }
     return ($RawLine -match $script:RelayAuthFailurePattern)
 }
@@ -1323,7 +1339,7 @@ function Test-TranscriptAutoContinueNotice {
                 ($rawLine -match '(?i)continuing automatically')) {
                 return $true
             }
-        } elseif ($rawLine -match '(?i)continuing automatically') {
+        } elseif ((-not $rawLine.StartsWith('[jsonl-tail-truncated]')) -and ($rawLine -match '(?i)continuing automatically')) {
             return $true
         }
     }
@@ -1726,6 +1742,38 @@ $script:RelayProtectedNoProxyDomains = @(
     'segment.com', 'anthropic-api.com', 'a-cdn.claude.ai'
 )
 
+# Official Anthropic AS399358 IPv4 egress ranges: a NO_PROXY entry overlapping them is a direct-IP bypass.
+$script:RelayProtectedIpv4Ranges = @(
+    @('160.79.104.0', 21),
+    @('153.61.208.0', 20),
+    @('153.61.224.0', 22)
+)
+
+function Test-RelayProtectedIpToken {
+    param([string]$Token)
+    if (-not $Token) { return $false }
+    $ipMatch = [regex]::Match($Token, '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?$')
+    if (-not $ipMatch.Success) { return $false }
+    [uint64]$ipVal = 0
+    for ($g = 1; $g -le 4; $g++) {
+        $oct = [int]$ipMatch.Groups[$g].Value
+        if ($oct -gt 255) { return $false }
+        $ipVal = ($ipVal * 256) + [uint64]$oct
+    }
+    $bits = if ($ipMatch.Groups[5].Success) { [int]$ipMatch.Groups[5].Value } else { 32 }
+    if ($bits -gt 32) { return $false }
+    $blockSize = [uint64][Math]::Pow(2, 32 - $bits)
+    $tokStart = $ipVal - ($ipVal % $blockSize)
+    $tokEnd = $tokStart + $blockSize - 1
+    foreach ($range in $script:RelayProtectedIpv4Ranges) {
+        [uint64]$rangeStart = 0
+        foreach ($octText in ([string]$range[0] -split '\.')) { $rangeStart = ($rangeStart * 256) + [uint64]$octText }
+        $rangeEnd = $rangeStart + [uint64][Math]::Pow(2, 32 - [int]$range[1]) - 1
+        if (($tokStart -le $rangeEnd) -and ($tokEnd -ge $rangeStart)) { return $true }
+    }
+    return $false
+}
+
 function Test-RelayNoProxySafe {
     param([string]$Raw)
     $trimmed = if ($Raw) { $Raw.Trim() } else { '' }
@@ -1755,8 +1803,9 @@ function Test-RelayNoProxySafe {
                 $hostPart = $tok
             }
         }
-        $clean = $hostPart.TrimStart('*').TrimStart('.')
+        $clean = $hostPart.TrimStart('*').TrimStart('.').TrimEnd('.')
         if (-not $clean) { return $false }
+        if (Test-RelayProtectedIpToken $clean) { return $false }
         if ((-not $hasPort) -and ($clean -eq 'localhost')) {
             $hasLocalhost = $true
         } elseif ((-not $hasPort) -and ($clean -eq '127.0.0.1' -or $clean -eq '127.0.0.0/8')) {
@@ -1801,8 +1850,9 @@ function Merge-RelaySafeNoProxy {
             } else {
                 ($lower -split ':')[0]
             }
-            $clean = $hostPart.TrimStart('*').TrimStart('.')
+            $clean = $hostPart.TrimStart('*').TrimStart('.').TrimEnd('.')
             if (-not $clean) { continue }
+            if (Test-RelayProtectedIpToken $clean) { continue }
             $isProtected = $false
             foreach ($p in $script:RelayProtectedNoProxyDomains) {
                 if ($clean -eq $p -or $clean.EndsWith('.' + $p) -or $p.EndsWith('.' + $clean)) { $isProtected = $true; break }
@@ -1868,7 +1918,7 @@ function Read-MergedUserSettingsForProxy {
                         throw ("Refusing to start: user --settings defines SOCKS proxy key '{0}' conflicting with HTTP proxy pinning." -f $topKey)
                     }
                     $userNorm = Normalize-HttpProxyUri $valStr
-                    if ((-not $userNorm) -or ($NormalizedProxy -and ($userNorm -ine $NormalizedProxy))) {
+                    if ((-not $userNorm) -or ($NormalizedProxy -and ((Get-CanonicalProxyEndpointKey $userNorm) -ine (Get-CanonicalProxyEndpointKey $NormalizedProxy)))) {
                         throw ("Refusing to start: user --settings proxy '{0}' conflicts with active slot proxy '{1}'." -f $valStr, $NormalizedProxy)
                     }
                 }
@@ -1895,7 +1945,7 @@ function Read-MergedUserSettingsForProxy {
                         throw ("Refusing to start: user --settings env.{0} defines SOCKS proxy conflicting with HTTP proxy pinning." -f $ek)
                     }
                     $userNorm = Normalize-HttpProxyUri $valStr
-                    if ((-not $userNorm) -or ($NormalizedProxy -and ($userNorm -ine $NormalizedProxy))) {
+                    if ((-not $userNorm) -or ($NormalizedProxy -and ((Get-CanonicalProxyEndpointKey $userNorm) -ine (Get-CanonicalProxyEndpointKey $NormalizedProxy)))) {
                         throw ("Refusing to start: user --settings env.{0} ('{1}') conflicts with active slot proxy '{2}'." -f $ek, $valStr, $NormalizedProxy)
                     }
                 }
@@ -2042,8 +2092,11 @@ function Resolve-WorkingPythonPath {
             }
             $probePsi = New-Object System.Diagnostics.ProcessStartInfo
             if ($src -match '\.(cmd|bat)$') {
+                # Reject characters that cmd.exe cannot safely quote inside /d /s /c.
+                if ($src -match '["\r\n%]') { continue }
                 $probePsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-                $probePsi.Arguments = '/d /s /c "' + (Format-WinCmdArg $src) + ' -c "import sys; print(1)""'
+                $innerProbe = '"' + $src + '" -c "import sys; print(1)"'
+                $probePsi.Arguments = '/d /s /c "' + $innerProbe + '"'
             } else {
                 $probePsi.FileName = $src
                 $probePsi.Arguments = '-c "import sys; print(1)"'
@@ -2145,14 +2198,40 @@ def read_json_dict(path):
     except Exception:
         return None
 
-def read_stdin_utf8(max_bytes=1048576):
+def read_stdin_utf8(max_bytes=1048576, tail_bytes=65536, drain_cap=268435456):
+    """Return (head_text, tail_text, truncated); oversized payloads keep only a bounded tail window."""
     try:
         buf = getattr(sys.stdin, "buffer", None)
-        if buf is not None:
-            return buf.read(max_bytes).decode("utf-8", errors="replace")
-        return sys.stdin.read(max_bytes)
+        if buf is None:
+            return sys.stdin.read(max_bytes), "", False
+        head = buf.read(max_bytes)
+        tail = b""
+        truncated = False
+        drained = 0
+        while drained < drain_cap:
+            chunk = buf.read(65536)
+            if not chunk:
+                break
+            truncated = True
+            drained += len(chunk)
+            tail = (tail + chunk)[-tail_bytes:]
+        return head.decode("utf-8", errors="replace"), tail.decode("utf-8", errors="replace"), truncated
     except Exception:
-        return ""
+        return "", "", False
+
+BG_KEY_RE = re.compile(r'"(?:background_tasks|session_crons)"\s*:\s*(\[\s*\]|null|\[)')
+
+def scan_bg_hint(head, tail, truncated):
+    """Recover has_bg from an unparseable payload; an oversized payload without the key defers (fail-safe)."""
+    found_key = False
+    for seg in (head, tail):
+        for m in BG_KEY_RE.finditer(seg or ""):
+            found_key = True
+            if m.group(1) == "[":
+                return True
+    if found_key:
+        return False
+    return bool(truncated)
 
 def _main():
     armed_pre = None
@@ -2161,7 +2240,7 @@ def _main():
         if not armed_pre or armed_pre.get("armed") is not True:
             sys.exit(0)
 
-    raw = read_stdin_utf8(1048576)
+    raw, raw_tail, raw_truncated = read_stdin_utf8(1048576)
     data = None
     if raw.strip():
         try:
@@ -2199,6 +2278,7 @@ def _main():
                 tpath = json.loads('"' + m_tp.group(1) + '"')
             except Exception:
                 tpath = ""
+        has_bg = scan_bg_hint(raw, raw_tail, raw_truncated)
 
     if expected_event == "PostToolUse" or event_name == "PostToolUse":
         armed = armed_pre if armed_pre is not None else read_json_dict(threshold_armed_path)
@@ -2345,18 +2425,18 @@ def _main():
 
     bullet_cls = "\u25cf\u2022\u23fa\ufffd?"
     bullet_prefix = r"^\s*(?:[" + bullet_cls + r"]{1,4}\s*)?"
+    # Structured error/error_details are authoritative. last_assistant_message is free model prose, so it is only
+    # accepted as a short (<=400 chars) message that starts with a known Claude Code synthetic error banner.
     auth_re = r"(authentication_failed|authentication_error|invalid_grant|oauth token has expired|login expired|please run /login|account has been disabled|organization has been disabled|violat(?:ed|ing) our (?:terms|usage|acceptable)|unsupported country|not available in your country|region[_\s-]?policy|api\s+error\s*:\s*(?:401|403)\b)"
-    auth_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:401|403)\b|authentication_failed|authentication_error|invalid_grant|oauth\s+token\s+has\s+expired|login\s+expired|account\s+has\s+been\s+disabled|organization\s+has\s+been\s+disabled|not\s+available\s+in\s+your\s+country|unsupported\s+country)"
+    auth_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:401|403)\b|oauth\s+token\s+has\s+expired\b|login\s+expired\b|(?:your\s+)?account\s+has\s+been\s+disabled\b|(?:your\s+)?organization\s+has\s+been\s+disabled\b|(?:claude(?:\s+code)?\s+is\s+)?not\s+available\s+in\s+your\s+(?:country|region)\b|invalid\s+api\s+key\b[^\n]{0,40}/login)"
     broad_re = r"(rate[_\s-]?limit|overloaded|billing_error|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)"
-    synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error)"
+    synthetic_banner_re = bullet_prefix + r"(?:api\s+error\s*:\s*(?:429|529)\b|you(?:'ve|\s+have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+|session\s+|usage\s+)?limit\b|(?:claude\s+)?(?:5-hour|weekly|session|usage)\s+limit\s+reached\b|spend\s+limit\s+reached\b|out\s+of\s+extra\s+usage\b|exceeded\s+your\s+current\s+quota\b|usage\s+credits\s+required\b|rate\s+limit(?:ed|\s+reached|\s+exceeded)\b)"
     err_details = (err + " " + details).strip().lower()
     last_stripped = last_msg.strip()
+    short_banner = bool(last_stripped) and len(last_stripped) <= 400
     is_auth = bool(err_details and re.search(auth_re, err_details))
-    if (not is_auth) and last_stripped:
-        if effective_event == "StopFailure":
-            is_auth = bool(re.search(auth_re, last_stripped.lower()))
-        elif len(last_stripped) <= 400:
-            is_auth = bool(re.search(auth_banner_re, last_stripped, re.IGNORECASE))
+    if (not is_auth) and short_banner:
+        is_auth = bool(re.search(auth_banner_re, last_stripped, re.IGNORECASE))
     if is_auth:
         write_atomic(trigger_path, {
             "reason": "auth_failure",
@@ -2367,11 +2447,8 @@ def _main():
         })
         sys.exit(0)
     is_rate = bool(err_details and re.search(broad_re, err_details))
-    if (not is_rate) and last_stripped:
-        if effective_event == "StopFailure":
-            is_rate = bool(re.search(broad_re, last_stripped.lower()))
-        elif len(last_stripped) <= 400:
-            is_rate = bool(re.search(synthetic_banner_re, last_stripped, re.IGNORECASE))
+    if (not is_rate) and short_banner:
+        is_rate = bool(re.search(synthetic_banner_re, last_stripped, re.IGNORECASE))
     if is_rate:
         write_atomic(trigger_path, {
             "reason": "rate_limit",
@@ -2456,6 +2533,8 @@ function Get-JsonProp($Obj, [string]$Name, $Default = $null) {
     if ($null -ne $p -and $null -ne $p.Value) { return $p.Value }
     return $Default
 }
+$script:StdinTail = ''
+$script:StdinTruncated = $false
 function Read-StdinUtf8([int]$MaxChars = 1048576) {
     try {
         if (-not [Console]::IsInputRedirected) { return '' }
@@ -2469,6 +2548,20 @@ function Read-StdinUtf8([int]$MaxChars = 1048576) {
                 $n = $sr.Read($buf, 0, $want)
                 if ($n -le 0) { break }
                 [void]$sb.Append($buf, 0, $n)
+            }
+            if ($sb.Length -ge $MaxChars) {
+                # Drain the oversized remainder with a bounded tail window so has_bg survives truncation.
+                $tailSb = New-Object System.Text.StringBuilder
+                $drained = [long]0
+                while ($drained -lt [long]268435456) {
+                    $n = $sr.Read($buf, 0, $buf.Length)
+                    if ($n -le 0) { break }
+                    $script:StdinTruncated = $true
+                    $drained += $n
+                    [void]$tailSb.Append($buf, 0, $n)
+                    if ($tailSb.Length -gt 131072) { [void]$tailSb.Remove(0, $tailSb.Length - 65536) }
+                }
+                $script:StdinTail = $tailSb.ToString()
             }
             return $sb.ToString()
         } finally {
@@ -2524,6 +2617,16 @@ if (($null -eq $parsedObj) -and ($ExpectedEvent -eq 'PostToolUse') -and $raw) {
     if ($head -match '"transcript_path"\s*:\s*"((?:[^"\\]|\\.)+)"') {
         try { $tpath = [string](('"' + $Matches[1] + '"') | ConvertFrom-Json) } catch { $tpath = '' }
     }
+    $bgKeySeen = $false
+    $bgNonEmpty = $false
+    foreach ($bgSeg in @($raw, $script:StdinTail)) {
+        if (-not $bgSeg) { continue }
+        foreach ($bgMatch in [regex]::Matches($bgSeg, '"(?:background_tasks|session_crons)"\s*:\s*(\[\s*\]|null|\[)')) {
+            $bgKeySeen = $true
+            if ($bgMatch.Groups[1].Value -eq '[') { $bgNonEmpty = $true }
+        }
+    }
+    if ($bgNonEmpty -or ((-not $bgKeySeen) -and $script:StdinTruncated)) { $hasBg = $true }
 }
 if (($ExpectedEvent -eq 'PostToolUse') -or ($eventName -eq 'PostToolUse')) {
     $armedObj = if ($null -ne $armedPre) { $armedPre } else { Read-SafeJson $ThresholdArmedPath }
@@ -2655,19 +2758,17 @@ if ($eventName -and $ExpectedEvent -and ($eventName -ne $ExpectedEvent)) { exit 
 $effectiveEvent = if ($ExpectedEvent) { $ExpectedEvent } else { $eventName }
 if ($effectiveEvent -notin @('StopFailure', 'Stop')) { exit 0 }
 $bulletPrefix = '^\s*(?:[\u25CF\u2022\u23FA\uFFFD?]{1,4}\s*)?'
+# Structured error/error_details are authoritative; last_assistant_message only counts as a short known CLI banner.
 $authBroadPattern = '(?i)(authentication_failed|authentication_error|invalid_grant|oauth token has expired|login expired|please run /login|account has been disabled|organization has been disabled|violat(?:ed|ing) our (?:terms|usage|acceptable)|unsupported country|not available in your country|region[_\s-]?policy|api\s+error\s*:\s*(?:401|403)\b)'
-$authBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:401|403)\b|authentication_failed|authentication_error|invalid_grant|oauth\s+token\s+has\s+expired|login\s+expired|account\s+has\s+been\s+disabled|organization\s+has\s+been\s+disabled|not\s+available\s+in\s+your\s+country|unsupported\s+country)'
+$authBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:401|403)\b|oauth\s+token\s+has\s+expired\b|login\s+expired\b|(?:your\s+)?account\s+has\s+been\s+disabled\b|(?:your\s+)?organization\s+has\s+been\s+disabled\b|(?:claude(?:\s+code)?\s+is\s+)?not\s+available\s+in\s+your\s+(?:country|region)\b|invalid\s+api\s+key\b[^\n]{0,40}/login)'
 $broadPattern = '(?i)(rate[_\s-]?limit|overloaded|billing_error|(?<!\d)429(?!\d)|api\s+error\s*:\s*529\b|hit your limit|hit your 5-hour limit|5-hour limit|5h limit|weekly limit|session limit reached|usage limit reached|spend limit|out of extra usage|exceeded your current quota|usage credits required)'
-$syntheticBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:429|529)\b|you(?:''ve| have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+)?limit|usage\s+limit\s+reached|session\s+limit\s+reached|spend\s+limit|out\s+of\s+extra\s+usage|exceeded\s+your\s+current\s+quota|usage\s+credits\s+required|rate[_\s-]?limit(?:_error)?|billing_error|overloaded_error)'
+$syntheticBannerPattern = '(?i)' + $bulletPrefix + '(?:api\s+error\s*:\s*(?:429|529)\b|you(?:''ve|\s+have)\s+hit\s+your\s+(?:5-hour\s+|weekly\s+|session\s+|usage\s+)?limit\b|(?:claude\s+)?(?:5-hour|weekly|session|usage)\s+limit\s+reached\b|spend\s+limit\s+reached\b|out\s+of\s+extra\s+usage\b|exceeded\s+your\s+current\s+quota\b|usage\s+credits\s+required\b|rate\s+limit(?:ed|\s+reached|\s+exceeded)\b)'
 $errDetails = ($err + ' ' + $details).Trim()
 $lastTrimmed = if ($lastMsg) { $lastMsg.Trim() } else { '' }
+$shortBanner = [bool]($lastTrimmed -and ($lastTrimmed.Length -le 400))
 $isAuthFail = [bool]($errDetails -and ($errDetails -match $authBroadPattern))
-if ((-not $isAuthFail) -and $lastTrimmed) {
-    if ($effectiveEvent -eq 'StopFailure') {
-        $isAuthFail = [bool]($lastTrimmed -match $authBroadPattern)
-    } elseif ($lastTrimmed.Length -le 400) {
-        $isAuthFail = [bool]($lastTrimmed -match $authBannerPattern)
-    }
+if ((-not $isAuthFail) -and $shortBanner) {
+    $isAuthFail = [bool]($lastTrimmed -match $authBannerPattern)
 }
 if ($isAuthFail) {
     Write-AtomicJson $TriggerPath @{
@@ -2680,12 +2781,8 @@ if ($isAuthFail) {
     exit 0
 }
 $isRateLimit = [bool]($errDetails -and ($errDetails -match $broadPattern))
-if ((-not $isRateLimit) -and $lastTrimmed) {
-    if ($effectiveEvent -eq 'StopFailure') {
-        $isRateLimit = [bool]($lastTrimmed -match $broadPattern)
-    } elseif ($lastTrimmed.Length -le 400) {
-        $isRateLimit = [bool]($lastTrimmed -match $syntheticBannerPattern)
-    }
+if ((-not $isRateLimit) -and $shortBanner) {
+    $isRateLimit = [bool]($lastTrimmed -match $syntheticBannerPattern)
 }
 if ($isRateLimit) {
     Write-AtomicJson $TriggerPath @{
@@ -3276,6 +3373,27 @@ function Test-HasLiveChildShellOrWork {
         if ($pName -match '^(?i)(agy|codex|pwsh|powershell|bash|sh|cmd)(\.exe)?$') {
             return $true
         }
+        if ($pName -match '^(?i)claude(\.exe)?$' -and $pCmd -match '(?i)--bg-pty-host') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-HasConfirmedBackgroundModalWork {
+    param(
+        [int]$ChildPid,
+        [string]$JsonlPath,
+        [datetime]$RunStartUtc = [DateTime]::MinValue
+    )
+    if (Test-HasUnfinishedSubagentMeta -JsonlPath $JsonlPath -RunStartUtc $RunStartUtc -ExternalOnly $false) {
+        return $true
+    }
+    if ($ChildPid -le 0) { return $false }
+    $descendants = Get-DescendantProcessInfo $ChildPid
+    foreach ($p in $descendants) {
+        $pName = [string]$p.Name
+        $pCmd = [string]$p.CommandLine
         if ($pName -match '^(?i)claude(\.exe)?$' -and $pCmd -match '(?i)--bg-pty-host') {
             return $true
         }
@@ -4452,7 +4570,14 @@ function Remove-ForkVisibleSensitiveText {
     }
     $t = Remove-RelayAndChineseSwitchMarkers -Text $t
     $t = Remove-HandoffAliasLiterals -Text $t -Literals $Aliases
+    $t = [regex]::Replace($t, '(?i)\bsk-ant-[A-Za-z0-9_\-]+', '[token]')
+    $t = [regex]::Replace($t, '(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}', 'Bearer [token]')
+    $t = [regex]::Replace($t, '\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*', '[token]')
     $t = [regex]::Replace($t, '(?i)[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+', '[email]')
+    $t = [regex]::Replace($t, '\b[0-9a-fA-F]{64}\b', '[redacted-hex]')
+    $t = [regex]::Replace($t, '(?i)\b[0-9a-f]{32}\b', '[id]')
+    $t = [regex]::Replace($t, '(?i)[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'']+', '~')
+    $t = [regex]::Replace($t, '(?i)/home/[^/\s"'']+', '~')
     return $t
 }
 
@@ -4588,11 +4713,82 @@ function Remove-TranscriptForkMarkers {
     return $Node
 }
 
+function Register-ForkIgnoreSession {
+    param(
+        [string]$AppDataDir,
+        [string]$SessionId
+    )
+    if (-not $AppDataDir -or -not $SessionId) { return $false }
+    $sid = $SessionId.Trim()
+    if ($sid.Length -eq 0 -or $sid.Length -gt 128 -or $sid -notmatch '^[A-Za-z0-9\-_]+$') { return $false }
+    $maxBytes = 262144
+    $ttlSec = [int64]604800
+    $nowSec = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    try {
+        if (-not (Test-Path -LiteralPath $AppDataDir)) {
+            [void](New-Item -ItemType Directory -Path $AppDataDir -Force)
+        }
+        $baseItem = Get-Item -LiteralPath $AppDataDir -Force -ErrorAction Stop
+        if ($baseItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $handoffDir = Join-Path $AppDataDir 'handoff'
+        if (Test-Path -LiteralPath $handoffDir) {
+            $dirItem = Get-Item -LiteralPath $handoffDir -Force -ErrorAction Stop
+            if ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        } else {
+            [void](New-Item -ItemType Directory -Path $handoffDir -Force)
+        }
+        $regPath = Join-Path $handoffDir 'fork-ignore-sessions.json'
+        $keptEntries = New-Object System.Collections.Generic.List[object]
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        [void]$seen.Add($sid)
+        $keptEntries.Add([ordered]@{ session_id = $sid; created_at_sec = $nowSec })
+        if (Test-Path -LiteralPath $regPath -PathType Leaf) {
+            $fi = Get-Item -LiteralPath $regPath -Force -ErrorAction SilentlyContinue
+            if ($null -ne $fi -and (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and $fi.Length -le $maxBytes) {
+                try {
+                    $utf8 = New-Object System.Text.UTF8Encoding($false)
+                    $raw = [System.IO.File]::ReadAllText($regPath, $utf8)
+                    $parsed = ConvertFrom-RelayJsonObject $raw
+                    $schemaVal = Get-SafeProp $parsed @('schema') $null
+                    $oldEntries = Get-SafeProp $parsed @('entries') $null
+                    if ($null -ne $schemaVal -and [int]$schemaVal -eq 1 -and $null -ne $oldEntries) {
+                        foreach ($ent in @($oldEntries)) {
+                            $eid = ([string](Get-SafeProp $ent @('session_id') '')).Trim()
+                            $ecreated = Get-SafeProp $ent @('created_at_sec') $null
+                            if (-not $eid -or $eid.Length -gt 128 -or $eid -notmatch '^[A-Za-z0-9\-_]+$' -or $null -eq $ecreated) { continue }
+                            $ecreatedSec = [int64]$ecreated
+                            if (($nowSec - $ecreatedSec) -gt $ttlSec -or $ecreatedSec -gt ($nowSec + 300)) { continue }
+                            if ($seen.Add($eid)) {
+                                $keptEntries.Add([ordered]@{ session_id = $eid; created_at_sec = $ecreatedSec })
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $entriesList = $keptEntries
+        while ($entriesList.Count -gt 1) {
+            $candPayload = [ordered]@{ schema = 1; entries = @($entriesList.ToArray()) }
+            $candJson = (($candPayload | ConvertTo-Json -Depth 6 -Compress) -replace "`r`n", "`n") + "`n"
+            if ($utf8NoBom.GetByteCount($candJson) -le $maxBytes) { break }
+            $entriesList.RemoveAt($entriesList.Count - 1)
+        }
+        $finalPayload = [ordered]@{ schema = 1; entries = @($entriesList.ToArray()) }
+        Write-RelayAtomicJsonFile -Path $regPath -Obj $finalPayload
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function New-ScrubbedForkTranscript {
-    param([string]$SourceJsonl, [string[]]$Aliases = @())
+    param([string]$SourceJsonl, [string[]]$Aliases = @(), [string]$AppDataDir = '')
     if ((-not $SourceJsonl) -or (-not (Test-Path -LiteralPath $SourceJsonl -PathType Leaf))) { return $null }
     $srcItem = Get-Item -LiteralPath $SourceJsonl -Force -ErrorAction SilentlyContinue
     if ($null -eq $srcItem -or (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $null }
+    # Cap in-memory parse to prevent OOM hangs on multi-hundred-MB transcripts; caller falls back to clean_handoff.
+    if ($srcItem.Length -gt 67108864) { return $null }
     $newId = [guid]::NewGuid().ToString()
     $destPath = Join-Path (Split-Path -Parent $SourceJsonl) ($newId + '.jsonl')
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -4721,7 +4917,15 @@ function New-ScrubbedForkTranscript {
             }
             $origUuid = [string](Get-SafeProp $obj @('uuid') '')
             $origParent = [string](Get-SafeProp $obj @('parentUuid') '')
+            $origLogicalParent = [string](Get-SafeProp $obj @('logicalParentUuid') '')
+            $origSrcToolAst = [string](Get-SafeProp $obj @('sourceToolAssistantUUID') '')
+            $origLeafUuid = [string](Get-SafeProp $obj @('leafUuid') '')
+            $origLastRowUuid = [string](Get-SafeProp $obj @('lastRowUuid') '')
             $parentWasKept = [bool]($origParent -and $keptOrigUuids.Contains($origParent))
+            $logicalParentWasKept = [bool]($origLogicalParent -and $keptOrigUuids.Contains($origLogicalParent))
+            $srcToolAstWasKept = [bool]($origSrcToolAst -and $keptOrigUuids.Contains($origSrcToolAst))
+            $leafWasKept = [bool]($origLeafUuid -and $keptOrigUuids.Contains($origLeafUuid))
+            $lastRowWasKept = [bool]($origLastRowUuid -and $keptOrigUuids.Contains($origLastRowUuid))
             $clean = Remove-TranscriptForkMarkers -Node $obj -Aliases $effectiveAliases -ToolIdMap $toolIdMap -UuidMap $uuidMap -NewSessionId $newId
             if ($null -ne $clean.PSObject.Properties['sessionId']) { $clean.sessionId = $newId }
             if ($null -ne $clean.PSObject.Properties['session_id']) { $clean.session_id = $newId }
@@ -4729,6 +4933,20 @@ function New-ScrubbedForkTranscript {
                 if (-not $parentWasKept) {
                     $clean.parentUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
                 }
+            }
+            if ($origLogicalParent -and ($null -ne $clean.PSObject.Properties['logicalParentUuid'])) {
+                if (-not $logicalParentWasKept) {
+                    $clean.logicalParentUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
+                }
+            }
+            if ($origSrcToolAst -and (-not $srcToolAstWasKept) -and ($null -ne $clean.PSObject.Properties['sourceToolAssistantUUID'])) {
+                $clean.PSObject.Properties.Remove('sourceToolAssistantUUID')
+            }
+            if ($origLeafUuid -and (-not $leafWasKept) -and ($null -ne $clean.PSObject.Properties['leafUuid'])) {
+                $clean.leafUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
+            }
+            if ($origLastRowUuid -and (-not $lastRowWasKept) -and ($null -ne $clean.PSObject.Properties['lastRowUuid'])) {
+                $clean.lastRowUuid = if ($lastKeptMappedUuid) { $lastKeptMappedUuid } else { $null }
             }
             if ($origUuid) { [void]$keptOrigUuids.Add($origUuid) }
             $mappedUuid = [string](Get-SafeProp $clean @('uuid') '')
@@ -4746,6 +4964,9 @@ function New-ScrubbedForkTranscript {
     if ($kept -le 0) {
         Remove-Item -LiteralPath $destPath -Force -ErrorAction SilentlyContinue
         return $null
+    }
+    if ($AppDataDir) {
+        [void](Register-ForkIgnoreSession -AppDataDir $AppDataDir -SessionId $newId)
     }
     return @{ SessionId = $newId; Path = $destPath }
 }
@@ -4850,11 +5071,14 @@ function Get-RelayLedgerStamp {
     return ''
 }
 
+$script:RelaySelfStartFileTime = $null
+
 function Write-RelayLiveStateFile {
     param(
         [string]$AppDataDir,
         [int]$ThresholdPct,
         $ChildPid = $null,
+        $ChildStartFileTime = $null,
         [bool]$SweepStale = $false
     )
     $baseApp = if ($AppDataDir) { $AppDataDir } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'ai.local.claude-local' } else { '' }
@@ -4878,14 +5102,19 @@ function Write-RelayLiveStateFile {
                 }
             }
         }
+        if ($null -eq $script:RelaySelfStartFileTime) {
+            try { $script:RelaySelfStartFileTime = [int64](Get-Process -Id $PID -ErrorAction Stop).StartTime.ToFileTimeUtc() } catch {}
+        }
         $livePath = Join-Path $liveDir ("relay-{0}.json" -f $PID)
         $nowSec = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $payload = [ordered]@{
-            schema         = 1
-            relay_pid      = [int]$PID
-            child_pid      = if ($null -ne $ChildPid -and [int]$ChildPid -gt 0) { [int]$ChildPid } else { $null }
-            threshold_pct  = [int]$ThresholdPct
-            updated_at_sec = $nowSec
+            schema               = 1
+            relay_pid            = [int]$PID
+            relay_start_filetime = $script:RelaySelfStartFileTime
+            child_pid            = if ($null -ne $ChildPid -and [int]$ChildPid -gt 0) { [int]$ChildPid } else { $null }
+            child_start_filetime = if ($null -ne $ChildStartFileTime) { [int64]$ChildStartFileTime } else { $null }
+            threshold_pct        = [int]$ThresholdPct
+            updated_at_sec       = $nowSec
         }
         Write-RelayAtomicJsonFile -Path $livePath -Obj $payload
         return $livePath
@@ -5011,11 +5240,15 @@ function Invoke-ClaudeRelayChild {
             throw ("Failed to start claude.exe: " + $ClaudeExe)
         }
         $childPid = $proc.Id
-        if ($relayLivePath) {
-            [void](Write-RelayLiveStateFile -AppDataDir $AppDataDir -ThresholdPct $EffectiveThreshold -ChildPid $childPid -SweepStale $false)
-        }
         $childStartUtc = $null
-        try { $childStartUtc = $proc.StartTime.ToUniversalTime() } catch {}
+        $childStartFileTime = $null
+        try {
+            $childStartUtc = $proc.StartTime.ToUniversalTime()
+            $childStartFileTime = [int64]$childStartUtc.ToFileTimeUtc()
+        } catch {}
+        if ($relayLivePath) {
+            [void](Write-RelayLiveStateFile -AppDataDir $AppDataDir -ThresholdPct $EffectiveThreshold -ChildPid $childPid -ChildStartFileTime $childStartFileTime -SweepStale $false)
+        }
         $pendingExitInjection = $false
         $cleanThresholdTriggered = $false
         $proactiveHandoffTriggered = $false
@@ -5042,6 +5275,15 @@ function Invoke-ClaudeRelayChild {
         $bgChoiceSentCount = 0
         $bgChoiceGraceUntilUtc = [DateTime]::MinValue
         $cookedWaitLogged = $false
+        $cookedWaitStartUtc = [DateTime]::MinValue
+        $cookedWaitTimedOutLogged = $false
+        $cookedWaitTimeoutSec = 15
+        if ($env:CLAUDE_RELAY_COOKED_TIMEOUT_SEC) {
+            $cwParsed = 0
+            if ([int]::TryParse($env:CLAUDE_RELAY_COOKED_TIMEOUT_SEC, [ref]$cwParsed) -and $cwParsed -gt 0) {
+                $cookedWaitTimeoutSec = $cwParsed
+            }
+        }
         $sentExitCommand = $false
         $exitCommandSentAtUtc = [DateTime]::MinValue
         $lastInjectUtc = [DateTime]::MinValue
@@ -5115,6 +5357,8 @@ function Invoke-ClaudeRelayChild {
                                     $bgChoiceSentCount = 0
                                     $bgChoiceGraceUntilUtc = [DateTime]::MinValue
                                     $cookedWaitLogged = $false
+                                    $cookedWaitStartUtc = [DateTime]::MinValue
+                                    $cookedWaitTimedOutLogged = $false
                                     $lastInjectUtc = [DateTime]::MinValue
                                 }
                             }
@@ -5162,6 +5406,8 @@ function Invoke-ClaudeRelayChild {
                             $bgChoiceSentCount = 0
                             $bgChoiceGraceUntilUtc = [DateTime]::MinValue
                             $cookedWaitLogged = $false
+                            $cookedWaitStartUtc = [DateTime]::MinValue
+                            $cookedWaitTimedOutLogged = $false
                             $lastInjectUtc = [DateTime]::MinValue
                         }
                     }
@@ -5481,12 +5727,28 @@ function Invoke-ClaudeRelayChild {
             if ($pendingExitInjection) {
                 if ($proc.HasExited) { break }
                 if ((-not [Console]::IsInputRedirected) -and ($env:CLAUDE_LOCAL_DISABLE_CONSOLE_INJECT -ne '1') -and (-not (Test-ConsoleRawMode))) {
+                    if ($cookedWaitStartUtc -eq [DateTime]::MinValue) {
+                        $cookedWaitStartUtc = [DateTime]::UtcNow
+                    }
                     if ($sentExitCommand -and (-not $cookedWaitLogged)) {
                         $cookedWaitLogged = $true
                         Write-LiveRelayNotice -Message '[Claude-Local Relay] Console returned to cooked mode; waiting for claude.exe to exit...' -TitleTag 'Waiting for the CLI to exit'
                     }
+                    if (([DateTime]::UtcNow - $cookedWaitStartUtc).TotalSeconds -ge $cookedWaitTimeoutSec) {
+                        if (-not $cookedWaitTimedOutLogged) {
+                            $cookedWaitTimedOutLogged = $true
+                            $timedOutLogged = $true
+                            $nextName = if ($StandbyLabel -and $StandbyLabel -ne '(none)') { $StandbyLabel } else { 'next' }
+                            Write-LiveRelayNotice -Message ("[Claude-Local Relay] Auto-exit timed out in cooked mode; exit claude.exe manually to switch to [{0}]." -f $nextName) -TitleTag 'Cooked mode | Exit CLI to relay'
+                        }
+                        if ($sentExitCommand) {
+                            break
+                        }
+                    }
                     continue
                 }
+                $cookedWaitStartUtc = [DateTime]::MinValue
+                $cookedWaitTimedOutLogged = $false
                 if ($bgChoiceGraceUntilUtc -gt [DateTime]::UtcNow) {
                     continue
                 }
@@ -5508,7 +5770,7 @@ function Invoke-ClaudeRelayChild {
                 }
                 $elapsedMs = if ($lastInjectUtc -eq [DateTime]::MinValue) { 999999.0 } else { ([DateTime]::UtcNow - $lastInjectUtc).TotalMilliseconds }
                 if (-not $hasBackgroundWork) {
-                    if (Test-HasLiveChildShellOrWork -ChildPid $childPid -JsonlPath $lastKnownJsonl -RunStartUtc $RunStartUtc) {
+                    if (Test-HasConfirmedBackgroundModalWork -ChildPid $childPid -JsonlPath $lastKnownJsonl -RunStartUtc $RunStartUtc) {
                         $hasBackgroundWork = $true
                     }
                 }
@@ -6486,7 +6748,7 @@ try {
             $forkInfo = $null
             if ($effHandoffMode -eq 'fork_resume') {
                 [Console]::Error.WriteLine('[Claude-Local Relay] WARNING: fork_resume carries a sanitized copy of the previous account transcript onto the new account. This raises anti-ban risk (cross-account session linkage). clean_handoff is the recommended default.')
-                if ($crossSrcJsonl) { $forkInfo = New-ScrubbedForkTranscript -SourceJsonl $crossSrcJsonl -Aliases $handoffAliasesArr }
+                if ($crossSrcJsonl) { $forkInfo = New-ScrubbedForkTranscript -SourceJsonl $crossSrcJsonl -Aliases $handoffAliasesArr -AppDataDir $appDataDir }
                 if ($null -eq $forkInfo) {
                     [Console]::Error.WriteLine('[Claude-Local Relay] fork_resume could not sanitize a transcript copy; falling back to clean_handoff.')
                 }

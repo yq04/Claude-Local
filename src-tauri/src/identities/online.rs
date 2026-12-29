@@ -251,7 +251,7 @@ struct CleanerGuard(tauri::AppHandle);
 
 impl Drop for CleanerGuard {
     fn drop(&mut self) {
-        self.0.state::<crate::cleaner::Cleaner>().leave();
+        self.0.state::<crate::cleaner::Cleaner>().leave_quota();
     }
 }
 
@@ -467,9 +467,10 @@ enum RevisionKind {
     Config,
 }
 
+type RevisionCacheMap = HashMap<PathBuf, (u64, u128, String)>;
+
 /// (path, len, mtime) → digest, so unchanged files are not re-read every poll.
-static REVISION_CACHE: std::sync::Mutex<Option<HashMap<PathBuf, (u64, u128, String)>>> =
-    std::sync::Mutex::new(None);
+static REVISION_CACHE: std::sync::Mutex<Option<RevisionCacheMap>> = std::sync::Mutex::new(None);
 
 fn revision_digest(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -620,6 +621,7 @@ trait CollectorContext {
     type Guard;
     fn freeze(&self, account: &str, identity: &str) -> Result<u64, String>;
     fn paths(&self) -> Result<(Option<PathBuf>, PathBuf, PathBuf), String>;
+    #[allow(clippy::result_large_err)]
     fn grant(
         &self,
         request: &Value,
@@ -664,6 +666,7 @@ impl CollectorContext for NativeCollector<'_> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn grant_door(
     cleaner: &crate::cleaner::Cleaner,
     task: Option<&QuotaTask>,
@@ -676,20 +679,26 @@ fn grant_door(
             return Err(task.and_then(QuotaTask::stopped).map(terminal_result)
                 .unwrap_or_else(OnlineQuotaResult::unavailable));
         }
-        if cleaner.enter_quota().is_ok() {
-            break;
+        let guard = match cleaner.acquire_quota() {
+            Ok(g) => g,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        if task.and_then(QuotaTask::stopped).is_some()
+            || cleaner.identity_epoch() != epoch
+            || validate().is_err()
+        {
+            drop(guard);
+            return Err(task
+                .and_then(QuotaTask::stopped)
+                .map(terminal_result)
+                .unwrap_or_else(account_mismatch));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::mem::forget(guard);
+        return Ok(());
     }
-    if task.and_then(QuotaTask::stopped).is_some()
-        || cleaner.identity_epoch() != epoch
-        || validate().is_err()
-    {
-        cleaner.leave();
-        return Err(task.and_then(QuotaTask::stopped).map(terminal_result)
-            .unwrap_or_else(account_mismatch));
-    }
-    Ok(())
 }
 
 fn parse_result(bytes: &[u8]) -> Option<OnlineQuotaResult> {
@@ -741,7 +750,10 @@ fn parse_result(bytes: &[u8]) -> Option<OnlineQuotaResult> {
     if result.wakeup_5h_reset_at.is_some_and(|v| v == 0)
         || (result.wakeup_effect == Some(WakeupEffect::New5hConfirmed)
             && (result.wakeup_5h_reset_at.is_none()
-                || result.updated_windows.as_ref().map_or(true, |w| !w.iter().any(|x| x == "5h"))))
+                || !result
+                    .updated_windows
+                    .as_ref()
+                    .is_some_and(|w| w.iter().any(|x| x == "5h"))))
     {
         return None;
     }
@@ -934,6 +946,7 @@ fn terminal_result(status: OnlineStatus) -> OnlineQuotaResult {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn execute<C: CollectorContext>(
     context: &C,
     script: &Path,
@@ -950,6 +963,7 @@ fn execute<C: CollectorContext>(
 
 // The process protocol is independent of Tauri so synthetic helpers can prove
 // the network/identity-door boundary without touching any real identity.
+#[allow(clippy::result_large_err)]
 fn execute_with_gate<G>(
     script: &Path,
     app_data: &Path,
@@ -1203,11 +1217,9 @@ fn freeze_binding(
     account_id: &str,
     expected_identity: &str,
 ) -> Result<u64, String> {
-    let cleaner = app.state::<crate::cleaner::Cleaner>();
-    cleaner.enter_quota()?;
-    let _guard = CleanerGuard(app.clone());
+    let _guard = crate::cleaner::Cleaner::acquire_quota_app(app)?;
     validate_request_binding(app, account_id, expected_identity)?;
-    Ok(cleaner.identity_epoch())
+    Ok(app.state::<crate::cleaner::Cleaner>().identity_epoch())
 }
 
 fn collect(app: &tauri::AppHandle, request: Value) -> Result<OnlineQuotaResult, String> {
@@ -1298,8 +1310,8 @@ pub(super) fn collect_wakeup_audited(
 
 fn validate_wakeup_confirmation(result: &mut OnlineQuotaResult, old_reset_at: Option<u64>, now_s: u64) {
     if result.wakeup_effect == Some(WakeupEffect::New5hConfirmed)
-        && result.wakeup_5h_reset_at.map_or(true, |reset| {
-            reset <= now_s || old_reset_at.map_or(true, |old| reset <= old)
+        && result.wakeup_5h_reset_at.is_none_or(|reset| {
+            reset <= now_s || old_reset_at.is_none_or(|old| reset <= old)
         })
     {
         result.wakeup_effect = Some(WakeupEffect::QuotaObserved);
@@ -1527,9 +1539,8 @@ pub async fn identities_refresh_all_quotas(
     // Brief door only: recovery and identity generation are frozen before any
     // runtime probe/network. Every later write requires a fresh short grant.
     let (valid, epoch) = {
-        let cleaner = app.state::<crate::cleaner::Cleaner>();
-        cleaner.enter_quota().map_err(|_| "quotaOnline.busy")?;
-        let _guard = CleanerGuard(app.clone());
+        let _guard = crate::cleaner::Cleaner::acquire_quota_app(&app)
+            .map_err(|_| "quotaOnline.busy")?;
         let state = super::state_for(&app, false).map_err(|_| "quotaOnline.unavailable")?;
         if state.recovery.is_some() {
             return Err("quotaOnline.busy".into());
@@ -1544,7 +1555,7 @@ pub async fn identities_refresh_all_quotas(
                     )
                 })
                 .collect::<Vec<_>>(),
-            cleaner.identity_epoch(),
+            app.state::<crate::cleaner::Cleaner>().identity_epoch(),
         )
     };
     let task = {
@@ -1676,7 +1687,7 @@ pub(crate) fn import_browser_snapshot(
     if !valid_account(account_id) {
         return Err("quotaOnline.unavailable".into());
     }
-    let result = (|| {
+    (|| {
         let (_slot_owner, collector_id, bound_identity) =
             target_browser_binding(app, Some(account_id))?;
         if (account_id != "current" && account_id != collector_id && account_id != _slot_owner)
@@ -1689,8 +1700,7 @@ pub(crate) fn import_browser_snapshot(
             json!({"account_id": collector_id, "expected_identity": expected_identity, "browser_snapshot": snapshot}),
         )?;
         serde_json::to_value(result).map_err(|_| "quotaOnline.unavailable".into())
-    })();
-    result
+    })()
 }
 
 pub(crate) fn current_browser_binding(app: &tauri::AppHandle) -> Result<(String, String), String> {
@@ -1830,18 +1840,21 @@ fn metadata_entry(root: &Value, identity: &str, now_ms: u64) -> Option<WebMetada
 }
 
 pub(crate) fn read_metadata_root(vault: &Path) -> Option<Value> {
+    const MAX_WEB_META_BYTES: u64 = 2 * 1024 * 1024;
     let path = vault.join("quota_web_metadata.json");
     let metadata = fs::symlink_metadata(&path).ok()?;
     if !metadata.is_file()
         || crate::cleaner::linked(&metadata)
-        || metadata.len() > 1024 * 1024
+        || metadata.len() > MAX_WEB_META_BYTES
         || super::private::safe(&path).is_err()
     {
         return None;
     }
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    if file.take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 1024 * 1024 {
+    if file.take(MAX_WEB_META_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_WEB_META_BYTES
+    {
         return None;
     }
     serde_json::from_slice::<Value>(&bytes).ok()

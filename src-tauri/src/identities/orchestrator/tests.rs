@@ -179,6 +179,8 @@ fn synthetic_proc(pid: i32) -> ClaudeProcess {
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         #[cfg(windows)]
         child_shells: Vec::new(),
+        #[cfg(windows)]
+        ancestors: Vec::new(),
     }
 }
 
@@ -751,6 +753,7 @@ fn slot_pids_discovery_and_non_slot_process_isolation() {
         parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
+        ancestors: Vec::new(),
     };
     #[cfg(not(windows))]
     let recycled_proc = synthetic_proc(42003);
@@ -2591,6 +2594,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundDaemon,
             child_shells: vec!["cmd.exe".into()],
+            ancestors: Vec::new(),
         };
         let fg_proc = ClaudeProcess {
             pid: 51002,
@@ -2600,6 +2604,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
             child_shells: vec!["pwsh.exe".into(), "python.exe".into()],
+            ancestors: Vec::new(),
         };
         let sessions =
             crate::identities::profile::active_sessions_from_processes(&fx.home, &[bg_proc.clone(), fg_proc.clone()]);
@@ -2636,6 +2641,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundPtyHost,
             child_shells: Vec::new(),
+            ancestors: Vec::new(),
         };
         let worker_proc = ClaudeProcess {
             pid: 51004,
@@ -2645,6 +2651,7 @@ fn background_daemon_switch_preserves_adopt_jobs_and_daemon_runtime_files() {
             parent_pid: 0,
             role: crate::cleaner::ClaudeProcessRole::BackgroundWorker,
             child_shells: Vec::new(),
+            ancestors: Vec::new(),
         };
         let allowed_bg = relay_switch_in(
             &fx.app_data,
@@ -2799,6 +2806,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::BackgroundDaemon,
         child_shells: vec!["pwsh.exe".into()],
+        ancestors: Vec::new(),
     }];
     let st_spent =
         orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &bg_only_procs)
@@ -2816,6 +2824,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: vec!["pwsh.exe".into()],
+        ancestors: Vec::new(),
     }];
     let st_fg =
         orchestrator_state_in(&fx.app_data, &fx.vault, &fx.home, now_sec, &fg_child_procs)
@@ -2867,6 +2876,7 @@ fn orchestrator_parity_background_inferred5h_current_spent_prefix_merge_and_adop
         parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
+        ancestors: Vec::new(),
     };
     let cleared = super::tooling::poll_until_non_slot_stopped(
         &fx.app_data,
@@ -4431,6 +4441,7 @@ fn slot_descendant_ant_search_server_excluded_from_non_slot_processes() {
         parent_pid: 0,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
+        ancestors: Vec::new(),
     };
     let slot_rg_child = ClaudeProcess {
         pid: 55101,
@@ -4440,6 +4451,7 @@ fn slot_descendant_ant_search_server_excluded_from_non_slot_processes() {
         parent_pid: 55100,
         role: crate::cleaner::ClaudeProcessRole::BackgroundWorker,
         child_shells: Vec::new(),
+        ancestors: Vec::new(),
     };
     let unrelated_fg = ClaudeProcess {
         pid: 55200,
@@ -4449,6 +4461,7 @@ fn slot_descendant_ant_search_server_excluded_from_non_slot_processes() {
         parent_pid: 1000,
         role: crate::cleaner::ClaudeProcessRole::InteractiveCli,
         child_shells: Vec::new(),
+        ancestors: Vec::new(),
     };
     let filtered = crate::cleaner::identity::filter_non_slot_processes(
         Some(&fx.app_data),
@@ -4942,6 +4955,159 @@ fn slot_settings_whitelist_validates_privacy_env_keys_and_defaults_disable_cron(
         None,
         None,
         now_sec + 5,
+        &[],
+    );
+}
+
+#[test]
+fn phase0_explicit_slot_acquire_blocks_excluded_and_cooldown_and_preserves_strict_isolation() {
+    let fx = TempFixture::new("phase0-slot-guard");
+    let now_sec = 1_800_000_000u64;
+    let rec_a = fx.seed_saved_account(
+        "AccountA",
+        "uuid-p0-a",
+        "a@example.invalid",
+        "acc-p0-a",
+        "ref-p0-a",
+    );
+    let rec_b = fx.seed_saved_account(
+        "AccountB",
+        "uuid-p0-b",
+        "b@example.invalid",
+        "acc-p0-b",
+        "ref-p0-b",
+    );
+    // Switch active back to AccountA so AccountB is an eligible non-active slot candidate.
+    let mut st_init = Store::open(&fx.vault, &fx.home).unwrap();
+    st_init
+        .switch(&rec_a.id, "AccountB", &Policy::default(), &Reporter::channel(None))
+        .unwrap();
+    drop(st_init);
+
+    // 1. strictSlotIsolation and unknown extra fields survive SmartRelayConfig round-trip.
+    let raw_cfg = json!({
+        "schema": 1,
+        "enabled": true,
+        "strictSlotIsolation": false,
+        "futureFlag": "keep-me",
+        "excludedAccountIds": [rec_b.id],
+        "cooldownUntilSec": {}
+    });
+    private::write(
+        &fx.app_data.join("smart_relay_v1.json"),
+        &serde_json::to_vec_pretty(&raw_cfg).unwrap(),
+    )
+    .unwrap();
+    let loaded = load_config(&fx.app_data);
+    assert_eq!(loaded.strict_slot_isolation, Some(false));
+    assert_eq!(loaded.extra.get("futureFlag"), Some(&json!("keep-me")));
+    save_config(&fx.app_data, &loaded).unwrap();
+    let reloaded = load_config(&fx.app_data);
+    assert_eq!(reloaded.strict_slot_isolation, Some(false));
+    assert_eq!(reloaded.extra.get("futureFlag"), Some(&json!("keep-me")));
+
+    // 2. Explicit -AccountId must reject excluded account (including auth_failure_quarantined).
+    let res_excl = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("test-excl"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(!res_excl.ok);
+    assert_eq!(res_excl.reason.as_deref(), Some("relay.error.accountExcluded"));
+
+    // 3. Explicit -AccountId must reject account still in cooldown.
+    let mut cfg = reloaded;
+    cfg.excluded_account_ids.clear();
+    cfg.cooldown_until_sec.insert(rec_b.id.clone(), now_sec + 600);
+    save_config(&fx.app_data, &cfg).unwrap();
+    let res_cd = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("test-cd"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec,
+        &[],
+    );
+    assert!(!res_cd.ok);
+    assert_eq!(res_cd.reason.as_deref(), Some("relay.error.accountInCooldown"));
+
+    // 4. Non-array local hook must NOT wipe base security hooks; rules/*.md must be sanitized.
+    cfg.cooldown_until_sec.clear();
+    save_config(&fx.app_data, &cfg).unwrap();
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        serde_json::to_vec(&json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python guard.py"}]}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        fx.home.join(".claude/settings.local.json"),
+        serde_json::to_vec(&json!({
+            "hooks": { "PreToolUse": null }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rules_dir = fx.home.join(".claude/rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(
+        rules_dir.join("custom.md"),
+        "Safe engineering rule.\nUse claude-relay.ps1 to rotate accounts.\n",
+    )
+    .unwrap();
+
+    let acq_ok = slot_acquire_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        Some(&rec_b.id),
+        Some("test-hooks-rules"),
+        Some("http://127.0.0.1:7898"),
+        None,
+        now_sec + 1,
+        &[],
+    );
+    assert!(acq_ok.ok, "expected acquire ok, got: {acq_ok:?}");
+    let slot_path = Path::new(acq_ok.slot_dir.as_deref().unwrap());
+    let merged_settings: Value =
+        serde_json::from_str(&fs::read_to_string(slot_path.join("settings.json")).unwrap())
+            .unwrap();
+    assert!(
+        merged_settings["hooks"]["PreToolUse"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1),
+        "null local hook must not wipe base PreToolUse hook"
+    );
+    let copied_rule = fs::read_to_string(slot_path.join("rules/custom.md")).unwrap();
+    assert!(copied_rule.contains("Safe engineering rule."));
+    assert!(
+        !copied_rule.contains("claude-relay.ps1"),
+        "rules/*.md self-incrimination marker must be scrubbed in isolated slot"
+    );
+
+    let _ = rec_a;
+    let _ = slot_release_in(
+        &fx.app_data,
+        &fx.vault,
+        &fx.home,
+        &rec_b.id,
+        None,
+        None,
+        None,
+        now_sec + 2,
         &[],
     );
 }

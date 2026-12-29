@@ -1,5 +1,5 @@
 // [INPUT]: 冻结的显式代理（SOCKS 自动升级 socks5h/socks4a 锁远程 DNS）、多源 HTTPS 地理服务（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io / ipwho.is）、并发多源验纯服务（my.ippure.com / stat.ripe.net RIR+network-info / proxycheck.io / api.ipquery.io）、Cloudflare trace 轻量国家探针与版本化浏览器观测。
-// [OUTPUT]: 多源验纯共识与机房/骨干网/商业租赁/广播段/脏子网/RIR 冲突硬阻断分类（收紧 NTT/Verizon/UUNET/PCCW 白名单并取消单源 hosting==false 静默标绿；生产 `probe()` 接入 15s 回环合流 `PURITY_CACHE`，`probe_fresh()` 供断路器无锁阻塞实时直探并仅在空闲时 `try_lock` 刷新缓存）、ExitBaseline 规范化结构、多源故障备援与同源限流去重、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测或未获多源住宅确认保持 pending。
+// [OUTPUT]: 多源验纯共识与机房/骨干网/商业租赁/广播段/脏子网/RIR 冲突硬阻断分类（收紧 NTT/Verizon/UUNET/PCCW 白名单并取消单源 hosting==false 静默标绿；生产 `probe()` 接入 15s 回环合流 `PURITY_CACHE`，`probe_country_fast()` 供断路器零 4 源验纯扇出快速复核国家/IP）、ExitBaseline 规范化结构、多源故障备援与同源限流去重、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测或未获多源住宅确认保持 pending。
 // [POS]: 环境核验边界；WebRTC 仅为无 STUN 本地候选观察，不证明 DNS 或公网 STUN 状态。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -359,6 +359,8 @@ pub fn parse(data: &Value) -> Result<Exit, String> {
 pub async fn probe(proxy: &str) -> Result<Exit, String> {
     probe_with_purity_services_mode(proxy, &SERVICES, PurityServices::production(), true).await
 }
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn probe_fresh(proxy: &str) -> Result<Exit, String> {
     probe_with_purity_services_mode(proxy, &SERVICES, PurityServices::production(), false).await
 }
@@ -397,23 +399,44 @@ pub(crate) async fn probe_exit_trace(proxy: &str) -> Result<ExitTrace, String> {
     probe_exit_trace_with_urls(proxy, &COUNTRY_TRACE_URLS, &SERVICES).await
 }
 
+/// Lightweight country & IP exit probe for kill-switch recovery and preflight paths:
+/// uses Cloudflare trace first (zero 4-source purity/ISP API fan-out) and falls back to
+/// plain 5-source GeoIP without invoking ipquery/ippure/RIPE/proxycheck purity APIs.
+pub(crate) async fn probe_country_fast(proxy: &str) -> Result<Exit, String> {
+    let trace = probe_exit_trace_with_urls(proxy, &COUNTRY_TRACE_URLS, &SERVICES).await?;
+    Ok(Exit {
+        ip: trace.ip.unwrap_or_default(),
+        country: trace.country,
+        ..Exit::default()
+    })
+}
+
 pub(super) async fn probe_exit_trace_with_urls(
     proxy: &str,
     trace_urls: &[&str],
     geo_services: &[&str],
 ) -> Result<ExitTrace, String> {
     let normalized_proxy = super::config::normalize_reqwest_proxy(proxy);
-    if !normalized_proxy.is_empty() && !trace_urls.is_empty() {
-        if let Ok(req_proxy) = reqwest::Proxy::all(&normalized_proxy) {
-            if let Ok(client) = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(5))
-                .proxy(req_proxy)
-                .build()
-            {
+    if !trace_urls.is_empty() {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(5));
+        let proxy_ok = if !normalized_proxy.is_empty() {
+            match reqwest::Proxy::all(&normalized_proxy) {
+                Ok(req_proxy) => {
+                    builder = builder.proxy(req_proxy);
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if proxy_ok {
+            if let Ok(client) = builder.build() {
                 for url in trace_urls {
                     let Ok(mut resp) = client.get(*url).send().await else {
                         continue;
@@ -914,7 +937,8 @@ async fn probe_with_purity_services_mode(
                 .as_ref()
                 .is_some_and(|u| u.origin().ascii_serialization() == origin)
         });
-        let result: Result<(Exit, Option<bool>), (String, Option<&'static str>)> = async {
+        type ProbeServiceResult = Result<(Exit, Option<bool>), (String, Option<&'static str>)>;
+        let result: ProbeServiceResult = async {
             let mut response = client.get(*address).send().await.map_err(|e| {
                 if e.is_timeout() {
                     ("请求超时".to_string(), Some("timeout"))
@@ -1604,7 +1628,7 @@ pub fn is_hard_datacenter_exit(exit: &Exit) -> bool {
         "servers",
     ];
     if WORD_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
-        || SUBSTRING_KEYWORDS.iter().any(|kw| text.contains(kw))
+        || SUBSTRING_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
         || EXTRA_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
     {
         return true;

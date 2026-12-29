@@ -231,7 +231,16 @@ fn launch_authorization_locked(
         .spawn()
         .map_err(|_| FAILED)?;
     if !running {
-        super::launch::wait_scope_launch_ready(&target.profile, &mut child)?;
+        if let Err(err) = super::launch::wait_scope_launch_ready(&target.profile, &mut child) {
+            super::launch::cleanup_unverified_pending(
+                &state,
+                &target.scope,
+                &target.slot,
+                child,
+                true,
+            );
+            return Err(err);
+        }
         state.record_launched_config(&target.scope, &target.slot, &desired);
     }
     super::kill_switch::on_managed_browser_spawned(app, &target.slot, true);

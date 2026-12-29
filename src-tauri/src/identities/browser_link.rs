@@ -120,7 +120,12 @@ fn bind(tx: &Transaction<'_>, id: &str, preferred: Option<&str>) -> Result<Strin
     }
     Err("无法分配独立浏览器种子。".into())
 }
-pub(super) fn pending(tx: &Transaction<'_>, record: &Record, target: &str) -> Result<(), String> {
+pub(super) fn pending(
+    tx: &Transaction<'_>,
+    record: &Record,
+    target: &str,
+    warming_active: bool,
+) -> Result<(), String> {
     if get(tx, "browser.enabled")?.as_deref() != Some("1") {
         return Ok(());
     }
@@ -131,7 +136,8 @@ pub(super) fn pending(tx: &Transaction<'_>, record: &Record, target: &str) -> Re
     // Database::pending has already installed the CLI recovery checkpoint in
     // this transaction. Promotion explicitly owns browser selection; ordinary
     // CLI work leaves an independently selected warming workspace in place.
-    let keep_warming = get(tx, "browser.promotion")?.is_none() && warming_slot(tx, &previous)?;
+    // Disk warming check was precomputed outside the IMMEDIATE transaction.
+    let keep_warming = get(tx, "browser.promotion")?.is_none() && warming_active;
     if !record.empty {
         // Promotion has already selected the warming slot; never assign it to outgoing CLI.
         // Also never bind any named identity to `"legacy"`.
@@ -168,7 +174,11 @@ pub(super) fn pending(tx: &Transaction<'_>, record: &Record, target: &str) -> Re
         if keep_warming { &previous } else { &next },
     )
 }
-pub(super) fn complete(tx: &Transaction<'_>, active: &str) -> Result<(), String> {
+pub(super) fn complete(
+    tx: &Transaction<'_>,
+    active: &str,
+    warming_active: bool,
+) -> Result<(), String> {
     if let Some(previous) = get(tx, "browser.previous")? {
         let slot = if get(tx, "target")?.as_deref() == Some(active) {
             get(tx, "browser.next")?.ok_or("浏览器资料选择无效。")?
@@ -187,10 +197,7 @@ pub(super) fn complete(tx: &Transaction<'_>, active: &str) -> Result<(), String>
     } else if get(tx, "recovery")?.is_none()
         && get(tx, "browser.enabled")?.as_deref() == Some("1")
         && get(tx, "browser.promotion")?.is_none()
-        && get(tx, "browser.active")?
-            .map(|slot| warming_slot(tx, &slot))
-            .transpose()?
-            .unwrap_or(false)
+        && warming_active
     {
         // Save/current-account shortcut/delete has no pending browser state.
         // Maintain a separate CLI binding without adopting the warming slot.
@@ -265,14 +272,22 @@ pub(super) fn merge(tx: &Transaction<'_>, old: &str, retained: &str) -> Result<(
             )
             .map_err(error)?
             != 0;
-        if !retained_exists || get(tx, "browser.active")?.as_deref() == Some(slot.as_str()) {
+        let is_active_slot = get(tx, "browser.active")?.as_deref() == Some(slot.as_str());
+        if !retained_exists || is_active_slot {
             // 合并旧身份卡时仍指向正在使用的资料；不删除被替代的资料目录。
             tx.execute(
                 "DELETE FROM browser_bindings WHERE identity IN (?1,?2)",
                 params![old, retained],
             )
             .map_err(error)?;
-            bind(tx, retained, Some(&slot))?;
+            let new_slot = bind(tx, retained, Some(&slot))?;
+            if is_active_slot && new_slot != slot {
+                set(tx, "browser.active", &new_slot)?;
+            }
+        } else {
+            // 保留卡已有绑定且旧槽位未激活：删除旧身份的孤儿绑定行，释放 slot/seed 唯一约束。
+            tx.execute("DELETE FROM browser_bindings WHERE identity=?1", [old])
+                .map_err(error)?;
         }
     }
     Ok(())
@@ -285,10 +300,13 @@ impl Database {
             .ok_or_else(|| "身份库目录不可用。".into())
     }
     pub(crate) fn bind_warming(&mut self, id: &str) -> Result<(String, u32), String> {
-        if self.get("recovery")?.is_some() {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
-        let tx = self.connection.transaction().map_err(error)?;
         let occupied: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM identities WHERE id=?1)",
@@ -314,13 +332,13 @@ impl Database {
         if !valid_id(id) {
             return Err("quotaOnline.accountMismatch".into());
         }
-        if self.get("recovery")?.is_some() || self.get("browser.promotion")?.is_some() {
-            return Err("quotaOnline.busy".into());
-        }
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() || get(&tx, "browser.promotion")?.is_some() {
+            return Err("quotaOnline.busy".into());
+        }
         if get(&tx, "browser.enabled")?.as_deref() != Some("1") {
             return Err("quotaOnline.unavailable".into());
         }
@@ -352,13 +370,16 @@ impl Database {
         warming_slot(&self.connection, &self.browser_slot()?)
     }
     pub(crate) fn switch_browser_slot_only(&mut self, slot: &str) -> Result<(), String> {
-        if self.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
-        }
         if !super::valid_id(slot) {
             return Err("浏览器资料选择无效。".into());
         }
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() {
+            return Err("请先恢复未完成的身份切换。".into());
+        }
         if let Some(id) = get(&tx, "browser.promotion")? {
             let promotion_slot: Option<String> = tx
                 .query_row(
@@ -377,16 +398,19 @@ impl Database {
         tx.commit().map_err(error)
     }
     pub(crate) fn prepare_warming_promotion(&mut self, id: &str, slot: &str) -> Result<(), String> {
-        if self.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
-        }
         if !valid_id(id)
             || !valid_slot(slot)
             || !super::warming::contains(self.browser_vault()?, id)?
         {
             return Err("养号身份不存在。".into());
         }
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() {
+            return Err("请先恢复未完成的身份切换。".into());
+        }
         let bound: Option<String> = tx.query_row("SELECT slot FROM browser_bindings WHERE identity=?1 AND identity NOT IN (SELECT id FROM identities)", [id], |r| r.get(0)).optional().map_err(error)?;
         if bound.as_deref() != Some(slot) {
             return Err("养号浏览器绑定已变化。".into());
@@ -405,7 +429,10 @@ impl Database {
         tx.commit().map_err(error)
     }
     pub(crate) fn clear_warming_promotion(&mut self, id: &str) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
         if get(&tx, "browser.promotion")?.as_deref() == Some(id)
             || get(&tx, "browser.draft")?.as_deref() == Some(id)
         {
@@ -414,17 +441,18 @@ impl Database {
         tx.commit().map_err(error)
     }
     pub(crate) fn rollback_warming_promotion(&mut self, id: &str) -> Result<(), String> {
-        let tx = self.connection.transaction().map_err(error)?;
-        if get(&tx, "browser.promotion")?.as_deref() == Some(id) {
-            if get(&tx, "recovery")?.is_none() {
-                if let Some(previous) =
-                    get(&tx, "browser.promotion.previous")?.filter(|s| valid_slot(s))
-                {
-                    set(&tx, "browser.active", &previous)?;
-                    let enabled =
-                        get(&tx, "browser.promotion.enabled")?.unwrap_or_else(|| "0".into());
-                    set(&tx, "browser.enabled", &enabled)?;
-                }
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "browser.promotion")?.as_deref() == Some(id) && get(&tx, "recovery")?.is_none() {
+            if let Some(previous) =
+                get(&tx, "browser.promotion.previous")?.filter(|s| valid_slot(s))
+            {
+                set(&tx, "browser.active", &previous)?;
+                let enabled =
+                    get(&tx, "browser.promotion.enabled")?.unwrap_or_else(|| "0".into());
+                set(&tx, "browser.enabled", &enabled)?;
             }
             clear_promotion(&tx)?;
         }
@@ -434,10 +462,13 @@ impl Database {
         if !valid_id(id) {
             return Err("身份编号无效。".into());
         }
-        if self.get("recovery")?.is_some() {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
-        let tx = self.connection.transaction().map_err(error)?;
         let occupied: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM identities WHERE id=?1)",
@@ -610,10 +641,13 @@ impl Database {
         adopt: bool,
         current: Option<&str>,
     ) -> Result<(), String> {
-        if self.get("recovery")?.is_some() {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
-        let tx = self.connection.transaction().map_err(error)?;
         let existing_active =
             get(&tx, "browser.active")?.filter(|value| super::valid_id(value));
         let slot = if !enabled {

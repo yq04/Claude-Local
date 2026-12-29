@@ -360,6 +360,17 @@ impl Store {
         let mut manifest_bytes: Option<Zeroizing<Vec<u8>>> = None;
         let mut top_data_files: std::collections::HashMap<PathBuf, Zeroizing<Vec<u8>>> =
             std::collections::HashMap::new();
+        let mut spilled_top_files: std::collections::HashMap<PathBuf, PathBuf> =
+            std::collections::HashMap::new();
+        struct SpillDir(Option<PathBuf>);
+        impl Drop for SpillDir {
+            fn drop(&mut self) {
+                if let Some(ref dir) = self.0 {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let mut spill_dir = SpillDir(None);
         const TOP_DATA_RAM_CAP: u64 = 64 * 1024 * 1024;
         let mut top_data_ram_used: u64 = 0;
         {
@@ -401,17 +412,45 @@ impl Store {
                     } else if path.components().count() == 2
                         && path.starts_with("data")
                         && entry.size() <= limits.config_bytes
-                        && top_data_ram_used.saturating_add(entry.size()) <= TOP_DATA_RAM_CAP
                     {
-                        let mut buf = Zeroizing::new(Vec::with_capacity(entry.size() as usize));
-                        io::copy(&mut entry, &mut *buf).map_err(archive_limits::problem)?;
-                        if buf.len() as u64 > limits.config_bytes
-                            || top_data_ram_used.saturating_add(buf.len() as u64) > TOP_DATA_RAM_CAP
-                        {
-                            return Err(archive_limits::ERROR.into());
+                        if top_data_ram_used.saturating_add(entry.size()) <= TOP_DATA_RAM_CAP {
+                            let mut buf = Zeroizing::new(Vec::with_capacity(entry.size() as usize));
+                            io::copy(&mut entry, &mut *buf).map_err(archive_limits::problem)?;
+                            if buf.len() as u64 > limits.config_bytes
+                                || top_data_ram_used.saturating_add(buf.len() as u64)
+                                    > TOP_DATA_RAM_CAP
+                            {
+                                return Err(archive_limits::ERROR.into());
+                            }
+                            top_data_ram_used = top_data_ram_used.saturating_add(buf.len() as u64);
+                            top_data_files.insert(path, buf);
+                        } else {
+                            // Legacy archives with large top-level history.jsonl before keyed configs:
+                            // spill bounded config-sized candidates into a private auto-cleaned temp dir.
+                            let dir = match spill_dir.0 {
+                                Some(ref existing) => existing.clone(),
+                                None => {
+                                    let created = self
+                                        .vault
+                                        .join(format!(".verify-spill-{}", super::new_id()?));
+                                    private::directory(&created)?;
+                                    spill_dir.0 = Some(created.clone());
+                                    created
+                                }
+                            };
+                            let spill_name = format!(
+                                "entry-{}",
+                                spilled_top_files.len()
+                            );
+                            let spill_path = dir.join(spill_name);
+                            let mut out = private::create(&spill_path)?;
+                            let copied =
+                                io::copy(&mut entry, &mut out).map_err(archive_limits::problem)?;
+                            if copied > limits.config_bytes {
+                                return Err(archive_limits::ERROR.into());
+                            }
+                            spilled_top_files.insert(path, spill_path);
                         }
-                        top_data_ram_used = top_data_ram_used.saturating_add(buf.len() as u64);
-                        top_data_files.insert(path, buf);
                     } else {
                         io::copy(&mut entry, &mut io::sink()).map_err(archive_limits::problem)?;
                     }
@@ -470,10 +509,15 @@ impl Store {
                 return Err("身份归档不完整。".into());
             }
             if !source.keys.is_empty() {
-                let bytes = top_data_files
-                    .get(&PathBuf::from(&key))
-                    .ok_or(archive_limits::ERROR)?;
-                let value: serde_json::Value = serde_json::from_slice(bytes).map_err(problem)?;
+                let path_key = PathBuf::from(&key);
+                let value: serde_json::Value = if let Some(bytes) = top_data_files.get(&path_key) {
+                    serde_json::from_slice(bytes).map_err(problem)?
+                } else if let Some(spill_path) = spilled_top_files.get(&path_key) {
+                    let bytes = Zeroizing::new(fs::read(spill_path).map_err(problem)?);
+                    serde_json::from_slice(&bytes).map_err(problem)?
+                } else {
+                    return Err(archive_limits::ERROR.into());
+                };
                 if !value.is_object() {
                     return Err("身份配置不是对象。".into());
                 }
@@ -518,7 +562,14 @@ impl Store {
     ) -> Result<VerifiedOutgoing, String> {
         self.stopped()?;
         reporter.log("validate", "running", "正在检查当前身份文件。", 0, None);
-        let (sources, fingerprints) = identity::sources_with_fingerprints(&self.home, policy)?;
+        let (mut sources, mut fingerprints) = identity::sources_with_fingerprints(&self.home, policy)?;
+        // Pack small keyed JSON configs before bulk files (e.g., history.jsonl) while keeping
+        // manifest.json last for 100% BAGAID01 backward compatibility.
+        let mut indexed: Vec<_> = sources.into_iter().zip(fingerprints).collect();
+        indexed.sort_by_key(|(s, _)| s.keys.is_empty());
+        let (sorted_sources, sorted_fingerprints): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
+        sources = sorted_sources;
+        fingerprints = sorted_fingerprints;
         reporter.log(
             "validate",
             "ok",

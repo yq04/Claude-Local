@@ -205,14 +205,13 @@ pub(super) fn prove_cli_at(vault: &Path, home: &Path, db: &Database) -> Result<C
     quota_connection::validate_fingerprint(&fingerprint)?;
     let stamp_after = file_stamp(&path);
     let key_stamp_after = file_stamp(&vault.join("key.bin"));
-    if stamp_before.is_none()
+    if (stamp_before.is_none()
         || key_stamp_before.is_none()
         || stamp_before != stamp_after
-        || key_stamp_before != key_stamp_after
+        || key_stamp_before != key_stamp_after)
+        && catalog::current_id(vault, home, db)?.as_deref() != Some(id.as_str())
     {
-        if catalog::current_id(vault, home, db)?.as_deref() != Some(id.as_str()) {
-            return Err(CHANGED.into());
-        }
+        return Err(CHANGED.into());
     }
     let field = |key: &str, max: usize| {
         value["oauthAccount"][key]

@@ -93,8 +93,21 @@ export function FloatingMonitorApp() {
   const [opacityMenuOpen, setOpacityMenuOpen] = useState(false);
   const [relayHint, setRelayHint] = useState<MonitorRelayStandbyHint | null>(readMonitorRelayStandbyHint);
   const collapseTimerRef = useRef<number | null>(null);
+  const edgeSnapTimerRef = useRef<number | null>(null);
   const telemetryPendingRef = useRef(false);
+  const mountedRef = useRef(true);
   const windowOpenRef = useRef(windowOpen);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (edgeSnapTimerRef.current !== null) {
+        window.clearTimeout(edgeSnapTimerRef.current);
+        edgeSnapTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     windowOpenRef.current = windowOpen;
@@ -165,13 +178,16 @@ export function FloatingMonitorApp() {
   }, [windowOpen]);
 
   useEffect(() => {
+    let active = true;
     const unlistenPromise = listen<MonitorWindowState>('monitor-window-state', event => {
+      if (!active || !mountedRef.current) return;
       applyWindowState(event.payload);
       if (event.payload.open) {
         void fetchTelemetry();
       }
     });
     return () => {
+      active = false;
       void unlistenPromise.then(unlisten => unlisten());
     };
   }, [applyWindowState, fetchTelemetry]);
@@ -386,9 +402,15 @@ export function FloatingMonitorApp() {
     const triggerEdgeSnap = () => {
       window.removeEventListener('mouseup', triggerEdgeSnap);
       window.removeEventListener('blur', triggerEdgeSnap);
-      window.setTimeout(() => {
+      if (edgeSnapTimerRef.current !== null) {
+        window.clearTimeout(edgeSnapTimerRef.current);
+      }
+      edgeSnapTimerRef.current = window.setTimeout(() => {
+        edgeSnapTimerRef.current = null;
+        if (!mountedRef.current) return;
         void invoke<MonitorWindowState>('monitor_window_snap_edge')
           .then(state => {
+            if (!mountedRef.current) return;
             applyWindowState(state);
             postMonitorBusMessage({type: 'window-state', state});
           })
