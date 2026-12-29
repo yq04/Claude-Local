@@ -1,28 +1,26 @@
 /**
- * [INPUT]: 无外部依赖；收口此前分散在 index.css / style.css / identity-productivity.css / usage-statistics.css / request-logs.css 中的 9 个跨文件重复令牌默认值。
- * [OUTPUT]: @layer tokens 统一根令牌表（--ground / --font-sans / --identity-muted / --identity-line / --identity-warn / --usage-secondary / --usage-input / --usage-output / --usage-write / --usage-read）及深色主题基础回退。
- * [POS]: CSS 设计令牌单源入口；置于 @layer tokens 确保后续页面与组件局部覆写（如 [data-font]、.identity-card.current、.logs-page）零优先级回归。
+ * [INPUT]: 在 index.css 中紧随 cromma-ui/theme.css 之后引入；收口此前分散在 index.css / style.css / identity-productivity.css / usage-statistics.css / request-logs.css 中的 9 个跨文件重复令牌默认值。
+ * [OUTPUT]: unlayered 统一根令牌表（--ground / --font-sans / --identity-muted / --identity-line / --identity-warn / --usage-secondary / --usage-input / --usage-output / --usage-write / --usage-read）及深色主题基础回退，确保稳定覆盖 Tailwind @layer theme 与 cromma-ui/tokens.css 的默认字体栈。
+ * [POS]: CSS 设计令牌单源入口；随 index.css 顺序加载，保证后续页面与组件局部覆写（如 [data-font]、.identity-card.current、.logs-page）零优先级回归。
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
-@layer tokens {
-  :root {
-    --ground: #f8f8f6;
-    --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans', sans-serif;
+:root {
+  --ground: #f8f8f6;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans', sans-serif;
 
-    --identity-muted: #68645c;
-    --identity-line: #ded9cf;
-    --identity-warn: #9a5b05;
+  --identity-muted: #68645c;
+  --identity-line: #ded9cf;
+  --identity-warn: #9a5b05;
 
-    --usage-secondary: color-mix(in srgb, var(--foreground) 76%, var(--panel));
-    --usage-input: #6086cf;
-    --usage-output: #ad7ad4;
-    --usage-write: #d49b4e;
-    --usage-read: #4ba995;
-  }
+  --usage-secondary: color-mix(in srgb, var(--foreground) 76%, var(--panel));
+  --usage-input: #6086cf;
+  --usage-output: #ad7ad4;
+  --usage-write: #d49b4e;
+  --usage-read: #4ba995;
+}
 
-  :root.dark {
-    --identity-muted: #b3b4bb;
-    --identity-line: #ffffff26;
-    --identity-warn: #fcd34d;
-  }
+:root.dark {
+  --identity-muted: #b3b4bb;
+  --identity-line: #ffffff26;
+  --identity-warn: #fcd34d;
 }

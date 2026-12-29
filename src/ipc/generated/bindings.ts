@@ -1,5 +1,5 @@
 // AUTO-GENERATED FROM src-tauri/src/main.rs & #[tauri::command] — DO NOT EDIT
-// IPC_BINDINGS_SHA256: 1bd2c41be8dfd4c8338e5820d28979120a63bfc12dac9b1ef47c931e5f80ef31
+// IPC_BINDINGS_SHA256: 436ecb13a4c384721004598f056ede4be7c1f72768f48be7f5ba1e91b523772a
 // Regenerate with: python scripts/gen_ipc_bindings.py
 /**
  * [INPUT]: src-tauri/src/main.rs generate_handler![] (112 commands) and Rust #[tauri::command] signatures.
@@ -8,7 +8,7 @@
  * [PROTOCOL]: Run `python scripts/gen_ipc_bindings.py` after adding or changing any #[tauri::command].
  */
 
-export const IPC_BINDINGS_SHA256 = "1bd2c41be8dfd4c8338e5820d28979120a63bfc12dac9b1ef47c931e5f80ef31" as const;
+export const IPC_BINDINGS_SHA256 = "436ecb13a4c384721004598f056ede4be7c1f72768f48be7f5ba1e91b523772a" as const;
 export const TAURI_COMMAND_COUNT = 112 as const;
 
 export const TAURI_COMMANDS = [
@@ -239,8 +239,8 @@ export interface TauriCommandArgs {
   browser_kill_switch_acknowledge_purity: { targetSlot?: string | null; observedIp?: string | null };
   browser_kill_switch_set_enabled: { enabled: boolean };
   network_diagnose_domains: Record<string, never>;
-  risk_inspect_local_env: Record<string, never>;
-  risk_probe_consistency: Record<string, never>;
+  risk_inspect_local_env: { targetKey?: string | null };
+  risk_probe_consistency: { targetKey?: string | null };
 }
 
 export type TauriCommandArgsInput<C extends TauriCommandName> =

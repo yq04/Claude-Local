@@ -155,11 +155,36 @@ pub struct RiskBrowserIdentity {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RiskAuditTargetOption {
+    pub key: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_scheme: Option<String>,
+    #[serde(default)]
+    pub is_active_cli: bool,
+    #[serde(default)]
+    pub is_current_browser: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct LocalRiskSnapshot {
     pub context_id: Option<String>,
     #[serde(default)]
     pub browser_identity: Option<RiskBrowserIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_target_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_target_label: Option<String>,
+    #[serde(default)]
+    pub active_cli_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_targets: Vec<RiskAuditTargetOption>,
     pub browser: BrowserDnsGuard,
     pub mihomo: MihomoAudit,
     pub system: SystemNetworkAudit,
@@ -231,6 +256,12 @@ pub struct SlotExitPurityAudit {
     /// Prevents mixed attributed + unattributed groups from falsely suppressing `/24` or multi-port alerts.
     #[serde(skip)]
     pub(crate) has_unattributed: bool,
+    /// In-memory per-role counts decoupled from display label prefixes so cluster detection
+    /// remains accurate regardless of localized/human-readable slot labels.
+    #[serde(skip)]
+    pub(crate) browser_count: usize,
+    #[serde(skip)]
+    pub(crate) relay_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,34 +292,647 @@ pub struct ConsistencyProbeReport {
     pub slot_audit_omitted: usize,
 }
 
-#[tauri::command]
-pub async fn risk_inspect_local_env(app: tauri::AppHandle) -> Result<LocalRiskSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let ctx = crate::browser::current_risk_browser_context(&app);
-        let expected = ctx.clone();
-        let browser_identity =
-            crate::browser::risk_browser_identity(&app, &ctx.context_id).map(|identity| {
-                RiskBrowserIdentity {
-                    name: identity.name,
-                    email: identity.email,
-                    status: identity.status.to_string(),
-                }
+fn mask_risk_label(name: Option<&str>, email: Option<&str>, mask: bool) -> String {
+    let raw = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| email.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    if !mask {
+        return raw.to_string();
+    }
+    if let Some((local, domain)) = raw.split_once('@') {
+        let head: String = local.chars().take(1).collect();
+        let dom_head: String = domain.chars().take(1).collect();
+        return format!("{head}***@{dom_head}***");
+    }
+    let head: String = raw.chars().take(1).collect();
+    format!("{head}***")
+}
+
+fn read_identity_names_and_active_slot_readonly(
+    vault: &std::path::Path,
+) -> (std::collections::HashMap<String, String>, Option<String>) {
+    let mut names = std::collections::HashMap::new();
+    let mut active_browser_slot = None;
+    let db_path = vault.join("identities.sqlite");
+    let Ok(meta) = std::fs::symlink_metadata(&db_path) else {
+        return (names, active_browser_slot);
+    };
+    if crate::cleaner::linked(&meta) || !meta.is_file() {
+        return (names, active_browser_slot);
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return (names, active_browser_slot);
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM identities WHERE empty = 0") {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (id, name) in rows.flatten() {
+                names.insert(id, name);
+            }
+        }
+    }
+    active_browser_slot = conn
+        .query_row(
+            "SELECT value FROM state WHERE key = 'browser.active'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (names, active_browser_slot)
+}
+
+fn parse_proxy_scheme_and_port(raw: &str) -> (Option<String>, Option<u16>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return (None, None);
+    };
+    let scheme = Some(url.scheme().to_ascii_lowercase());
+    let local_host = url.host_str().is_some_and(|host| {
+        let clean = host.trim_matches(['[', ']']);
+        clean.eq_ignore_ascii_case("localhost")
+            || clean == "127.0.0.1"
+            || clean == "::1"
+            || clean
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(is_valid_rfc1918_lan_ipv4)
+    });
+    let port = if local_host {
+        url.port_or_known_default()
+    } else {
+        None
+    };
+    (scheme, port)
+}
+
+fn risk_target_context_id(
+    target_key: &str,
+    configured_proxy: &str,
+    effective_proxy: &str,
+    target_country: Option<&str>,
+    target_timezone: &str,
+    target_language: &str,
+) -> String {
+    let payload = serde_json::to_vec(&(
+        "Claude-Local/risk-target-context/v1",
+        target_key,
+        configured_proxy,
+        effective_proxy,
+        target_country,
+        target_timezone,
+        target_language,
+    ))
+    .unwrap_or_default();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &payload);
+    let mut id = String::from("rtc1-");
+    for byte in &digest.as_ref()[..12] {
+        use std::fmt::Write;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedRiskTarget {
+    context_id: Option<String>,
+    selected_target_key: String,
+    selected_target_kind: String,
+    selected_target_label: String,
+    active_cli_mismatch: bool,
+    available_targets: Vec<RiskAuditTargetOption>,
+    browser_identity: Option<RiskBrowserIdentity>,
+    configured_proxy: String,
+    effective_proxy: String,
+    target_country: Option<String>,
+    target_timezone: String,
+    target_language: String,
+}
+
+fn resolve_risk_audit_target(
+    app: &tauri::AppHandle,
+    requested_key: Option<&str>,
+) -> ResolvedRiskTarget {
+    use tauri::Manager;
+    let browser_ctx = crate::browser::current_risk_browser_context(app);
+    let browser_identity = crate::browser::risk_browser_identity(app, &browser_ctx.context_id)
+        .map(|identity| RiskBrowserIdentity {
+            name: identity.name,
+            email: identity.email,
+            status: identity.status.to_string(),
+        });
+    let Ok(app_data_dir) = app.path().app_data_dir() else {
+        return ResolvedRiskTarget {
+            context_id: browser_ctx.context_id,
+            selected_target_key: "browser_current".into(),
+            selected_target_kind: "browser_current".into(),
+            selected_target_label: browser_identity
+                .as_ref()
+                .and_then(|i| i.name.clone().or_else(|| i.email.clone()))
+                .unwrap_or_default(),
+            active_cli_mismatch: false,
+            available_targets: Vec::new(),
+            browser_identity,
+            configured_proxy: browser_ctx.configured_proxy,
+            effective_proxy: browser_ctx.effective_proxy,
+            target_country: browser_ctx.target_country,
+            target_timezone: browser_ctx.target_timezone,
+            target_language: browser_ctx.target_language,
+        };
+    };
+
+    let privacy_mask = crate::ui_privacy::effective_privacy_mask(app);
+    let vault = app_data_dir.join("identity-vault");
+    let browser_root = app_data_dir.join("browser");
+    let home = crate::cleaner::identity::root().ok();
+    let machine = crate::browser::config::machine().ok();
+    let vault_snap = crate::identities::database::read_risk_audit_vault_readonly(&vault);
+    let banned_ids: std::collections::HashSet<String> =
+        crate::identities::banned::read_store(&vault)
+            .by_id
+            .into_keys()
+            .collect();
+    let (id_names, active_browser_slot) = read_identity_names_and_active_slot_readonly(&vault);
+    let mut warming_cards = crate::identities::warming::read_cards(&vault).unwrap_or_default();
+    warming_cards.sort_by(|a, b| a.id.cmp(&b.id));
+    let relay_cfg = crate::identities::orchestrator::load_config(&app_data_dir);
+
+    let owner_to_slot: std::collections::HashMap<&str, &str> = vault_snap
+        .slot_owners
+        .iter()
+        .map(|(slot, owner)| (owner.as_str(), slot.as_str()))
+        .collect();
+
+    let load_slot_meta = |slot: &str| -> Option<(String, Option<String>, String, String)> {
+        let scope = crate::browser::managed_slot_scope(&browser_root, slot).ok()?;
+        let cfg = crate::browser::config::load(&scope).ok()?;
+        let target_country = machine
+            .as_ref()
+            .and_then(|m| cfg.region(m))
+            .map(|r| r.country.to_string());
+        let target_timezone = machine
+            .as_ref()
+            .map(|m| cfg.timezone(m))
+            .unwrap_or_else(|| cfg.timezone.clone());
+        let target_language = machine
+            .as_ref()
+            .map(|m| cfg.language(m))
+            .unwrap_or_else(|| cfg.language.clone());
+        Some((cfg.proxy, target_country, target_timezone, target_language))
+    };
+
+    let global_baseline_proxy = match vault_snap
+        .proxy_baseline_raw
+        .as_deref()
+        .and_then(crate::identities::store::parse_proxy_baseline_http)
+    {
+        Some(baseline) => baseline,
+        None => home.as_deref().and_then(|h| {
+            crate::identities::orchestrator::config::read_claude_dir_http_proxy(&h.join(".claude"))
+        }),
+    };
+
+    // Resolve active CLI live identity & proxy without touching claude.exe or browser.active.
+    let live_cli = home.as_deref().map(crate::identities::profile::read);
+    let live_cli_proxy = home.as_deref().and_then(|h| {
+        crate::identities::orchestrator::config::read_claude_dir_http_proxy(&h.join(".claude"))
+    });
+    let matched_active_cli_id: Option<String> = live_cli
+        .as_ref()
+        .filter(|l| l.present)
+        .and_then(|live| {
+            vault_snap.saved_identities.iter().find(|saved| {
+                !banned_ids.contains(&saved.id)
+                    && match (live.quota_identity.as_deref(), saved.quota_identity.as_deref()) {
+                        (Some(lqi), Some(sqi)) => lqi == sqi,
+                        _ => match (live.email.as_deref(), saved.email.as_deref()) {
+                            (Some(le), Some(se)) => le.eq_ignore_ascii_case(se),
+                            _ => false,
+                        },
+                    }
+            })
+        })
+        .map(|s| s.id.clone())
+        .or_else(|| {
+            vault_snap
+                .active_id
+                .as_ref()
+                .filter(|id| !banned_ids.contains(*id))
+                .cloned()
+        });
+
+    let active_cli_slot = matched_active_cli_id
+        .as_deref()
+        .and_then(|id| owner_to_slot.get(id).copied());
+    let active_cli_slot_meta = active_cli_slot.and_then(load_slot_meta);
+    let active_cli_effective_proxy = {
+        let cli_p = live_cli_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                matched_active_cli_id
+                    .as_deref()
+                    .and_then(|id| relay_cfg.slot_proxies.get(id))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                global_baseline_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
             });
+        match (cli_p, active_cli_slot_meta.as_ref().map(|m| m.0.as_str())) {
+            (Some(cp), Some(bp)) if !bp.trim().is_empty() => {
+                let (_, cport) = parse_proxy_scheme_and_port(&cp);
+                let (_, bport) = parse_proxy_scheme_and_port(bp);
+                if cport.is_some() && cport == bport {
+                    bp.trim().to_string()
+                } else {
+                    cp
+                }
+            }
+            (Some(cp), _) => cp,
+            (None, Some(bp)) if !bp.trim().is_empty() => bp.trim().to_string(),
+            _ => String::new(),
+        }
+    };
+
+    let (_, cli_port) = parse_proxy_scheme_and_port(&active_cli_effective_proxy);
+    let (_, browser_port) = parse_proxy_scheme_and_port(&browser_ctx.configured_proxy);
+    let browser_is_warming = browser_identity
+        .as_ref()
+        .is_some_and(|i| i.status == "warming");
+    let has_active_cli_target =
+        !active_cli_effective_proxy.is_empty() || live_cli.as_ref().is_some_and(|l| l.present);
+    let active_cli_mismatch = has_active_cli_target
+        && (browser_is_warming
+            || (active_cli_slot.is_some()
+                && active_browser_slot.as_deref() != active_cli_slot)
+            || (cli_port.is_some() && browser_port.is_some() && cli_port != browser_port));
+
+    // Candidate targets registry (read-only, max 12 items)
+    struct Candidate {
+        option: RiskAuditTargetOption,
+        configured_proxy: String,
+        effective_proxy: String,
+        target_country: Option<String>,
+        target_timezone: String,
+        target_language: String,
+        identity: Option<RiskBrowserIdentity>,
+        use_native_browser_ctx: bool,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let system_proxy = machine
+        .as_ref()
+        .map(|m| m.system_proxy.clone())
+        .unwrap_or_default();
+
+    if has_active_cli_target {
+        let cli_name = matched_active_cli_id
+            .as_deref()
+            .and_then(|id| id_names.get(id).map(String::as_str))
+            .or_else(|| {
+                live_cli
+                    .as_ref()
+                    .and_then(|l| l.email.as_deref())
+            });
+        let cli_email = matched_active_cli_id
+            .as_deref()
+            .and_then(|id| {
+                vault_snap
+                    .saved_identities
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.email.as_deref())
+            })
+            .or_else(|| live_cli.as_ref().and_then(|l| l.email.as_deref()));
+        let label = {
+            let masked = mask_risk_label(cli_name, cli_email, privacy_mask);
+            if masked.is_empty() {
+                "CLI".to_string()
+            } else {
+                masked
+            }
+        };
+        let (scheme, port) = parse_proxy_scheme_and_port(&active_cli_effective_proxy);
+        let eff = if active_cli_effective_proxy.is_empty() {
+            system_proxy.clone()
+        } else {
+            active_cli_effective_proxy.clone()
+        };
+        let (tc, tz, lang) = active_cli_slot_meta
+            .as_ref()
+            .map(|(_, c, tz, l)| (c.clone(), tz.clone(), l.clone()))
+            .unwrap_or_else(|| {
+                (
+                    browser_ctx.target_country.clone().or_else(|| Some("US".into())),
+                    if browser_ctx.target_timezone.is_empty() {
+                        "America/New_York".into()
+                    } else {
+                        browser_ctx.target_timezone.clone()
+                    },
+                    if browser_ctx.target_language.is_empty() {
+                        "en-US".into()
+                    } else {
+                        browser_ctx.target_language.clone()
+                    },
+                )
+            });
+        candidates.push(Candidate {
+            option: RiskAuditTargetOption {
+                key: "active_cli".into(),
+                kind: "active_cli".into(),
+                label: label.clone(),
+                proxy_port: port,
+                proxy_scheme: scheme,
+                is_active_cli: true,
+                is_current_browser: !active_cli_mismatch,
+            },
+            configured_proxy: active_cli_effective_proxy.clone(),
+            effective_proxy: eff,
+            target_country: tc,
+            target_timezone: tz,
+            target_language: lang,
+            identity: if !active_cli_mismatch && browser_identity.is_some() {
+                browser_identity.clone()
+            } else {
+                Some(RiskBrowserIdentity {
+                    name: Some(label),
+                    email: None,
+                    status: "active_cli".into(),
+                })
+            },
+            use_native_browser_ctx: !active_cli_mismatch,
+        });
+    }
+
+    if !has_active_cli_target || active_cli_mismatch {
+        let (scheme, port) = parse_proxy_scheme_and_port(&browser_ctx.configured_proxy);
+        let b_label = browser_identity
+            .as_ref()
+            .and_then(|i| {
+                i.name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(i.email.as_deref().filter(|s| !s.trim().is_empty()))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Browser".into());
+        candidates.push(Candidate {
+            option: RiskAuditTargetOption {
+                key: "browser_current".into(),
+                kind: if browser_is_warming {
+                    "warming_card".into()
+                } else {
+                    "browser_current".into()
+                },
+                label: b_label,
+                proxy_port: port,
+                proxy_scheme: scheme,
+                is_active_cli: false,
+                is_current_browser: true,
+            },
+            configured_proxy: browser_ctx.configured_proxy.clone(),
+            effective_proxy: browser_ctx.effective_proxy.clone(),
+            target_country: browser_ctx.target_country.clone(),
+            target_timezone: browser_ctx.target_timezone.clone(),
+            target_language: browser_ctx.target_language.clone(),
+            identity: browser_identity.clone(),
+            use_native_browser_ctx: true,
+        });
+    }
+
+    // Add remaining active (non-banned) saved CLI identities
+    for saved in &vault_snap.saved_identities {
+        if candidates.len() >= 12 || banned_ids.contains(&saved.id) {
+            continue;
+        }
+        if matched_active_cli_id.as_deref() == Some(saved.id.as_str()) {
+            continue;
+        }
+        let slot = owner_to_slot.get(saved.id.as_str()).copied();
+        if active_cli_mismatch && slot.is_some() && active_browser_slot.as_deref() == slot {
+            continue;
+        }
+        let slot_meta = slot.and_then(load_slot_meta);
+        let cli_p = relay_cfg
+            .slot_proxies
+            .get(&saved.id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                global_baseline_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let proxy = match (cli_p, slot_meta.as_ref().map(|m| m.0.as_str())) {
+            (Some(cp), Some(bp)) if !bp.trim().is_empty() => {
+                let (_, cport) = parse_proxy_scheme_and_port(&cp);
+                let (_, bport) = parse_proxy_scheme_and_port(bp);
+                if cport.is_some() && cport == bport {
+                    bp.trim().to_string()
+                } else {
+                    cp
+                }
+            }
+            (Some(cp), _) => cp,
+            (None, Some(bp)) if !bp.trim().is_empty() => bp.trim().to_string(),
+            _ => String::new(),
+        };
+        let (scheme, port) = parse_proxy_scheme_and_port(&proxy);
+        let label = {
+            let masked = mask_risk_label(
+                id_names.get(&saved.id).map(String::as_str),
+                saved.email.as_deref(),
+                privacy_mask,
+            );
+            if masked.is_empty() {
+                saved.id.chars().take(6).collect()
+            } else {
+                masked
+            }
+        };
+        let eff = if proxy.is_empty() {
+            system_proxy.clone()
+        } else {
+            proxy.clone()
+        };
+        let (tc, tz, lang) = slot_meta
+            .as_ref()
+            .map(|(_, c, tz, l)| (c.clone(), tz.clone(), l.clone()))
+            .unwrap_or_else(|| (Some("US".into()), "America/New_York".into(), "en-US".into()));
+        candidates.push(Candidate {
+            option: RiskAuditTargetOption {
+                key: format!("cli:{}", saved.id),
+                kind: "cli_identity".into(),
+                label: label.clone(),
+                proxy_port: port,
+                proxy_scheme: scheme,
+                is_active_cli: false,
+                is_current_browser: false,
+            },
+            configured_proxy: proxy,
+            effective_proxy: eff,
+            target_country: tc,
+            target_timezone: tz,
+            target_language: lang,
+            identity: Some(RiskBrowserIdentity {
+                name: Some(label),
+                email: None,
+                status: "bound".into(),
+            }),
+            use_native_browser_ctx: false,
+        });
+    }
+
+    // Add remaining active warming cards
+    for card in &warming_cards {
+        if candidates.len() >= 12 {
+            break;
+        }
+        let Some(slot) = owner_to_slot.get(card.id.as_str()).copied() else {
+            continue;
+        };
+        if active_browser_slot.as_deref() == Some(slot) {
+            continue;
+        }
+        let Some((proxy, tc, tz, lang)) = load_slot_meta(slot) else {
+            continue;
+        };
+        let (scheme, port) = parse_proxy_scheme_and_port(&proxy);
+        let label = {
+            let masked = mask_risk_label(Some(&card.name), card.email.as_deref(), privacy_mask);
+            if masked.is_empty() {
+                card.id.chars().take(6).collect()
+            } else {
+                masked
+            }
+        };
+        let eff = if proxy.is_empty() {
+            system_proxy.clone()
+        } else {
+            proxy.clone()
+        };
+        candidates.push(Candidate {
+            option: RiskAuditTargetOption {
+                key: format!("warming:{}", card.id),
+                kind: "warming_card".into(),
+                label: label.clone(),
+                proxy_port: port,
+                proxy_scheme: scheme,
+                is_active_cli: false,
+                is_current_browser: false,
+            },
+            configured_proxy: proxy,
+            effective_proxy: eff,
+            target_country: tc,
+            target_timezone: tz,
+            target_language: lang,
+            identity: Some(RiskBrowserIdentity {
+                name: Some(label),
+                email: None,
+                status: "warming".into(),
+            }),
+            use_native_browser_ctx: false,
+        });
+    }
+
+    let chosen_idx = requested_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|req| candidates.iter().position(|c| c.option.key == req))
+        .unwrap_or(0);
+    let available_targets: Vec<RiskAuditTargetOption> =
+        candidates.iter().map(|c| c.option.clone()).collect();
+    let chosen = candidates.swap_remove(chosen_idx);
+
+    let context_id = if chosen.use_native_browser_ctx {
+        browser_ctx.context_id.or_else(|| {
+            Some(risk_target_context_id(
+                &chosen.option.key,
+                &chosen.configured_proxy,
+                &chosen.effective_proxy,
+                chosen.target_country.as_deref(),
+                &chosen.target_timezone,
+                &chosen.target_language,
+            ))
+        })
+    } else {
+        Some(risk_target_context_id(
+            &chosen.option.key,
+            &chosen.configured_proxy,
+            &chosen.effective_proxy,
+            chosen.target_country.as_deref(),
+            &chosen.target_timezone,
+            &chosen.target_language,
+        ))
+    };
+
+    ResolvedRiskTarget {
+        context_id,
+        selected_target_key: chosen.option.key,
+        selected_target_kind: chosen.option.kind,
+        selected_target_label: chosen.option.label,
+        active_cli_mismatch,
+        available_targets,
+        browser_identity: chosen.identity,
+        configured_proxy: chosen.configured_proxy,
+        effective_proxy: chosen.effective_proxy,
+        target_country: chosen.target_country,
+        target_timezone: chosen.target_timezone,
+        target_language: chosen.target_language,
+    }
+}
+
+#[tauri::command]
+pub async fn risk_inspect_local_env(
+    app: tauri::AppHandle,
+    target_key: Option<String>,
+) -> Result<LocalRiskSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = resolve_risk_audit_target(&app, target_key.as_deref());
+        let expected_ctx_id = resolved.context_id.clone();
+        let expected_key = resolved.selected_target_key.clone();
         let browser = parse_browser_dns_guard(
-            &ctx.configured_proxy,
-            ctx.target_country,
-            ctx.target_timezone,
-            ctx.target_language,
+            &resolved.configured_proxy,
+            resolved.target_country.clone(),
+            resolved.target_timezone.clone(),
+            resolved.target_language.clone(),
         );
         let mihomo = mihomo::inspect_local_mihomo();
         let system = system_net::inspect_system_network();
         let cli_security = cli::inspect_local_cli_security();
-        if expected != crate::browser::current_risk_browser_context(&app) {
+        let after = resolve_risk_audit_target(&app, Some(&expected_key));
+        if expected_ctx_id != after.context_id {
             return Err("risk_context_changed".to_string());
         }
         Ok(LocalRiskSnapshot {
-            context_id: ctx.context_id,
-            browser_identity,
+            context_id: resolved.context_id,
+            browser_identity: resolved.browser_identity,
+            selected_target_key: Some(resolved.selected_target_key),
+            selected_target_kind: Some(resolved.selected_target_kind),
+            selected_target_label: Some(resolved.selected_target_label),
+            active_cli_mismatch: resolved.active_cli_mismatch,
+            available_targets: resolved.available_targets,
             browser,
             mihomo,
             system,
@@ -314,22 +958,46 @@ pub(crate) fn collect_slot_audit_targets_in(
 ) -> Vec<probe::SlotProbeTarget> {
     let vault = app_data_dir.join("identity-vault");
     let vault_snap = crate::identities::database::read_risk_audit_vault_readonly(&vault);
+    let banned_ids: std::collections::HashSet<String> =
+        crate::identities::banned::read_store(&vault)
+            .by_id
+            .into_keys()
+            .collect();
+    let active_saved: Vec<&crate::identities::database::SavedIdentityAuditRef> = vault_snap
+        .saved_identities
+        .iter()
+        .filter(|s| !banned_ids.contains(&s.id))
+        .collect();
+    let active_saved_index: std::collections::HashMap<&str, usize> = active_saved
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i + 1))
+        .collect();
+    let mut warming_cards = crate::identities::warming::read_cards(&vault).unwrap_or_default();
+    warming_cards.sort_by(|a, b| a.id.cmp(&b.id));
+    let warming_index: std::collections::HashMap<String, usize> = warming_cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.clone(), i + 1))
+        .collect();
+
     let slot_owners = vault_snap.slot_owners;
     let mut targets: Vec<probe::SlotProbeTarget> = Vec::new();
     let relay_cfg = crate::identities::orchestrator::load_config(app_data_dir);
     let excluded_ids: std::collections::HashSet<String> =
         relay_cfg.excluded_account_ids.into_iter().collect();
+
+    // Include explicit slotProxies ONLY for real, non-banned saved identities (excluding
+    // deleted/archived/banned leftovers in smart_relay_v1.json).
     let mut relay_map: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     for (id, raw_proxy) in relay_cfg.slot_proxies {
         let trimmed = raw_proxy.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && active_saved_index.contains_key(id.as_str()) {
             relay_map.insert(id, trimmed.to_string());
         }
     }
-    // Include saved non-excluded relay accounts that inherit the global CLI proxy baseline
-    // (`proxy_baseline` snapshot in SQLite, falling back to `~/.claude/settings(.local).json`),
-    // so multi-account or relay-vs-warming-card collisions on the shared global port are never missed.
+    // Include active (non-banned, non-excluded) saved identities inheriting the global CLI proxy baseline.
     let global_baseline_proxy = match vault_snap
         .proxy_baseline_raw
         .as_deref()
@@ -345,27 +1013,23 @@ pub(crate) fn collect_slot_audit_targets_in(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        for saved in &vault_snap.saved_identities {
+        for saved in &active_saved {
             if excluded_ids.contains(&saved.id) || relay_map.contains_key(&saved.id) {
                 continue;
             }
             relay_map.insert(saved.id.clone(), baseline.to_string());
         }
     }
-    let mut relay_idx = 0usize;
     for (id, proxy) in relay_map {
-        relay_idx += 1;
-        let short: String = id.chars().take(6).collect();
+        let idx = active_saved_index.get(id.as_str()).copied().unwrap_or(0);
         targets.push(probe::SlotProbeTarget {
-            label: format!("relay#{relay_idx}:{short}"),
+            label: format!("cli#{idx}"),
             source: "relay".to_string(),
             proxy,
             owner_key: Some(format!("acct:{id}")),
         });
     }
-    // Also include an unsaved live `"current"` CLI account (present in `home/.claude.json`
-    // and distinct from all saved identities) when not excluded, so collisions between
-    // unsaved `"current"` and saved accounts / warming cards are caught too.
+    // Include an unsaved live `"current"` CLI account (distinct from all saved identities) when not excluded.
     if let Some(h) = home {
         if !excluded_ids.contains("current") {
             let live = crate::identities::profile::read(h);
@@ -393,9 +1057,8 @@ pub(crate) fn collect_slot_audit_targets_in(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        relay_idx += 1;
                         targets.push(probe::SlotProbeTarget {
-                            label: format!("relay#{relay_idx}:cur"),
+                            label: "cli#current".to_string(),
                             source: "relay".to_string(),
                             proxy: proxy.to_string(),
                             owner_key: Some("acct:current".to_string()),
@@ -405,55 +1068,62 @@ pub(crate) fn collect_slot_audit_targets_in(
             }
         }
     }
+
+    // Browser slots: strictly audit ONLY slots bound to active (non-banned) saved CLI identities
+    // or active warming cards in warming_cards.json (eliminating deleted/orphan contexts/* dirs,
+    // banned identities' leftover slots, and stale unbound legacy configs on multi-slot vaults).
     let browser_root = app_data_dir.join("browser");
-    let Ok(entries) = std::fs::read_dir(browser_root.join("contexts")) else {
-        targets.extend(
-            crate::browser::workspaces::all_slot_proxies_for_risk_audit(&browser_root)
-                .into_iter()
-                .map(|(label, proxy)| {
-                    let owner_key = if label == "browser:legacy" {
-                        slot_owners.get("legacy").map(|id| format!("acct:{id}"))
-                    } else {
-                        None
-                    };
-                    probe::SlotProbeTarget {
-                        owner_key,
-                        label,
-                        source: "browser".to_string(),
-                        proxy,
-                    }
-                }),
-        );
-        return targets;
-    };
-    let mut slots: Vec<_> = entries
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|slot| crate::identities::browser_link::valid_slot(slot) && slot != "legacy")
-        .collect();
-    slots.push("legacy".to_string());
-    slots.sort();
-    for (index, slot) in slots.into_iter().enumerate() {
-        let Ok(scope) = crate::browser::managed_slot_scope(&browser_root, &slot) else {
+    let mut active_browser_entries: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut sorted_bindings: Vec<(&String, &String)> = slot_owners.iter().collect();
+    sorted_bindings.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (slot, owner_id) in sorted_bindings {
+        if !crate::identities::browser_link::valid_slot(slot) {
             continue;
-        };
-        if let Ok(config) = crate::browser::config::load(&scope) {
-            if !config.proxy.trim().is_empty() {
-                let short: String = slot.chars().take(6).collect();
-                // Bound slots map to `acct:<id>`. Unbound isolated `contexts/<slot>` entries
-                // (e.g. warming cards) belong to a distinct logical account (`browser:<slot>`) so
-                // sharing a port/IP with an existing saved account's CLI relay MUST trigger `same_ip`.
-                // Only unbound `"legacy"` stays `None` to avoid single-account legacy false alarms.
-                let owner_key = slot_owners
-                    .get(&slot)
-                    .map(|id| format!("acct:{id}"))
-                    .or_else(|| (slot != "legacy").then(|| format!("browser:{slot}")));
-                targets.push(probe::SlotProbeTarget {
-                    label: format!("browser#{}:{short}", index + 1),
-                    source: "browser".into(),
-                    proxy: config.proxy,
-                    owner_key,
-                });
-            }
+        }
+        if let Some(&cli_idx) = active_saved_index.get(owner_id.as_str()) {
+            active_browser_entries.push((
+                slot.clone(),
+                format!("cli-browser#{cli_idx}"),
+                Some(format!("acct:{owner_id}")),
+            ));
+        } else if let Some(&warm_idx) = warming_index.get(owner_id.as_str()) {
+            active_browser_entries.push((
+                slot.clone(),
+                format!("warming#{warm_idx}"),
+                Some(format!("warming:{owner_id}")),
+            ));
+        }
+    }
+
+    let mut loaded_browser_count = 0usize;
+    for (slot, label, owner_key) in active_browser_entries {
+        if let Some(proxy) = crate::browser::workspaces::read_slot_proxy(&browser_root, &slot) {
+            loaded_browser_count += 1;
+            targets.push(probe::SlotProbeTarget {
+                label,
+                source: "browser".into(),
+                proxy,
+                owner_key,
+            });
+        }
+    }
+
+    // Legacy single-account fallback: only include unbound `legacy` browser/config.json when no
+    // active bound browser slot loaded and the vault is still single-account with no warming cards
+    // (avoiding stale legacy residue in multi-account/warming vaults).
+    if loaded_browser_count == 0
+        && !slot_owners.contains_key("legacy")
+        && active_saved.len() <= 1
+        && warming_cards.is_empty()
+    {
+        if let Some(proxy) = crate::browser::workspaces::read_slot_proxy(&browser_root, "legacy") {
+            targets.push(probe::SlotProbeTarget {
+                label: "browser:legacy".to_string(),
+                source: "browser".into(),
+                proxy,
+                owner_key: None,
+            });
         }
     }
     targets
@@ -462,49 +1132,51 @@ pub(crate) fn collect_slot_audit_targets_in(
 #[tauri::command]
 pub async fn risk_probe_consistency(
     app: tauri::AppHandle,
+    target_key: Option<String>,
 ) -> Result<ConsistencyProbeReport, String> {
     let before_app = app.clone();
-    let (context, slot_targets) = tauri::async_runtime::spawn_blocking(move || {
+    let requested = target_key.clone();
+    let (resolved, slot_targets) = tauri::async_runtime::spawn_blocking(move || {
         (
-            crate::browser::current_risk_browser_context(&before_app),
+            resolve_risk_audit_target(&before_app, requested.as_deref()),
             collect_slot_audit_targets(&before_app),
         )
     })
     .await
     .map_err(|_| "risk_context_unavailable".to_string())?;
-    if context.context_id.is_none() {
+    if resolved.context_id.is_none() {
         return Err("risk_context_unavailable".into());
     }
 
-    let proxy_for_trace = context.effective_proxy.clone();
-    let trace_handle = tauri::async_runtime::spawn(async move {
-        probe_consistency_urls(
-            &proxy_for_trace,
-            "https://claude.ai/cdn-cgi/trace",
-            "https://withpersona.com/cdn-cgi/trace",
-            "https://cloudflare-dns.com/cdn-cgi/trace",
-            true,
-        )
-        .await
-    });
-    let batch_handle = tauri::async_runtime::spawn(async move {
-        probe::probe_slot_proxies_batch(slot_targets).await
-    });
-    let mut report = trace_handle
-        .await
-        .map_err(|_| "风控一致性探测被中断。".to_string())?;
-    let (slot_audits, omitted) = batch_handle.await.unwrap_or_default();
+    let proxy_for_trace = resolved.effective_proxy.clone();
+    let primary_group_key = (!proxy_for_trace.trim().is_empty())
+        .then(|| probe::batch_probe_group_key(&proxy_for_trace).0);
+    // Run primary 3-way trace + ISP + EDNS FIRST on an uncontested proxy channel so dual-hop
+    // residential proxies are not starved by concurrent multi-slot batch probes.
+    let mut report = probe_consistency_urls(
+        &proxy_for_trace,
+        "https://claude.ai/cdn-cgi/trace",
+        "https://withpersona.com/cdn-cgi/trace",
+        "https://cloudflare-dns.com/cdn-cgi/trace",
+        true,
+    )
+    .await;
+
+    let preprobed = primary_group_key.zip(report.exit_isp.clone());
+    let (slot_audits, omitted) = probe::probe_slot_proxies_batch(slot_targets, preprobed).await;
     report.exit_clusters = probe::exit_cluster_warnings(&slot_audits);
     report.slot_audit_omitted = omitted;
     report.slot_audits = slot_audits;
+
+    let selected_key = resolved.selected_target_key.clone();
     let after = tauri::async_runtime::spawn_blocking(move || {
-        crate::browser::current_risk_browser_context(&app)
+        resolve_risk_audit_target(&app, Some(&selected_key))
     })
     .await
     .map_err(|_| "risk_context_unavailable".to_string())?;
-    if context != after {
+    if resolved.context_id != after.context_id {
         return Err("risk_context_changed".into());
     }
-    report.context_id = context.context_id;
+    report.context_id = resolved.context_id;
     Ok(report)
 }

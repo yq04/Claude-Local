@@ -4,7 +4,6 @@
  * [PROTOCOL]: Keep additions local to identity workbench controls; never touch 166×286 `.identity-card` geometry or no-transform transition rules.
  */
 
-@layer features {
 .identity-confirm-target.warming-promote-target {
   flex-wrap: wrap;
   gap: 6px 16px;
@@ -2910,9 +2909,7 @@
   padding-top: 4px;
   color: var(--muted-foreground);
 }
-}
 
-@layer overrides {
 .identity-header-actions button.isolate {
   height: 28px;
   min-height: 28px;
@@ -2940,11 +2937,12 @@
 html[data-window-hidden="true"] *,
 html[data-window-hidden="true"] *::before,
 html[data-window-hidden="true"] *::after {
-  animation-play-state: paused;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+  animation-play-state: paused !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
+.identity-confirm .identity-banned-delete-note,
 .identity-banned-delete-note {
   padding: 8px 10px;
   border-radius: 7px;
@@ -2954,20 +2952,22 @@ html[data-window-hidden="true"] *::after {
   font-size: 11.5px;
   line-height: 1.5;
 }
+:root.dark .identity-confirm .identity-banned-delete-note,
 :root.dark .identity-banned-delete-note {
   border-color: rgba(248, 113, 113, 0.34);
   background: rgba(239, 68, 68, 0.14);
   color: #fecaca;
 }
 
+.identity-relay-account-right .identity-relay-ban-btn,
 .identity-relay-ban-btn {
   color: #991b1b;
   border-color: rgba(185, 28, 28, 0.32);
   background: rgba(185, 28, 28, 0.09);
 }
+:root.dark .identity-relay-account-right .identity-relay-ban-btn,
 :root.dark .identity-relay-ban-btn {
   color: #fca5a5;
   border-color: rgba(248, 113, 113, 0.36);
   background: rgba(248, 113, 113, 0.15);
-}
 }

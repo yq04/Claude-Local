@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Claude 四个固定服务域名、用户触发的原生只读诊断、发行者固定的 iKuuu/Kookeey 推广链接、AI 配置提示词、多端口 Clash YAML 生成器（buildMultiPortClashYaml）、隐私遮罩偏好、Pika 图标、env-pages.css 与双语文案。
- * [OUTPUT]: 定高占位防跳动的顶部内联复制状态胶囊、四栏链式拓扑发丝遥测条、三列紧凑代理配置卡（徽章 + 角色标签 + 步骤脚注与单复制按钮）、带独立分组标头的只读多端口 Clash 配置生成入口及 Portaled `AppDialog` 弹窗（2-12 端口、起始端口、代理组名、`listeners[].rule` + `sub-rules:` + TUN `REJECT-DROP` fail-closed 开关、支持合并导入绑定浏览器/未绑定 SmartRelay `slotProxies`/养号卡回环端口的 `collectImportedLocalPorts` 与纯复制 YAML）、支持隐私遮罩的 2×2 边线四域名连通性矩阵及由 `risk-clash-template.ts` 单一真源派生的双语 AI 配置提示词。
+ * [OUTPUT]: 定高占位防跳动的顶部内联复制状态胶囊、四栏链式拓扑发丝遥测条、三列紧凑代理配置卡（徽章 + 角色标签 + 步骤脚注与单复制按钮）、带独立分组标头的只读多端口 Clash 配置生成入口及 Portaled `AppDialog` 弹窗（2-12 端口、起始端口、代理组名、`listeners[].rule` + `sub-rules:` + TUN `REJECT-DROP` fail-closed 开关、支持合并导入绑定浏览器/未绑定 SmartRelay `slotProxies`/养号卡回环端口的 `collectImportedLocalPorts` 与纯复制 YAML）、支持隐私遮罩与实际探测通道（CLI/浏览器/系统/直连）展示的 2×2 边线四域名连通性矩阵及由 `risk-clash-template.ts` 单一真源派生的双语 AI 配置提示词。
  * [POS]: 固定链接随软件分享，不接受本机自定义覆盖或外部自动导航；仅在点击检测后发起连通性探测；多端口生成器仅只读复制 YAML，不写入任何磁盘配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -34,7 +34,44 @@ export type DomainDiagnosis = {
   latency_ms: number | null;
   ip: string | null;
   message: string;
+  proxy_source?: 'cli' | 'browser' | 'system' | 'direct' | string | null;
+  proxy_endpoint?: string | null;
 };
+
+export function formatDiagnosticEndpoint(endpoint: string | null | undefined, privacyMask: boolean): string {
+  const trimmed = endpoint?.trim();
+  if (!trimmed) return '';
+  if (!privacyMask) return trimmed;
+  const bracketed = trimmed.match(/^\[([^\]]+)\]:(\d+)$/);
+  if (bracketed) return `[${maskIpAddress(bracketed[1], true)}]:${bracketed[2]}`;
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx > 0 && /^\d+$/.test(trimmed.slice(colonIdx + 1))) {
+    const host = trimmed.slice(0, colonIdx);
+    const port = trimmed.slice(colonIdx + 1);
+    return `${maskIpAddress(host, true)}:${port}`;
+  }
+  return maskIpAddress(trimmed, true);
+}
+
+export function formatDiagnosticPeer(
+  item: Pick<DomainDiagnosis, 'ip' | 'proxy_endpoint'>,
+  privacyMask: boolean,
+): string {
+  const ip = item.ip?.trim();
+  if (!ip) return '';
+  const endpoint = item.proxy_endpoint?.trim();
+  if (endpoint) {
+    const isLoopbackPeer = ip === '127.0.0.1' || ip === '::1';
+    const endpointMatchesLoopback =
+      endpoint.startsWith('127.0.0.1:')
+      || endpoint.toLowerCase().startsWith('localhost:')
+      || endpoint.startsWith('[::1]:');
+    if (isLoopbackPeer && endpointMatchesLoopback) {
+      return formatDiagnosticEndpoint(endpoint, privacyMask);
+    }
+  }
+  return maskIpAddress(ip, privacyMask);
+}
 
 // Publisher-approved public referral links are bundled with every build, not user preferences.
 export const IKUUU_REFERRAL_URL = 'https://ikuuu.top/auth/register?code=j6Vd';
@@ -136,6 +173,19 @@ export function VpsPanel() {
   const passed = results.filter(item => item?.ok).length;
   const phase = diagnosing ? 'checking' : diagnosticsError ? 'failed' : diagnostics ? (passed === claudeDomains.length ? 'passed' : 'failed') : 'idle';
   const statusText = phase === 'checking' ? '检测中' : phase === 'passed' ? '检测成功' : phase === 'failed' ? '检测失败' : '待检测';
+  const diagnosticRouteItem = diagnostics?.find(item => item.proxy_source || item.proxy_endpoint);
+  const maskedRouteEndpoint = formatDiagnosticEndpoint(diagnosticRouteItem?.proxy_endpoint, privacyMask);
+  const routeLabel = diagnosticRouteItem?.proxy_source === 'cli'
+    ? (maskedRouteEndpoint ? t('relay.applyActiveCliLabel', {proxy: maskedRouteEndpoint}) : t('代理环境'))
+    : diagnosticRouteItem?.proxy_source === 'browser'
+      ? (maskedRouteEndpoint ? t('relay.browserSlotLabel', {proxy: maskedRouteEndpoint}) : t('浏览器代理'))
+      : diagnosticRouteItem?.proxy_source === 'system'
+        ? (maskedRouteEndpoint ? `${t('系统代理')} (${maskedRouteEndpoint})` : t('系统代理'))
+        : diagnosticRouteItem?.proxy_source === 'direct'
+          ? t('relay.proxyDirectPill')
+          : maskedRouteEndpoint
+            ? t('relay.proxyCustomPill', {endpoint: maskedRouteEndpoint})
+            : '';
   const hop4Detail = phase === 'idle'
     ? t('network.hop4IdleDetail')
     : diagnostics && !diagnosticsError
@@ -436,7 +486,12 @@ export function VpsPanel() {
                 {phase === 'passed' ? '✓' : phase === 'failed' ? '×' : '◌'}
               </span>
               <strong>{t(statusText)}</strong>
-              {diagnostics && !diagnosticsError && <span>{t('已通过 {v0} / {v1} 项', {v0: passed, v1: claudeDomains.length})}</span>}
+              {diagnostics && !diagnosticsError && (
+                <span>
+                  {t('已通过 {v0} / {v1} 项', {v0: passed, v1: claudeDomains.length})}
+                  {routeLabel ? ` · ${routeLabel}` : ''}
+                </span>
+              )}
               {diagnosticsError && <p>{tNativeError(diagnosticsError)}</p>}
             </div>
           )}
@@ -459,7 +514,7 @@ export function VpsPanel() {
                     )}
                     {item?.ip && (
                       <span className="domain-ip" title={t('连接对端，不代表出口 IP')}>
-                        {maskIpAddress(item.ip, privacyMask)}
+                        {formatDiagnosticPeer(item, privacyMask)}
                       </span>
                     )}
                   </div>

@@ -1,17 +1,16 @@
 /**
  * [INPUT]: Tailwind 4、本地 Cromma UI 主题与 styles/tokens.css 统一根令牌表。
- * [OUTPUT]: 声明全站 CSS 级联层序（reset/tokens/cromma/base/layout/features/utilities/overrides），引入设计令牌、浅色基础主题与控件扫描入口。
+ * [OUTPUT]: 含 Windows 中文 UI 回退的共用系统字体、中性黑白页面底色、浅色基础主题与控件扫描入口（保持 unlayered 令牌/业务样式稳定覆盖 Tailwind @layer theme/base/utilities，杜绝 --font-sans/--font-mono/--shadow-* 自引用循环失效）。
  * [POS]: 两个前端入口的基础样式；业务布局在 style.css，不包含官网营销样式。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-@layer reset, tokens, cromma, base, utilities, layout, features, overrides;
 @import "tailwindcss";
-@import "cromma-ui/theme.css" layer(cromma);
+@import "cromma-ui/theme.css";
 @import "./styles/tokens.css";
 @source "../vendor/cromma-ui/src";
-@layer base {
-  :root { color-scheme: light; }
+:root {
+  color-scheme: light;
 }
 @theme inline { --color-ground: var(--ground); --font-sans: var(--font-sans); }
-@layer base { body { margin: 0; min-height: 100%; background: var(--ground); color: var(--foreground); font-family: var(--font-sans); -webkit-font-smoothing: antialiased; } }
+body { margin: 0; min-height: 100%; background: var(--ground); color: var(--foreground); font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
 @layer base { a { color: inherit; text-decoration: none; } }

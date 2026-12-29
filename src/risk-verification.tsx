@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生只读环境快照（risk_inspect_local_env 含 CLI 遥测护盾/OTel 外泄/Claude Desktop（umber-finch.bin）/MCP 与项目供应链 CVE-2025-59536/CVE-2026-21852 审计、物理网卡公网 IPv6 标志 global_ipv6_active 及 Mihomo Sift/Hexagon/Telemetry/默认 7890 端口指纹标志 has_sift_rules / has_telemetry_rules / default_clash_port_7890）、用户触发的三路边缘一致性探针（risk_probe_consistency）、Cromma Button/Checkbox/Input、隐私遮罩偏好与双语文案。
- * [OUTPUT]: 四模块单层工作台布局：安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]`、Clash 默认 7890 端口提示 `[data-risk-clash-port-7890]`、物理网卡原生公网 IPv6 旁路告警 `[data-risk-global-ipv6]`、OTel 外泄告警 `[data-risk-cli-otel]`、Claude Desktop/umber-finch 硬件指纹提醒 `[data-risk-claude-desktop]`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `[data-risk-project-supply-chain-alert]`、项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
+ * [OUTPUT]: 四模块单层工作台布局：顶栏只读被测通道切换器 `[data-risk-target-switcher]`（默认对齐活跃 CLI 且零干扰运行中 `claude.exe` 与 `browser.active`，支持一键切换活跃 CLI / 各 CLI 身份 / 养号卡独立实测）、安全态势与复用共享基座的四栏可折行遥测条（含 Datadog/遥测 `[data-risk-telemetry-rules]`、Sift/Hexagon `[data-risk-sift-rules]`、Clash 默认 7890 端口提示 `[data-risk-clash-port-7890]`、物理网卡原生公网 IPv6 旁路告警 `[data-risk-global-ipv6]`、OTel 外泄告警 `[data-risk-cli-otel]`、Claude Desktop/umber-finch 硬件指纹提醒 `[data-risk-claude-desktop]`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `[data-risk-project-supply-chain-alert]`、项目级代理冲突告警 `[data-risk-project-proxy-conflicts]`）、带分组标头的双层三列静态/动态核验矩阵（含多源纯净度细分与全景远端 DNS/多槽位批量验纯面板 `[data-risk-panoramic-audit]`）与两段式修复栏及 strict-route 闭环修复向导、双栏均衡排布的移动端 3+2 徽章扫码桥接（含贴边分隔独立提示框）及使用 Cromma Checkbox 的 6 步前置飞行清单（含 PayPal 站点清理直达助手）。
  * [POS]: 风控验证主页面；零上游凭据读取、零临时口令落盘、严格拦截非 RFC1918 内网暴露，所有修复通过可审计 AI 提示词或用户显式下载完成。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -83,6 +83,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   const {privacyMask} = usePreferences();
 
   const [local, setLocal] = useState<LocalRiskSnapshot | null>(null);
+  const [selectedTargetKey, setSelectedTargetKey] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(true);
   const [inspectError, setInspectError] = useState('');
 
@@ -118,6 +119,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   const request = useRef(0);
   const operationBusy = useRef(false);
   const contextInvalidated = useRef(false);
+  const selectedTargetRef = useRef<string | null>(null);
   const touched = useRef({lanIpTouched, portTouched, modeTouched});
   touched.current = {lanIpTouched, portTouched, modeTouched};
 
@@ -126,21 +128,29 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     window.clearTimeout(wakeTimer.current);
   }, []);
 
-  const refreshLocalSnapshot = useCallback(async (preserveLocal = false) => {
+  const refreshLocalSnapshot = useCallback(async (preserveLocal = false, overrideTargetKey?: string | null) => {
     if (operationBusy.current) return;
     operationBusy.current = true;
     contextInvalidated.current = false;
     const id = ++request.current;
     const current = () => live.current && request.current === id && !contextInvalidated.current;
+    const reqKey = overrideTargetKey !== undefined ? overrideTargetKey : selectedTargetRef.current;
     setInspecting(true);
     setInspectError('');
     if (!preserveLocal) setLocal(null);
     setProbe(null);
     setProbeError('');
     try {
-      const snap = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
+      const snap = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>(
+        'risk_inspect_local_env',
+        {targetKey: reqKey},
+      );
       if (!current()) return;
       setLocal(snap);
+      if (snap.selected_target_key) {
+        selectedTargetRef.current = snap.selected_target_key;
+        setSelectedTargetKey(snap.selected_target_key);
+      }
       if (!touched.current.lanIpTouched) {
         setLanIp(snap.system.lan_ipv4_candidates[0] ?? '');
       }
@@ -149,7 +159,9 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
         const preferredPort =
           snap.browser.proxy_local_port && dedicatedPorts.includes(snap.browser.proxy_local_port)
             ? snap.browser.proxy_local_port
-            : dedicatedPorts[0];
+            : snap.browser.proxy_local_port && isValidBridgePort(snap.browser.proxy_local_port)
+              ? snap.browser.proxy_local_port
+              : dedicatedPorts[0];
         if (preferredPort) {
           setPortInput(String(preferredPort));
         }
@@ -220,14 +232,21 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     contextInvalidated.current = false;
     const id = ++request.current;
     const current = () => live.current && request.current === id && !contextInvalidated.current;
+    const reqKey = selectedTargetRef.current;
     setProbing(true);
     setProbeError('');
     setProbe(null);
     setInspectError('');
     try {
-      const freshProbe = await invokeCommand<'risk_probe_consistency', ConsistencyProbeReport>('risk_probe_consistency');
+      const freshProbe = await invokeCommand<'risk_probe_consistency', ConsistencyProbeReport>(
+        'risk_probe_consistency',
+        {targetKey: reqKey},
+      );
       if (!current()) return;
-      const freshLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
+      const freshLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>(
+        'risk_inspect_local_env',
+        {targetKey: reqKey},
+      );
       if (!current()) return;
       setLocal(freshLocal);
       if (!isCurrentRiskProbe(freshLocal, freshProbe)) {
@@ -240,7 +259,10 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
       if (current()) setProbeError(msg);
       if (msg === 'risk_context_changed' && current()) {
         try {
-          const updatedLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
+          const updatedLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>(
+            'risk_inspect_local_env',
+            {targetKey: reqKey},
+          );
           if (current()) setLocal(updatedLocal);
         } catch {
           /* Keep previous snapshot alongside context-changed notice */
@@ -253,6 +275,14 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
         if (contextInvalidated.current) void refreshLocalSnapshot();
       }
     }
+  }
+
+  function handleSelectTarget(nextKey: string) {
+    if (probing || inspecting || nextKey === activeTargetKey) return;
+    selectedTargetRef.current = nextKey;
+    setSelectedTargetKey(nextKey);
+    setPortTouched(false);
+    void refreshLocalSnapshot(true, nextKey);
   }
 
   async function copyText(id: string, value: string) {
@@ -406,14 +436,18 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
   const auditTitleKey = banner.titleKey;
   const auditDescKey = banner.descKey;
 
+  const activeTargetKey = local?.selected_target_key ?? selectedTargetKey;
+  const availableTargets = local?.available_targets ?? [];
   const browserDotClass = local?.browser_identity
     ? local.browser_identity.status === 'warming'
       ? 'is-warming'
       : 'is-ready'
     : '';
-  const browserDisplayName = local?.browser_identity
-    ? maskDisplayName(local.browser_identity.name, local.browser_identity.email, privacyMask) || t('risk.telemetry.uninspected')
-    : t('risk.telemetry.uninspected');
+  const browserDisplayName = local?.selected_target_label
+    ? `${maskDisplayName(local.selected_target_label, null, privacyMask) || local.selected_target_label}${local.browser.proxy_local_port ? ` (:${local.browser.proxy_local_port})` : ''}`
+    : local?.browser_identity
+      ? maskDisplayName(local.browser_identity.name, local.browser_identity.email, privacyMask) || t('risk.telemetry.uninspected')
+      : t('risk.telemetry.uninspected');
   const coreDotClass =
     local?.mihomo.config_source === 'running_core' && local.mihomo.config_source_status === 'confirmed'
       ? 'is-ready'
@@ -465,6 +499,37 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
       <header className="cleanup-title risk-header">
         <h1>{t('风控验证')}</h1>
         <div className="risk-header-actions">
+          {availableTargets.length > 1 && (
+            <div className="risk-pill-tabs" role="tablist" aria-label={t('risk.target.switcherAria')} data-risk-target-switcher>
+              {availableTargets.map(opt => {
+                const active = opt.key === activeTargetKey;
+                const roleLabel =
+                  opt.kind === 'active_cli'
+                    ? t('risk.target.activeCli')
+                    : opt.kind === 'warming_card'
+                      ? t('risk.target.warmingCard')
+                      : opt.kind === 'cli_identity'
+                        ? t('risk.target.cliIdentity')
+                        : t('risk.target.currentBrowser');
+                const safeLabel = maskDisplayName(opt.label, null, privacyMask) || opt.label;
+                const portSuffix = opt.proxy_port ? ` :${opt.proxy_port}` : '';
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    role="tab"
+                    className="risk-pill-tab"
+                    aria-selected={active}
+                    disabled={inspecting || probing}
+                    data-risk-target-option={opt.key}
+                    onClick={() => handleSelectTarget(opt.key)}
+                  >
+                    {`${roleLabel} · ${safeLabel}${portSuffix}`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <Button
             variant="secondary"
             size="small"
@@ -530,14 +595,26 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
             <div className="env-telemetry-cell risk-telemetry-cell">
               <div className="env-telemetry-head">
                 <span className={`env-status-dot${browserDotClass ? ` ${browserDotClass}` : ''}`} aria-hidden="true" />
-                <span className="env-telemetry-label">{t('risk.telemetry.browserLabel')}</span>
+                <span className="env-telemetry-label">{t('risk.telemetry.targetLabel')}</span>
               </div>
               <strong data-risk-browser-identity={local?.browser_identity?.status} title={browserDisplayName}>
                 {browserDisplayName}
               </strong>
-              <small data-browser-owner-scope title={t('risk.browserOwnerScope')}>
-                {t('risk.browserOwnerScope')}
-              </small>
+              {local?.active_cli_mismatch ? (
+                activeTargetKey === 'active_cli' ? (
+                  <small className="is-ok" data-browser-owner-scope title={t('risk.target.autoAlignedCli')}>
+                    {t('risk.target.autoAlignedCli')}
+                  </small>
+                ) : (
+                  <small className="is-warn" data-browser-owner-scope title={t('risk.target.mismatchSwitchToCli')}>
+                    {t('risk.target.mismatchSwitchToCli')}
+                  </small>
+                )
+              ) : (
+                <small data-browser-owner-scope title={t('risk.browserOwnerScope')}>
+                  {t('risk.browserOwnerScope')}
+                </small>
+              )}
             </div>
 
             <div className="env-telemetry-cell risk-telemetry-cell">

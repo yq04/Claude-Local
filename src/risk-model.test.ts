@@ -43,6 +43,7 @@ import {
   hasPromptSelfIncriminationMarkers,
   isCliMcpBoundarySafe,
   isCliSecurityShieldOk,
+  parseRiskSlotLabel,
   isCurrentRiskProbe,
   generateBridgeCredentials,
   isValidBridgePort,
@@ -2189,6 +2190,121 @@ test('v0.4.19 anti-fingerprint audit detects default port 7890, OTel telemetry e
   ]) {
     const zh = translate(key, {}, 'zh');
     const en = translate(key, {}, 'en');
+    expect(zh).not.toBe(key);
+    expect(en).not.toBe(key);
+    expect(zh).not.toMatch(/\{\w+\}/);
+    expect(en).not.toMatch(/\{\w+\}/);
+    expect(/[\u3400-\u9fff\uf900-\ufaff]/.test(en)).toBe(false);
+  }
+});
+
+test('v0.5.1 surfaces persona probe error reason, parses slot labels, and validates new i18n keys', () => {
+  const local: LocalRiskSnapshot = {
+    selected_target_key: 'active_cli',
+    selected_target_kind: 'active_cli',
+    selected_target_label: 'acct***',
+    active_cli_mismatch: true,
+    available_targets: [
+      {
+        key: 'active_cli',
+        kind: 'active_cli',
+        label: 'acct***',
+        proxy_port: 7899,
+        proxy_scheme: 'socks5',
+        is_active_cli: true,
+        is_current_browser: false,
+      },
+      {
+        key: 'browser_current',
+        kind: 'warming_card',
+        label: 'warm***',
+        proxy_port: 7901,
+        proxy_scheme: 'socks5',
+        is_active_cli: false,
+        is_current_browser: true,
+      },
+    ],
+    browser: {
+      proxy_configured: true,
+      proxy_scheme: 'socks5',
+      proxy_local_port: 7899,
+      remote_dns_locked: true,
+      target_country: 'US',
+      target_timezone: 'America/New_York',
+      target_language: 'en-US',
+    },
+    mihomo: {
+      detected: true,
+      config_source: 'running_core',
+      config_source_status: 'confirmed',
+      dns_projection_complete: true,
+      dns_has_encrypted_resolver: true,
+      client_kind: 'clash-verge-rev',
+      mixed_port: 7900,
+      allow_lan: false,
+      tun_enabled: true,
+      tun_strict_route: true,
+      dns_enabled: true,
+      dns_enhanced_mode: 'fake-ip',
+      dns_respect_rules: true,
+      dns_has_remote_doh: true,
+      dns_has_domestic_plain: false,
+      dns_has_nameserver_policy: true,
+      has_claude_rules: true,
+      has_persona_rules: true,
+      has_sift_rules: true,
+      has_telemetry_rules: true,
+      has_quic_reject: true,
+      has_geoip_cn: true,
+      dedicated_listener_port: 7899,
+    },
+    system: {
+      tun_adapter_active: true,
+      secondary_plaintext_dns_active: false,
+      lan_ipv4_candidates: ['192.168.1.10'],
+      public_wan_detected: false,
+    },
+  };
+  const probePersonaTimeout: ConsistencyProbeReport = {
+    claude: {domain: 'claude.ai', ok: true, country: 'US', colo: 'IAD', ip: '198.51.100.10', latency_ms: 900, error: null},
+    persona: {domain: 'withpersona.com', ok: false, country: null, colo: null, ip: null, latency_ms: 8000, error: 'timeout'},
+    unlisted_dns: {domain: 'cloudflare-dns.com', ok: true, country: 'US', colo: 'IAD', ip: '198.51.100.10', latency_ms: 800, error: null},
+    exit_isp: null,
+    same_country: null,
+    same_exit_ip: null,
+    unlisted_same_country: true,
+  };
+  const personaCheck = evaluateRiskChecks(local, probePersonaTimeout, false).find(c => c.id === 'persona_consistency')!;
+  expect(personaCheck.status).toBe('fail');
+  expect(personaCheck.summaryKey).toBe('risk.check.personaConsistency.unreachable');
+  expect(personaCheck.summaryParams).toEqual({error: 'withpersona.com: timeout'});
+  expect(translate(personaCheck.summaryKey, personaCheck.summaryParams, 'zh')).toContain('withpersona.com: timeout');
+  expect(translate(personaCheck.summaryKey, personaCheck.summaryParams, 'en')).toContain('withpersona.com: timeout');
+
+  expect(parseRiskSlotLabel('cli#current')).toEqual({kind: 'cli_current'});
+  expect(parseRiskSlotLabel('cli#2')).toEqual({kind: 'cli', index: 2});
+  expect(parseRiskSlotLabel('cli-browser#3')).toEqual({kind: 'cli_browser', index: 3});
+  expect(parseRiskSlotLabel('warming#1')).toEqual({kind: 'warming', index: 1});
+  expect(parseRiskSlotLabel('browser:legacy')).toEqual({kind: 'raw', raw: 'browser:legacy'});
+
+  const keysWithParams: Array<[string, Record<string, string | number>]> = [
+    ['risk.check.personaConsistency.unreachable', {error: 'withpersona.com: timeout'}],
+    ['risk.telemetry.targetLabel', {}],
+    ['risk.target.switcherAria', {}],
+    ['risk.target.activeCli', {}],
+    ['risk.target.cliIdentity', {}],
+    ['risk.target.warmingCard', {}],
+    ['risk.target.currentBrowser', {}],
+    ['risk.target.autoAlignedCli', {}],
+    ['risk.target.mismatchSwitchToCli', {}],
+    ['risk.panoramic.slotLabelCliCurrent', {}],
+    ['risk.panoramic.slotLabelCli', {index: 1}],
+    ['risk.panoramic.slotLabelCliBrowser', {index: 2}],
+    ['risk.panoramic.slotLabelWarming', {index: 3}],
+  ];
+  for (const [key, params] of keysWithParams) {
+    const zh = translate(key, params, 'zh');
+    const en = translate(key, params, 'en');
     expect(zh).not.toBe(key);
     expect(en).not.toBe(key);
     expect(zh).not.toMatch(/\{\w+\}/);

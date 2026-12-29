@@ -5,7 +5,6 @@
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
 
-@layer features {
 .usage-page { --usage-total: var(--local-accent); }
 .usage-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; flex-shrink: 0; }
 .usage-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -268,5 +267,4 @@
 @media (max-width: 620px) {
   .usage-header-actions { justify-content: flex-start; }
   .usage-action-group { justify-content: flex-start; }
-}
 }

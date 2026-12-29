@@ -3,7 +3,6 @@
 /* [POS]: Dedicated stylesheet for src/floating-monitor.tsx and the main-window header toggle button. */
 /* [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md */
 
-@layer features {
 :root {
   --hud-ok: #16a34a;
   --hud-ok-soft: rgba(22, 163, 74, 0.14);
@@ -1060,16 +1059,13 @@
   font-weight: 700;
   color: var(--foreground);
 }
-}
 
-@layer overrides {
 html:has(.fm-viewport),
 body:has(.fm-viewport),
 #root:has(.fm-viewport),
 html:has(.monitor-hud-shell),
 body:has(.monitor-hud-shell),
 #root:has(.monitor-hud-shell) {
-  background: transparent;
-  background-color: transparent;
-}
+  background: transparent !important;
+  background-color: transparent !important;
 }

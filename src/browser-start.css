@@ -4,7 +4,6 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 `src/CLAUDE.md`
  */
 
-@layer features {
 .verification-blocking-alert {
   margin: 0;
   padding: 16px 20px;
@@ -278,5 +277,4 @@
   .verification-cross-context {
     padding: 12px 16px;
   }
-}
 }

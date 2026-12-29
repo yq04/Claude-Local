@@ -264,10 +264,12 @@ pub(crate) fn build_slot_purity_audit_from_exit(
         error: None,
         owner_keys: Vec::new(),
         has_unattributed: false,
+        browser_count: 0,
+        relay_count: 0,
     }
 }
 
-fn batch_probe_group_key(raw_proxy: &str) -> (String, bool) {
+pub(crate) fn batch_probe_group_key(raw_proxy: &str) -> (String, bool) {
     let normalized = crate::browser::config::normalize_reqwest_proxy(raw_proxy);
     crate::browser::config::loopback_proxy_group_key(&normalized)
         .unwrap_or((normalized, false))
@@ -287,6 +289,8 @@ pub(crate) struct ProxyProbeGroup {
     pub(crate) sources: BTreeSet<String>,
     pub(crate) owners: BTreeSet<String>,
     pub(crate) has_unattributed: bool,
+    pub(crate) browser_count: usize,
+    pub(crate) relay_count: usize,
     socks: Option<String>,
     other: Option<String>,
     http: Option<String>,
@@ -301,7 +305,14 @@ pub(crate) fn group_slot_probes(targets: Vec<SlotProbeTarget>) -> BTreeMap<Strin
         }
         let (key, prefers_socks) = batch_probe_group_key(trimmed);
         let entry = groups.entry(key).or_default();
-        entry.labels.insert(target.label);
+        let inserted = entry.labels.insert(target.label);
+        if inserted {
+            if target.source == "browser" {
+                entry.browser_count += 1;
+            } else if target.source == "relay" {
+                entry.relay_count += 1;
+            }
+        }
         entry.sources.insert(target.source);
         if let Some(owner) = target.owner_key.filter(|s| !s.trim().is_empty()) {
             entry.owners.insert(owner);
@@ -340,30 +351,43 @@ where
 
 pub(crate) async fn probe_slot_proxies_batch(
     targets: Vec<SlotProbeTarget>,
+    preprobed: Option<(String, crate::browser::network::Exit)>,
 ) -> (Vec<SlotExitPurityAudit>, usize) {
     const MAX_PROXY_GROUPS: usize = 32;
     let grouped = group_slot_probes(targets);
     let omitted = grouped.len().saturating_sub(MAX_PROXY_GROUPS);
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
     let mut handles = Vec::new();
-    for group in grouped.into_values().take(MAX_PROXY_GROUPS) {
+    for (group_key, group) in grouped.into_iter().take(MAX_PROXY_GROUPS) {
+        let preprobed_exit = preprobed
+            .as_ref()
+            .filter(|(k, _)| k == &group_key)
+            .map(|(_, exit)| exit.clone());
         let permit_sem = sem.clone();
         handles.push(tauri::async_runtime::spawn(async move {
-            let _permit = permit_sem.acquire_owned().await.ok();
             let port = group.socks.as_deref().or(group.other.as_deref()).and_then(proxy_port_only);
-            let result = probe_group_with(&group, |proxy| async move {
-                tokio::time::timeout(Duration::from_secs(10), crate::browser::network::probe(&proxy))
-                    .await.map_err(|_| "timeout".to_string())?
-            }).await;
+            let result = if let Some(exit) = preprobed_exit {
+                Ok(exit)
+            } else {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                probe_group_with(&group, |proxy| async move {
+                    tokio::time::timeout(Duration::from_secs(12), crate::browser::network::probe(&proxy))
+                        .await.map_err(|_| "timeout".to_string())?
+                }).await
+            };
             let labels: Vec<_> = group.labels.into_iter().collect();
             let source = group.sources.into_iter().collect::<Vec<_>>().join("+");
             let owner_keys: Vec<_> = group.owners.into_iter().collect();
             let has_unattributed = group.has_unattributed;
+            let browser_count = group.browser_count;
+            let relay_count = group.relay_count;
             match result {
                 Ok(exit) => {
                     let mut audit = build_slot_purity_audit_from_exit(labels, source, port, exit);
                     audit.owner_keys = owner_keys;
                     audit.has_unattributed = has_unattributed;
+                    audit.browser_count = browser_count;
+                    audit.relay_count = relay_count;
                     audit
                 }
                 Err(err) => SlotExitPurityAudit {
@@ -385,6 +409,8 @@ pub(crate) async fn probe_slot_proxies_batch(
                     error: Some(err),
                     owner_keys,
                     has_unattributed,
+                    browser_count,
+                    relay_count,
                 },
             }
         }));
@@ -445,6 +471,26 @@ pub(crate) fn exit_cluster_warnings(items: &[SlotExitPurityAudit]) -> Vec<ExitCl
         }
         ExitClusterWarning { kind: kind.into(), value, asns: asns.into_iter().collect(), slot_labels: labels.into_iter().collect() }
     };
+    let row_role_counts = |row: &SlotExitPurityAudit| -> (usize, usize) {
+        if row.browser_count > 0 || row.relay_count > 0 {
+            return (row.browser_count, row.relay_count);
+        }
+        let browsers = row
+            .slot_labels
+            .iter()
+            .filter(|label| {
+                label.starts_with("browser")
+                    || label.starts_with("cli-browser#")
+                    || label.starts_with("warming#")
+            })
+            .count();
+        let relays = row
+            .slot_labels
+            .iter()
+            .filter(|label| label.starts_with("relay") || label.starts_with("cli#"))
+            .count();
+        (browsers, relays)
+    };
     let mut warnings = Vec::new();
     for (ip, rows) in &ips {
         let distinct_acct_owners: BTreeSet<&str> = rows
@@ -454,16 +500,13 @@ pub(crate) fn exit_cluster_warnings(items: &[SlotExitPurityAudit]) -> Vec<ExitCl
         let all_targets_attributed = rows
             .iter()
             .all(|row| !row.has_unattributed && !row.owner_keys.is_empty());
-        let browser_labels = rows
-            .iter()
-            .flat_map(|row| row.slot_labels.iter())
-            .filter(|label| label.starts_with("browser"))
-            .count();
-        let relay_labels = rows
-            .iter()
-            .flat_map(|row| row.slot_labels.iter())
-            .filter(|label| label.starts_with("relay"))
-            .count();
+        let mut browser_labels = 0usize;
+        let mut relay_labels = 0usize;
+        for row in rows {
+            let (b, r) = row_role_counts(row);
+            browser_labels += b;
+            relay_labels += r;
+        }
         let same_single_owner_across_rows = all_targets_attributed
             && distinct_acct_owners.len() == 1
             && browser_labels <= 1
@@ -486,16 +529,13 @@ pub(crate) fn exit_cluster_warnings(items: &[SlotExitPurityAudit]) -> Vec<ExitCl
         let all_targets_attributed = rows
             .iter()
             .all(|row| !row.has_unattributed && !row.owner_keys.is_empty());
-        let browser_labels = rows
-            .iter()
-            .flat_map(|row| row.slot_labels.iter())
-            .filter(|label| label.starts_with("browser"))
-            .count();
-        let relay_labels = rows
-            .iter()
-            .flat_map(|row| row.slot_labels.iter())
-            .filter(|label| label.starts_with("relay"))
-            .count();
+        let mut browser_labels = 0usize;
+        let mut relay_labels = 0usize;
+        for row in &rows {
+            let (b, r) = row_role_counts(row);
+            browser_labels += b;
+            relay_labels += r;
+        }
         if all_targets_attributed
             && distinct_acct_owners.len() == 1
             && browser_labels <= 1
@@ -609,13 +649,13 @@ pub fn parse_cloudflare_trace(domain: &str, body: &str, latency_ms: u64) -> Trac
     }
 }
 
-async fn fetch_trace_endpoint(
-    client: reqwest::Client,
+async fn fetch_trace_endpoint_once(
+    client: &reqwest::Client,
     domain: &'static str,
-    url: String,
+    url: &str,
 ) -> TraceEndpointResult {
     let started = Instant::now();
-    let response = match client.get(&url).send().await {
+    let response = match client.get(url).send().await {
         Ok(resp) => resp,
         Err(err) => {
             let code = if err.is_timeout() {
@@ -681,6 +721,43 @@ async fn fetch_trace_endpoint(
     }
 }
 
+pub(crate) async fn fetch_trace_endpoint(
+    client: reqwest::Client,
+    domain: &'static str,
+    url: String,
+    fallback_url: Option<&'static str>,
+) -> TraceEndpointResult {
+    let first = fetch_trace_endpoint_once(&client, domain, &url).await;
+    if first.ok {
+        return first;
+    }
+    let transient = matches!(
+        first.error.as_deref(),
+        Some("timeout" | "connect_failed" | "network_error")
+    );
+    if transient {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let retry = fetch_trace_endpoint_once(&client, domain, &url).await;
+        if retry.ok {
+            return retry;
+        }
+        if let Some(alt) = fallback_url {
+            let alt_res = fetch_trace_endpoint_once(&client, domain, alt).await;
+            if alt_res.ok {
+                return alt_res;
+            }
+        }
+        return retry;
+    }
+    if let Some(alt) = fallback_url {
+        let alt_res = fetch_trace_endpoint_once(&client, domain, alt).await;
+        if alt_res.ok {
+            return alt_res;
+        }
+    }
+    first
+}
+
 pub(crate) async fn probe_consistency_urls(
     proxy: &str,
     claude_url: &str,
@@ -692,8 +769,8 @@ pub(crate) async fn probe_consistency_urls(
         .no_proxy()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8));
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12));
 
     let trimmed = crate::browser::config::normalize_reqwest_proxy(proxy);
     if !trimmed.is_empty() {
@@ -733,18 +810,29 @@ pub(crate) async fn probe_consistency_urls(
 
     let c_url = claude_url.to_string();
     let p_url = persona_url.to_string();
+    let p_fallback = (persona_url == "https://withpersona.com/cdn-cgi/trace")
+        .then_some("https://inquiry.withpersona.com/cdn-cgi/trace");
     let u_url = unlisted_url.to_string();
     let proxy_owned = trimmed.to_string();
 
-    let t_claude =
-        tauri::async_runtime::spawn(fetch_trace_endpoint(client.clone(), "claude.ai", c_url));
+    let t_claude = tauri::async_runtime::spawn(fetch_trace_endpoint(
+        client.clone(),
+        "claude.ai",
+        c_url,
+        None,
+    ));
     let t_persona = tauri::async_runtime::spawn(fetch_trace_endpoint(
         client.clone(),
         "withpersona.com",
         p_url,
+        p_fallback,
     ));
-    let t_unlisted =
-        tauri::async_runtime::spawn(fetch_trace_endpoint(client, "cloudflare-dns.com", u_url));
+    let t_unlisted = tauri::async_runtime::spawn(fetch_trace_endpoint(
+        client,
+        "cloudflare-dns.com",
+        u_url,
+        None,
+    ));
     let t_isp = if include_isp {
         Some(tauri::async_runtime::spawn(async move {
             crate::browser::network::probe(&proxy_owned).await.ok()

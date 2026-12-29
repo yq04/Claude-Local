@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub(crate) const MAX_YAML_BYTES: usize = crate::generated_specs::MAX_MIHOMO_CONFIG_BYTES;
 pub(crate) const MAX_YAML_DEPTH: usize = 16;
-pub(crate) const MAX_ALIAS_EXPANSIONS: usize = 256;
+pub(crate) const MAX_ALIAS_EXPANSIONS: usize = 2048;
 pub(crate) const MAX_YAML_NODES: usize = 150_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,9 +358,6 @@ impl<'a> Parser<'a> {
     }
 
     fn resolve_alias(&mut self, name: &str) -> YamlNode {
-        if self.in_dns_section {
-            self.saw_alias_at_dns = true;
-        }
         self.alias_expansions = self.alias_expansions.saturating_add(1);
         if self.alias_expansions > MAX_ALIAS_EXPANSIONS {
             self.had_error = true;
@@ -369,6 +366,9 @@ impl<'a> Parser<'a> {
         let Some(node) = self.anchors.get(name).cloned() else {
             self.saw_unresolved_alias = true;
             self.had_error = true;
+            if self.in_dns_section {
+                self.saw_alias_at_dns = true;
+            }
             return YamlNode::Null;
         };
         let extra = count_nodes(&node);

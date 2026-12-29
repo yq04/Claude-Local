@@ -27,6 +27,15 @@ fn project_resolver_str(raw: &str, audit: &mut MihomoAudit) {
             return;
         }
     }
+    if value.starts_with("rcode://") {
+        // Local synthetic DNS response (e.g. rcode://success or rcode://refused in nameserver-policy);
+        // never contacts an external resolver and keeps DNS projection complete.
+        return;
+    }
+    if value.starts_with("dhcp://") {
+        audit.dns_has_domestic_plain = true;
+        return;
+    }
     let encrypted = ["https://", "tls://", "quic://", "h3://"]
         .iter()
         .any(|s| value.starts_with(s));

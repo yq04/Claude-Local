@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules、遥测规则标志 has_telemetry_rules、默认 7890 端口指纹标志 default_clash_port_7890 与多端口专属监听列表 dedicated_listener_ports、Claude CLI 遥测护盾/OTel 外泄/Claude Desktop（umber-finch.bin）/供应链 CVE-2025-59536/CVE-2026-21852 审计、网卡 RFC1918 候选与物理网卡公网 IPv6 标志 global_ipv6_active）与三路边缘 trace 一致性实测结果。
- * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules、默认 7890 端口指纹告警 `defaultClashPort7890`、物理网卡公网 IPv6 旁路告警 `globalIpv6Active` 及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则（含 sing-box v1.11–1.13+ 规范、手机 Clash Mi 非常规 `mixed-port: 17890` 与收窄后的 Shadowrocket `always-real-ip`）与桌面长 SSE 流 TCP keep-alive 保活、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段（含 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` / `DISABLE_FEEDBACK_COMMAND`）与安全边界纯函数审计（含统一护盾、OTel 外泄 `otel_telemetry_exposed`、Claude Desktop/umber-finch 风险判定 `hasClaudeDesktopRisk`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `project_supply_chain_risks`、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
+ * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含目标通道选择模型 `RiskAuditTargetOption`、槽位标签解析 `parseRiskSlotLabel`、`persona_consistency` 具体失败原因透出、多端口专属监听识别 `getDedicatedListenerPorts` 覆盖 browser_dns_lock 与 kyc_routing_rules、默认 7890 端口指纹告警 `defaultClashPort7890`、物理网卡公网 IPv6 旁路告警 `globalIpv6Active` 及 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则（含 sing-box v1.11–1.13+ 规范、手机 Clash Mi 非常规 `mixed-port: 17890` 与收窄后的 Shadowrocket `always-real-ip`）与桌面长 SSE 流 TCP keep-alive 保活、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段（含 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` / `DISABLE_FEEDBACK_COMMAND`）与安全边界纯函数审计（含统一护盾、OTel 外泄 `otel_telemetry_exposed`、Claude Desktop/umber-finch 风险判定 `hasClaudeDesktopRisk`、全局 `ANTHROPIC_BASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` 与项目级供应链风险 `project_supply_chain_risks`、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -111,14 +111,47 @@ export type SystemNetworkAudit = {
   non_english_system_locale?: boolean;
 };
 
+export type RiskAuditTargetOption = {
+  key: string;
+  kind: 'active_cli' | 'cli_identity' | 'warming_card' | 'browser_current' | string;
+  label: string;
+  proxy_port?: number | null;
+  proxy_scheme?: string | null;
+  is_active_cli: boolean;
+  is_current_browser: boolean;
+};
+
 export type LocalRiskSnapshot = {
   context_id?: string | null;
   browser_identity?: {name: string | null; email: string | null; status: string} | null;
+  selected_target_key?: string | null;
+  selected_target_kind?: string | null;
+  selected_target_label?: string | null;
+  active_cli_mismatch?: boolean;
+  available_targets?: RiskAuditTargetOption[];
   browser: BrowserDnsGuard;
   mihomo: MihomoAudit;
   system: SystemNetworkAudit;
   cli_security?: CliSecurityAudit | null;
 };
+
+export type ParsedRiskSlotLabel =
+  | {kind: 'cli_current'}
+  | {kind: 'cli'; index: number}
+  | {kind: 'cli_browser'; index: number}
+  | {kind: 'warming'; index: number}
+  | {kind: 'raw'; raw: string};
+
+export function parseRiskSlotLabel(raw: string): ParsedRiskSlotLabel {
+  if (raw === 'cli#current') return {kind: 'cli_current'};
+  const cliMatch = /^cli#(\d+)$/.exec(raw);
+  if (cliMatch) return {kind: 'cli', index: Number(cliMatch[1])};
+  const cliBrowserMatch = /^cli-browser#(\d+)$/.exec(raw);
+  if (cliBrowserMatch) return {kind: 'cli_browser', index: Number(cliBrowserMatch[1])};
+  const warmingMatch = /^warming#(\d+)$/.exec(raw);
+  if (warmingMatch) return {kind: 'warming', index: Number(warmingMatch[1])};
+  return {kind: 'raw', raw};
+}
 
 export type TraceEndpointResult = {
   domain: string;
@@ -540,11 +573,15 @@ export function evaluateRiskChecks(
       summaryKey: 'risk.check.personaConsistency.pending',
     });
   } else if (!probe.persona.ok || !probe.claude.ok) {
+    const detail = !probe.persona.ok
+      ? `withpersona.com: ${probe.persona.error || 'timeout'}`
+      : `claude.ai: ${probe.claude.error || 'timeout'}`;
     checks.push({
       id: 'persona_consistency',
       status: 'fail',
       titleKey: 'risk.check.personaConsistency.title',
       summaryKey: 'risk.check.personaConsistency.unreachable',
+      summaryParams: {error: detail},
     });
   } else if (compareProbeExits(probe) === 'different_country') {
     checks.push({

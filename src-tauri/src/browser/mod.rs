@@ -675,18 +675,26 @@ pub(crate) fn managed_slot_scope(root: &Path, slot: &str) -> Result<PathBuf, Str
     Ok(scope)
 }
 
-pub(crate) fn configured_or_system_proxy(app: &tauri::AppHandle) -> String {
-    let configured = root(app)
+pub(crate) fn configured_proxy(app: &tauri::AppHandle) -> Option<String> {
+    root(app)
         .and_then(|r| workspaces::scope(&r))
         .and_then(|s| config::load(&s))
         .ok()
-        .map(|c| c.proxy)
-        .filter(|p| !p.is_empty());
-    configured.unwrap_or_else(|| {
-        config::machine()
-            .map(|m| m.system_proxy)
-            .unwrap_or_default()
-    })
+        .map(|c| c.proxy.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+pub(crate) fn system_proxy() -> Option<String> {
+    config::machine()
+        .ok()
+        .map(|m| m.system_proxy.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+pub(crate) fn configured_or_system_proxy(app: &tauri::AppHandle) -> String {
+    configured_proxy(app)
+        .or_else(system_proxy)
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

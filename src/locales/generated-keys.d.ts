@@ -1,5 +1,5 @@
 // AUTO-GENERATED FROM src/locales/zh.yaml & en.yaml — DO NOT EDIT
-// LOCALES_SHA256: 82aec959eac396fa66810234d98e4abe492a3b62577c9f099b75c2522cf092a4
+// LOCALES_SHA256: 12240aed28ccb69719f0d042eec5113cdfcfabe24433840d9a306d3a4c32a99c
 // Regenerate with: python scripts/gen_i18n_types.py
 /**
  * [INPUT]: src/locales/zh.yaml and src/locales/en.yaml (strict 1:1 keys & {slot} placeholders).
@@ -1197,7 +1197,7 @@ export interface I18nParams {
   "risk.check.personaConsistency.pending": Record<string, never>;
   "risk.check.personaConsistency.title": Record<string, never>;
   "risk.check.personaConsistency.unknown": Record<string, never>;
-  "risk.check.personaConsistency.unreachable": Record<string, never>;
+  "risk.check.personaConsistency.unreachable": { error: I18nParamValue };
   "risk.checklist.antiEmulatorBadge": Record<string, never>;
   "risk.checklist.antiEmulatorNote": Record<string, never>;
   "risk.checklist.paypalCookieBadge": Record<string, never>;
@@ -1319,6 +1319,10 @@ export interface I18nParams {
   "risk.panoramic.sameExitSubnet": { value: I18nParamValue };
   "risk.panoramic.slotAuditsOmitted": { count: I18nParamValue };
   "risk.panoramic.slotAuditsTitle": { count: I18nParamValue };
+  "risk.panoramic.slotLabelCli": { index: I18nParamValue };
+  "risk.panoramic.slotLabelCliBrowser": { index: I18nParamValue };
+  "risk.panoramic.slotLabelCliCurrent": Record<string, never>;
+  "risk.panoramic.slotLabelWarming": { index: I18nParamValue };
   "risk.panoramic.slotStatusFailed": Record<string, never>;
   "risk.panoramic.slotStatusOk": Record<string, never>;
   "risk.panoramic.slotStatusRisk": { reason: I18nParamValue };
@@ -1347,12 +1351,20 @@ export interface I18nParams {
   "risk.strictRouteGuide.whyNotEnough": Record<string, never>;
   "risk.strictRouteGuide.whyNotEnoughTitle": Record<string, never>;
   "risk.system.globalIpv6Warn": Record<string, never>;
+  "risk.target.activeCli": Record<string, never>;
+  "risk.target.autoAlignedCli": Record<string, never>;
+  "risk.target.cliIdentity": Record<string, never>;
+  "risk.target.currentBrowser": Record<string, never>;
+  "risk.target.mismatchSwitchToCli": Record<string, never>;
+  "risk.target.switcherAria": Record<string, never>;
+  "risk.target.warmingCard": Record<string, never>;
   "risk.telemetry.browserLabel": Record<string, never>;
   "risk.telemetry.cliLabel": Record<string, never>;
   "risk.telemetry.cliProxyReady": Record<string, never>;
   "risk.telemetry.coreLabel": Record<string, never>;
   "risk.telemetry.mcpDetail": Record<string, never>;
   "risk.telemetry.mcpLabel": Record<string, never>;
+  "risk.telemetry.targetLabel": Record<string, never>;
   "risk.telemetry.telemetryPending": Record<string, never>;
   "risk.telemetry.uninspected": Record<string, never>;
   "risk.workflow.whyDesc": Record<string, never>;
@@ -2898,6 +2910,7 @@ export type I18nKeyWithParams =
   | "risk.check.personaConsistency.countryMismatch"
   | "risk.check.personaConsistency.ipDiffSameCountry"
   | "risk.check.personaConsistency.ok"
+  | "risk.check.personaConsistency.unreachable"
   | "risk.checklist.progress"
   | "risk.checklist.step1Desc"
   | "risk.checklist.step4Desc"
@@ -2914,6 +2927,9 @@ export type I18nKeyWithParams =
   | "risk.panoramic.sameExitSubnet"
   | "risk.panoramic.slotAuditsOmitted"
   | "risk.panoramic.slotAuditsTitle"
+  | "risk.panoramic.slotLabelCli"
+  | "risk.panoramic.slotLabelCliBrowser"
+  | "risk.panoramic.slotLabelWarming"
   | "risk.panoramic.slotStatusRisk"
   | "usage.avgCostPerRequest"
   | "usage.avgTokensPerRequest"
@@ -3029,6 +3045,6 @@ export type I18nKeyWithParams =
 
 export type I18nKeyNoParams = Exclude<I18nKey, I18nKeyWithParams>;
 
-export declare const I18N_KEY_COUNT: 2717;
-export declare const I18N_KEY_WITH_PARAMS_COUNT: 293;
-export declare const I18N_KEY_NO_PARAMS_COUNT: 2424;
+export declare const I18N_KEY_COUNT: 2729;
+export declare const I18N_KEY_WITH_PARAMS_COUNT: 297;
+export declare const I18N_KEY_NO_PARAMS_COUNT: 2432;

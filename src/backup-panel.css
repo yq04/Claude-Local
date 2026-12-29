@@ -5,7 +5,6 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
-@layer features {
 .backup-panel .backup-card { display: grid; gap: 12px; padding: 14px 16px; border-radius: 12px; }
 .backup-panel .backup-card > p { margin: 0; color: var(--muted-foreground, #666); font-size: 12px; line-height: 1.5; }
 .backup-location { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
@@ -38,5 +37,4 @@
 }
 @media (max-width: 680px) {
   .backup-location-actions { margin-left: 0; flex-basis: 100%; }
-}
 }

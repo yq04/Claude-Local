@@ -1532,7 +1532,24 @@ sub-rules:
             Some("acct:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
 
-        // Case B: contexts/<warming_slot> exists (NOT in browser_bindings!) on SAME port :7899 as rec_a's relay.
+        // Case B: active warming card registered in warming_cards.json + browser_bindings on SAME port :7899 as rec_a's relay.
+        let warming_card_id = "d0000000000000000000000000000001";
+        std::fs::write(
+            vault.join("warming_cards.json"),
+            serde_json::json!({
+                "version": 1,
+                "cards": [{"id": warming_card_id, "name": "Warm 01", "stage": "warming_free", "created_ymd": "2026-01-01", "created_at": 1, "updated_at": 1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![warming_card_id, warming_slot, 2u32],
+        )
+        .unwrap();
+        drop(conn);
         let warming_scope = browser_root.join("contexts").join(warming_slot);
         let mut warming_cfg = crate::browser::config::Config::default();
         warming_cfg.proxy = "socks5://127.0.0.1:7899".into();
@@ -1543,8 +1560,8 @@ sub-rules:
         let group_7899 = grouped.values().next().expect("expected grouped :7899");
         assert!(group_7899.owners.contains(&format!("acct:{rec_a}")));
         assert!(
-            group_7899.owners.contains(&format!("browser:{warming_slot}")),
-            "unbound isolated warming slot must carry distinct browser:<slot> owner: {:?}",
+            group_7899.owners.contains(&format!("warming:{warming_card_id}")),
+            "active warming card slot must carry distinct warming:<card_id> owner: {:?}",
             group_7899.owners
         );
         let make_exit = crate::browser::network::Exit {
@@ -1566,6 +1583,8 @@ sub-rules:
         );
         audit.owner_keys = group_7899.owners.iter().cloned().collect();
         audit.has_unattributed = group_7899.has_unattributed;
+        audit.browser_count = group_7899.browser_count;
+        audit.relay_count = group_7899.relay_count;
         let warnings = probe::exit_cluster_warnings(&[audit.clone()]);
         assert_eq!(
             warnings.len(),
@@ -1637,6 +1656,8 @@ sub-rules:
             );
             audit.owner_keys = group.owners.iter().cloned().collect();
             audit.has_unattributed = group.has_unattributed;
+            audit.browser_count = group.browser_count;
+            audit.relay_count = group.relay_count;
             audit
         };
 
@@ -1696,13 +1717,28 @@ sub-rules:
         assert!(probe::exit_cluster_warnings(&[audit_excl]).is_empty());
 
         // 4. SQLite `proxy_baseline` overrides live `~/.claude/settings.json`:
-        //    - When baseline is `:7905` and warming card is also on `:7905` -> MUST catch same_ip!
+        //    - When baseline is `:7905` and active warming card is also on `:7905` -> MUST catch same_ip!
         let _ = std::fs::remove_file(browser_root.join("config.json"));
+        let warming_card_id = "d0000000000000000000000000000002";
+        std::fs::write(
+            vault.join("warming_cards.json"),
+            serde_json::json!({
+                "version": 1,
+                "cards": [{"id": warming_card_id, "name": "Warm B", "stage": "warming_free", "created_ymd": "2026-01-01", "created_at": 1, "updated_at": 1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut warming_cfg = crate::browser::config::Config::default();
         warming_cfg.proxy = "socks5://127.0.0.1:7905".into();
         crate::browser::config::save(&browser_root.join("contexts").join(warming_slot), &warming_cfg)
             .unwrap();
         let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![warming_card_id, warming_slot, 2u32],
+        )
+        .unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO state(key,value) VALUES('proxy_baseline', ?1)",
             rusqlite::params![serde_json::json!({
@@ -1720,7 +1756,7 @@ sub-rules:
         assert_eq!(grp_bw.len(), 1);
         let g_bw = grp_bw.values().next().unwrap();
         assert!(g_bw.owners.contains(&format!("acct:{rec_a}")));
-        assert!(g_bw.owners.contains(&format!("browser:{warming_slot}")));
+        assert!(g_bw.owners.contains(&format!("warming:{warming_card_id}")));
         let audit_bw = audit_from_group(g_bw, 7905, "203.0.114.25");
         let w_bw = probe::exit_cluster_warnings(&[audit_bw]);
         assert_eq!(w_bw.len(), 1);
@@ -1810,6 +1846,8 @@ sub-rules:
             );
             audit.owner_keys = group.owners.iter().cloned().collect();
             audit.has_unattributed = group.has_unattributed;
+            audit.browser_count = group.browser_count;
+            audit.relay_count = group.relay_count;
             audit
         };
 
@@ -1895,7 +1933,24 @@ sub-rules:
             "single account global relay + own bound browser in same /24 must NOT false-alarm"
         );
 
-        // 4. Global-baseline saved account on :7899 (.10) + warming card on DIFFERENT port :7902 (.30, same /24) -> MUST fire same_subnet24!
+        // 4. Global-baseline saved account on :7899 (.10) + active warming card on DIFFERENT port :7902 (.30, same /24) -> MUST fire same_subnet24!
+        let warming_card_id = "d0000000000000000000000000000003";
+        std::fs::write(
+            vault.join("warming_cards.json"),
+            serde_json::json!({
+                "version": 1,
+                "cards": [{"id": warming_card_id, "name": "Warm Sub", "stage": "warming_free", "created_ymd": "2026-01-01", "created_at": 1, "updated_at": 1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params![warming_card_id, warming_slot, 2u32],
+        )
+        .unwrap();
+        drop(conn);
         let mut warming_cfg = crate::browser::config::Config::default();
         warming_cfg.proxy = "socks5://127.0.0.1:7902".into();
         crate::browser::config::save(&browser_root.join("contexts").join(warming_slot), &warming_cfg)
@@ -2705,4 +2760,339 @@ rules:
         let parsed: SystemNetworkAudit = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.smhnr_disabled, None);
         assert_eq!(parsed.dpapi_claude_credential_count, None);
+    }
+
+    #[test]
+    fn v0_5_1_clash_verge_dns_anchors_aliases_and_rcode_keep_projection_complete() {
+        // Reproduces real Clash Verge Rev runtime YAML: &a1..&a4 anchors with >256 *a1..*a4 aliases
+        // inside dns.nameserver-policy, empty fallback, plus rcode:// and dhcp:// resolver forms.
+        let mut yaml = String::from(
+            r#"
+mixed-port: 7900
+allow-lan: false
+tun:
+  enable: true
+  strict-route: true
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  ipv6: false
+  direct-nameserver: &a4
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  proxy-server-nameserver: &a1
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://dns.google/dns-query
+  fallback: []
+  nameserver-policy:
+    'geosite:cn,private': *a4
+    '*.example-blocked.invalid': rcode://success
+"#,
+        );
+        for i in 0..300 {
+            let alias = if i % 2 == 0 { "*a1" } else { "*a4" };
+            yaml.push_str(&format!("    'domain-{i}.example.invalid': {alias}\n"));
+        }
+        yaml.push_str(
+            r#"
+rules:
+  - DOMAIN-SUFFIX,claude.ai,US-Res
+  - DOMAIN-SUFFIX,withpersona.com,US-Res
+  - DOMAIN-SUFFIX,sift.com,US-Res
+  - DOMAIN-KEYWORD,datadoghq,US-Res
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - GEOIP,CN,DIRECT
+  - MATCH,US-Res
+"#,
+        );
+
+        let audit = audit_mihomo_yaml_structure(&yaml, Some("clash-verge-rev"));
+        assert!(
+            audit.dns_projection_complete,
+            "resolved Clash Verge anchors/aliases (>256) and rcode:// must stay projection-complete"
+        );
+        assert!(audit.dns_has_remote_doh);
+        assert!(audit.dns_has_encrypted_resolver);
+        assert!(audit.dns_has_nameserver_policy);
+        assert!(!audit.dns_has_domestic_plain);
+
+        // dhcp://system counts as plain domestic/system resolver while keeping projection complete.
+        let dhcp_yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - dhcp://system
+    - https://1.1.1.1/dns-query
+"#;
+        let dhcp_audit = audit_mihomo_yaml_structure(dhcp_yaml, Some("clash-verge-rev"));
+        assert!(dhcp_audit.dns_projection_complete);
+        assert!(dhcp_audit.dns_has_domestic_plain);
+
+        // Unresolved *missing alias inside dns MUST still fail closed (projection_complete == false).
+        let unresolved_yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: *missing_anchor
+"#;
+        let unresolved_audit = audit_mihomo_yaml_structure(unresolved_yaml, Some("mihomo"));
+        assert!(!unresolved_audit.dns_projection_complete);
+    }
+
+    #[test]
+    fn v0_5_1_slot_audit_excludes_banned_deleted_orphan_contexts_and_stale_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "claude-local-v051-slot-filter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault = base.join("identity-vault");
+        let browser_root = base.join("browser");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let db = crate::identities::database::Database::open(&vault).unwrap();
+        drop(db);
+        let policy_json = serde_json::to_string(&crate::identities::Policy::default()).unwrap();
+
+        // 3 active CLI identities + 2 banned CLI identities + 2 active warming cards
+        let cli_active = [
+            ("11111111111111111111111111111111", "a1111111111111111111111111111111", 7899u16),
+            ("22222222222222222222222222222222", "a2222222222222222222222222222222", 7902u16),
+            ("33333333333333333333333333333333", "a3333333333333333333333333333333", 7903u16),
+        ];
+        let cli_banned = [
+            ("44444444444444444444444444444444", "a4444444444444444444444444444444", 7899u16),
+            ("55555555555555555555555555555555", "a5555555555555555555555555555555", 7901u16),
+        ];
+        let warming = [
+            ("d1111111111111111111111111111111", "a6666666666666666666666666666666", 7901u16),
+            ("d2222222222222222222222222222222", "a7777777777777777777777777777777", 7904u16),
+        ];
+
+        let conn = rusqlite::Connection::open(vault.join("identities.sqlite")).unwrap();
+        let mut seed = 1u32;
+        for (id, slot, port) in cli_active.iter().chain(cli_banned.iter()) {
+            conn.execute(
+                "INSERT INTO identities(id,name,archive,saved_at,bytes,policy,empty,account_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![id, format!("Acct {seed}"), format!("{seed}.baga"), seed as i64, 1i64, &policy_json, 0i64, format!("u-{seed}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+                rusqlite::params![id, slot, seed],
+            )
+            .unwrap();
+            let mut cfg = crate::browser::config::Config::default();
+            cfg.proxy = format!("socks5://127.0.0.1:{port}");
+            crate::browser::config::save(&browser_root.join("contexts").join(slot), &cfg).unwrap();
+            seed += 1;
+        }
+        for (card_id, slot, port) in &warming {
+            conn.execute(
+                "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+                rusqlite::params![card_id, slot, seed],
+            )
+            .unwrap();
+            let mut cfg = crate::browser::config::Config::default();
+            cfg.proxy = format!("socks5://127.0.0.1:{port}");
+            crate::browser::config::save(&browser_root.join("contexts").join(slot), &cfg).unwrap();
+            seed += 1;
+        }
+        // Orphan binding whose owner does not exist in identities or warming_cards
+        conn.execute(
+            "INSERT INTO browser_bindings(identity,slot,seed) VALUES(?1,?2,?3)",
+            rusqlite::params!["e9999999999999999999999999999999", "a8888888888888888888888888888888", 99u32],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Mark 2 identities banned
+        let mut ban_store = crate::identities::banned::BannedIdentitiesFile {
+            version: 1,
+            by_id: std::collections::BTreeMap::new(),
+        };
+        for (id, _, _) in &cli_banned {
+            ban_store.by_id.insert(
+                (*id).to_string(),
+                crate::identities::banned::BannedAccountEntry {
+                    banned_at: 100,
+                    reason: Some("manual".into()),
+                    note: None,
+                },
+            );
+        }
+        crate::identities::banned::write_store(&vault, &ban_store).unwrap();
+
+        // Register the 2 active warming cards
+        std::fs::write(
+            vault.join("warming_cards.json"),
+            serde_json::json!({
+                "version": 1,
+                "cards": [
+                    {"id": "d1111111111111111111111111111111", "name": "Warm 1", "stage": "warming_free", "created_ymd": "2026-01-01", "created_at": 1, "updated_at": 1},
+                    {"id": "d2222222222222222222222222222222", "name": "Warm 2", "stage": "warming_free", "created_ymd": "2026-01-01", "created_at": 2, "updated_at": 2}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Create 6 orphan contexts/* dirs + stale unbound legacy config.json + stale slotProxies
+        for i in 0..6 {
+            let mut cfg = crate::browser::config::Config::default();
+            cfg.proxy = "socks5://127.0.0.1:7899".into();
+            crate::browser::config::save(
+                &browser_root.join("contexts").join(format!("f{i:031x}")),
+                &cfg,
+            )
+            .unwrap();
+        }
+        let mut orphan_bound_cfg = crate::browser::config::Config::default();
+        orphan_bound_cfg.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(
+            &browser_root.join("contexts").join("a8888888888888888888888888888888"),
+            &orphan_bound_cfg,
+        )
+        .unwrap();
+        let mut stale_legacy = crate::browser::config::Config::default();
+        stale_legacy.proxy = "socks5://127.0.0.1:7899".into();
+        crate::browser::config::save(&browser_root, &stale_legacy).unwrap();
+
+        let mut relay_cfg = crate::identities::orchestrator::SmartRelayConfig::default();
+        for (id, _, port) in cli_active.iter().chain(cli_banned.iter()) {
+            relay_cfg
+                .slot_proxies
+                .insert((*id).to_string(), format!("http://127.0.0.1:{port}"));
+        }
+        relay_cfg
+            .slot_proxies
+            .insert("deleted_identity_id".into(), "http://127.0.0.1:7899".into());
+        crate::identities::orchestrator::save_config(&base, &relay_cfg).unwrap();
+
+        let targets = collect_slot_audit_targets_in(&base, Some(&home));
+        let grouped = probe::group_slot_probes(targets);
+        // Exactly 5 distinct ports (3 active CLI + 2 active warming), ZERO banned/orphan/stale legacy!
+        assert_eq!(
+            grouped.len(),
+            5,
+            "expected only 5 active accounts: {:?}",
+            grouped.keys().collect::<Vec<_>>()
+        );
+        for group in grouped.values() {
+            assert_eq!(
+                group.owners.len(),
+                1,
+                "banned/orphan/stale slots must NOT leak into active port groups: {:?}",
+                group.owners
+            );
+            assert!(!group.has_unattributed);
+            for label in &group.labels {
+                assert!(!label.contains("legacy"));
+                assert!(!label.contains("orphan"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v0_5_1_persona_trace_retries_transient_failure_and_preserves_http_error_code() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let claude_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let claude_addr = claude_listener.local_addr().unwrap();
+        let persona_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let persona_addr = persona_listener.local_addr().unwrap();
+        let dns_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dns_addr = dns_listener.local_addr().unwrap();
+
+        let respond_ok = |listener: TcpListener| {
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let body = "ip=198.51.100.77\nloc=US\ncolo=IAD\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            })
+        };
+        let t1 = respond_ok(claude_listener);
+        let t3 = respond_ok(dns_listener);
+
+        // Persona mock drops 1st TCP connection immediately (transient reset), succeeds on 2nd retry!
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = attempts.clone();
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = persona_listener.accept() {
+                    let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        drop(s);
+                        continue;
+                    }
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let body = "ip=198.51.100.77\nloc=US\ncolo=IAD\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = rt.block_on(probe_consistency_urls(
+            "",
+            &format!("http://{claude_addr}/cdn-cgi/trace"),
+            &format!("http://{persona_addr}/cdn-cgi/trace"),
+            &format!("http://{dns_addr}/cdn-cgi/trace"),
+            false,
+        ));
+        let _ = (t1.join(), t2.join(), t3.join());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "transient failure must retry once");
+        assert!(report.claude.ok);
+        assert!(report.persona.ok, "retry should recover persona trace: {:?}", report.persona);
+        assert_eq!(report.same_exit_ip, Some(true));
+
+        // Persistent HTTP 403 does NOT retry unnecessarily and preserves exact error code.
+        let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let t_err = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = err_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err_res = rt.block_on(probe::fetch_trace_endpoint(
+            client,
+            "withpersona.com",
+            format!("http://{err_addr}/cdn-cgi/trace"),
+            None,
+        ));
+        let _ = t_err.join();
+        assert!(!err_res.ok);
+        assert_eq!(err_res.error.as_deref(), Some("HTTP 403"));
     }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 静态与动态核验项列表、本地环境快照、一致性探针结果、预览开关与修复复制回调。
- * [OUTPUT]: <RiskAuditMatrix /> 模块二双层三列核验矩阵（含全景远端 DNS、同出口集群、多槽位验纯及桌面 YAML / CLI settings JSON 预览）。
+ * [OUTPUT]: <RiskAuditMatrix /> 模块二双层三列核验矩阵（含全景远端 DNS、同出口集群与多槽位验纯的 CLI/养号卡清晰双语标签格式化及桌面 YAML / CLI settings JSON 预览）。
  * [POS]: risk-verification.tsx 子模块；保持全部 data-audit-group、data-risk-* 与修复栏按钮行为 100% 不变。
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
@@ -10,6 +10,7 @@ import {useI18n, tNativeError, translate} from '../i18n';
 import type {Page} from '../navigation';
 import {
   maskIpAddress,
+  parseRiskSlotLabel,
   type ConsistencyProbeReport,
   type LocalRiskSnapshot,
   type RiskCheckItem,
@@ -76,6 +77,14 @@ export function RiskAuditMatrix(props: RiskAuditMatrixProps) {
     onCopyText,
   } = props;
   const {t, locale} = useI18n();
+  const formatSlotLabel = (raw: string): string => {
+    const parsed = parseRiskSlotLabel(raw);
+    if (parsed.kind === 'cli_current') return t('risk.panoramic.slotLabelCliCurrent');
+    if (parsed.kind === 'cli') return t('risk.panoramic.slotLabelCli', {index: parsed.index});
+    if (parsed.kind === 'cli_browser') return t('risk.panoramic.slotLabelCliBrowser', {index: parsed.index});
+    if (parsed.kind === 'warming') return t('risk.panoramic.slotLabelWarming', {index: parsed.index});
+    return parsed.raw;
+  };
 
   return (
     <section className="settings-card risk-matrix-card">
@@ -156,7 +165,7 @@ export function RiskAuditMatrix(props: RiskAuditMatrixProps) {
                         value: maskIpAddress(cluster.value, privacyMask) + (privacyMask && cluster.kind === 'same_subnet24' ? '/24' : ''),
                       })}
                     </strong>
-                    <span>{[cluster.asns.join(', '), cluster.slot_labels.join(' · ')].filter(Boolean).join(' · ')}</span>
+                    <span>{[cluster.asns.join(', '), cluster.slot_labels.map(formatSlotLabel).join(' · ')].filter(Boolean).join(' · ')}</span>
                   </li>
                 ))}
               </ul>
@@ -174,7 +183,7 @@ export function RiskAuditMatrix(props: RiskAuditMatrixProps) {
                     key={`${slot.slot_label}:${slot.proxy_port ?? 'direct'}`}
                     data-slot-audit-status={!slot.ok ? 'fail' : !slot.purity_risk ? 'ok' : slot.purity_risk === 'unverified' ? 'warn' : 'fail'}
                   >
-                    <code>{slot.slot_labels?.length ? slot.slot_labels.join(' / ') : slot.slot_label}</code>
+                    <code>{(slot.slot_labels?.length ? slot.slot_labels : [slot.slot_label]).map(formatSlotLabel).join(' / ')}</code>
                     {slot.proxy_port ? ` :${slot.proxy_port}` : ''} ·{' '}
                     {slot.ok ? (
                       <>
