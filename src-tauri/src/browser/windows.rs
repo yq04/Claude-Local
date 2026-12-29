@@ -186,14 +186,19 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
             let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
             let mut running = profile::running(&profile)?;
             let prev_snapshot = state.read_launched_config(&settings, slot);
-            kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(slot), &config, &machine)?;
-            if companion_launch_drifted(running, prev_snapshot.as_ref(), &desired) {
-                config::preflight_browser_launch_policy(&config, &machine, true)?;
+            let drifted = companion_launch_drifted(running, prev_snapshot.as_ref(), &desired);
+            launcher::BrowserLauncher::preflight(
+                app,
+                Some(slot),
+                &config,
+                &machine,
+                !running || drifted,
+                options,
+            )?;
+            if drifted {
                 profile::quit(&profile)?;
                 state.clear_launched_config(&settings, slot);
                 running = false;
-            } else {
-                config::preflight_browser_launch_policy(&config, &machine, !running)?;
             }
             if !running {
                 launch::prepare_slot_singleton_for_launch(&root, &profile)?;
@@ -239,11 +244,8 @@ fn start_windows_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<()
                     "无法启动 Windows Chromium 浏览器。请检查引擎文件与依赖。".to_string()
                 })?;
             if !running {
-                if let Err(err) = launch::wait_scope_launch_ready(&profile, &mut child) {
-                    launch::cleanup_unverified_pending(&state, &settings, slot, child, true);
-                    return Err(err);
-                }
-                state.record_launched_config(&settings, slot, &desired);
+                let guard = launcher::PendingLaunchGuard::new(&state, &settings, slot, child);
+                child = guard.wait_ready_and_commit(&profile, &desired, true)?;
             }
             kill_switch::on_managed_browser_spawned(app, slot, true);
             crate::startup_trace("companion spawned");

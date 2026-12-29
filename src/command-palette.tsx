@@ -6,8 +6,8 @@
  */
 import {useEffect, useId, useMemo, useRef, useState, type KeyboardEvent} from 'react';
 import {Button, Input} from 'cromma-ui';
-import {invoke} from '@tauri-apps/api/core';
-import {useI18n} from './i18n';
+import {invokeCommand} from './ipc/client';
+import {useI18n, type I18nKeyNoParams} from './i18n';
 import {AppDialog} from './dialog';
 import {
   filterCommandItems,
@@ -24,7 +24,7 @@ import type {IdentityState} from './identity-model';
 import type {Page} from './navigation';
 
 const pages: readonly Page[] = ['quick', 'vps', 'risk', 'cleaner', 'usage', 'logs', 'browser', 'system', 'help', 'settings'];
-const pageTitles: Record<Page, string> = {
+const pageTitles: Record<Page, I18nKeyNoParams> = {
   quick: '快速配置',
   cleaner: '身份管理',
   usage: 'usage.title',
@@ -91,7 +91,7 @@ export function CommandPalette({
     const frame = window.requestAnimationFrame(() => input.current?.focus());
     let live = true;
     setIdentityRead('loading');
-    void invoke<IdentityState>('identities_read').then(
+    void invokeCommand<'identities_read', IdentityState>('identities_read').then(
       value => {
         if (live) {
           setIdentityState(value);
@@ -212,7 +212,7 @@ export function CommandPalette({
     }
   }
 
-  const groupLabelKey: Record<PaletteGroup, string> = {
+  const groupLabelKey: Record<PaletteGroup, I18nKeyNoParams> = {
     pages: 'commandPalette.groupPages',
     actions: 'commandPalette.groupActions',
     identities: 'commandPalette.groupIdentities',

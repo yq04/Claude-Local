@@ -192,8 +192,14 @@ fn launch_authorization_locked(
     let drifted = running
         && (quota_connection::launch_config_drifted(prev_snapshot.as_ref(), &desired)
             || prev_snapshot.is_none());
-    super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&target.slot), &config, &machine)?;
-    config::preflight_browser_launch_policy(&config, &machine, !running || drifted)?;
+    super::launcher::BrowserLauncher::preflight(
+        app,
+        Some(&target.slot),
+        &config,
+        &machine,
+        !running || drifted,
+        options,
+    )?;
     let engine = prepare_engine(app)?;
     let mut args = config::arguments_with_options(
         &config,
@@ -231,17 +237,13 @@ fn launch_authorization_locked(
         .spawn()
         .map_err(|_| FAILED)?;
     if !running {
-        if let Err(err) = super::launch::wait_scope_launch_ready(&target.profile, &mut child) {
-            super::launch::cleanup_unverified_pending(
-                &state,
-                &target.scope,
-                &target.slot,
-                child,
-                true,
-            );
-            return Err(err);
-        }
-        state.record_launched_config(&target.scope, &target.slot, &desired);
+        let guard = super::launcher::PendingLaunchGuard::new(
+            &state,
+            &target.scope,
+            &target.slot,
+            child,
+        );
+        child = guard.wait_ready_and_commit(&target.profile, &desired, true)?;
     }
     super::kill_switch::on_managed_browser_spawned(app, &target.slot, true);
     std::thread::spawn(move || {

@@ -1,9 +1,11 @@
-// [INPUT]: vault/identity-vault、app_data_dir/smart_relay_v1.json、cli-slots/<32-hex>、默认 ~/.claude 与 ~/.claude.json、--orchestrate stdin JSON 及 Tauri 命令调用。
-// [OUTPUT]: 模块化 SmartRelay 原生评估器、多路子代理隔离槽位获取/释放、--orchestrate 无头协议与 6 个 Tauri 命令（查询/保存/清除单个冷却/安装包装器+子代理定义/释放槽位/一键启动接力终端）。
-// [POS]: 原生多路接力编排与子代理槽位隔离门面层；聚合 config/evaluator/slots/tooling 子模块，保持对外 API 简洁清晰。
+// [INPUT]: vault/identity-vault、app_data_dir/smart_relay_v1.json、cli-slots/<32-hex>、默认 ~/.claude 与 ~/.claude.json、--orchestrate/--sentinel-hook/--relay-engine 无头协议及 Tauri 命令调用。
+// [OUTPUT]: 模块化 SmartRelay 原生评估器、多路子代理隔离槽位获取/释放、原生哨兵钩子（`sentinel_hook`）与接力核心引擎（`relay_engine`）、--orchestrate/--sentinel-hook/--relay-engine 无头协议与 6 个 Tauri 命令（查询/保存/清除单个冷却/安装包装器+子代理定义/释放槽位/一键启动接力终端）。
+// [POS]: 原生多路接力编排与子代理槽位隔离门面层；聚合 config/evaluator/slots/tooling/sentinel_hook/relay_engine 子模块，保持对外 API 简洁清晰。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
 pub(super) mod evaluator;
+pub(crate) mod relay_engine;
+pub(crate) mod sentinel_hook;
 pub(super) mod slots;
 #[cfg(test)]
 mod tests;
@@ -89,17 +91,484 @@ struct CliRequest {
     handoff_reason: Option<String>,
 }
 
-fn read_bounded_stdin() -> Result<Vec<u8>, String> {
+const RELAY_ENGINE_STDIN_MAX_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_stdin_limit(max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(4096);
     let stdin = io::stdin();
-    let mut handle = stdin.lock().take((ORCHESTRATE_STDIN_MAX_BYTES + 1) as u64);
+    let mut handle = stdin.lock().take((max_bytes + 1) as u64);
     handle
         .read_to_end(&mut buf)
         .map_err(|e| format!("读取标准输入失败: {e}"))?;
-    if buf.len() > ORCHESTRATE_STDIN_MAX_BYTES {
+    if buf.len() > max_bytes {
         return Err("relay.error.stdinTooLarge".into());
     }
     Ok(buf)
+}
+
+fn read_bounded_stdin() -> Result<Vec<u8>, String> {
+    read_bounded_stdin_limit(ORCHESTRATE_STDIN_MAX_BYTES)
+}
+
+fn sweep_stale_relay_live_files(app_data_dir: &Path) -> Result<usize, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(app_data_dir) {
+        if crate::cleaner::linked(&meta) {
+            return Err("relay_engine.unsafePath".into());
+        }
+    }
+    let live_dir = app_data_dir.join("relay-live");
+    let Ok(meta) = std::fs::symlink_metadata(&live_dir) else {
+        return Ok(0);
+    };
+    if !meta.is_dir() || crate::cleaner::linked(&meta) {
+        return Err("relay_engine.unsafePath".into());
+    }
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    let Ok(rd) = std::fs::read_dir(&live_dir) else {
+        return Ok(0);
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("relay-") || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(fmeta) = std::fs::symlink_metadata(&p) {
+            if fmeta.is_file() && !crate::cleaner::linked(&fmeta) {
+                let stale = fmeta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|d| d.as_secs() > 24 * 3600);
+                if stale && std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+pub(crate) fn relay_engine_handle_json(stdin_bytes: &[u8]) -> (i32, String) {
+    let err_json = |code: i32, reason: &str, msg: &str| -> (i32, String) {
+        (
+            code,
+            serde_json::json!({
+                "schema": 1,
+                "ok": false,
+                "reason": reason,
+                "error": msg,
+            })
+            .to_string(),
+        )
+    };
+    if stdin_bytes.len() > RELAY_ENGINE_STDIN_MAX_BYTES {
+        return err_json(2, "relay.error.stdinTooLarge", "stdin payload exceeds 1 MiB");
+    }
+    let req: serde_json::Value = match serde_json::from_slice(stdin_bytes) {
+        Ok(v) => v,
+        Err(e) => return err_json(2, "relay.error.invalidRequest", &format!("invalid json: {e}")),
+    };
+    let Some(op) = req.get("op").and_then(serde_json::Value::as_str) else {
+        return err_json(2, "relay_engine.missingOp", "op is required");
+    };
+    match op {
+        "classify_tail" => {
+            let lines: Vec<relay_engine::TailLine> =
+                if let Some(raw_lines) = req.get("lines").and_then(serde_json::Value::as_array) {
+                    raw_lines
+                        .iter()
+                        .map(|item| relay_engine::TailLine {
+                            text: item
+                                .get("text")
+                                .or_else(|| item.get("raw"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            truncated: item
+                                .get("truncated")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                        .collect()
+                } else if let Some(path) = req.get("path").and_then(serde_json::Value::as_str) {
+                    let start_offset = req
+                        .get("start_offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let max_tail = req
+                        .get("max_tail")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|v| v as usize)
+                        .unwrap_or(64);
+                    relay_engine::read_jsonl_tail_lines(Path::new(path), start_offset, max_tail)
+                } else {
+                    return err_json(
+                        2,
+                        "relay_engine.missingPath",
+                        "classify_tail requires `path` or `lines`",
+                    );
+                };
+            let any_truncated = lines.iter().any(|l| l.truncated);
+            let signal = match relay_engine::classify_jsonl_tail(&lines) {
+                relay_engine::TranscriptSignal::None => "none",
+                relay_engine::TranscriptSignal::RateLimit => "rate_limit",
+                relay_engine::TranscriptSignal::AuthFailure => "auth_failure",
+                relay_engine::TranscriptSignal::AutoContinueNotice => "auto_continue",
+            };
+            (
+                0,
+                serde_json::json!({
+                    "schema": 1,
+                    "ok": true,
+                    "op": "classify_tail",
+                    "signal": signal,
+                    "line_count": lines.len(),
+                    "any_truncated": any_truncated,
+                })
+                .to_string(),
+            )
+        }
+        "build_settings" => {
+            let proxy = req
+                .get("proxy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let existing_owned: Vec<String> = req
+                .get("existing_no_proxy")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let existing_refs: Vec<&str> = existing_owned.iter().map(String::as_str).collect();
+            let mut extra_env = std::collections::BTreeMap::new();
+            if let Some(obj) = req.get("extra_env").and_then(serde_json::Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        extra_env.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let settings =
+                relay_engine::build_ephemeral_relay_settings(proxy, &existing_refs, &extra_env);
+            let canonical_proxy = relay_engine::canonical_proxy_endpoint_key(proxy);
+            (
+                0,
+                serde_json::json!({
+                    "schema": 1,
+                    "ok": true,
+                    "op": "build_settings",
+                    "settings": settings,
+                    "canonical_proxy": canonical_proxy,
+                })
+                .to_string(),
+            )
+        }
+        "scrub_fork" => {
+            let Some(source) = req
+                .get("source_jsonl")
+                .or_else(|| req.get("path"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return err_json(
+                    2,
+                    "relay_engine.missingSource",
+                    "scrub_fork requires `source_jsonl`",
+                );
+            };
+            let app_data_dir = req
+                .get("app_data_dir")
+                .and_then(serde_json::Value::as_str)
+                .map(Path::new);
+            let aliases_owned: Vec<String> = req
+                .get("aliases")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let alias_refs: Vec<&str> = aliases_owned.iter().map(String::as_str).collect();
+            match relay_engine::rewrite_fork_transcript(Path::new(source), app_data_dir, &alias_refs)
+            {
+                Some(res) => (
+                    0,
+                    serde_json::json!({
+                        "schema": 1,
+                        "ok": true,
+                        "op": "scrub_fork",
+                        "session_id": res.session_id,
+                        "path": res.path.to_string_lossy(),
+                        "kept_turns": res.kept_turns,
+                    })
+                    .to_string(),
+                ),
+                None => err_json(1, "relay_engine.forkRewriteFailed", "fork rewrite rejected or failed"),
+            }
+        }
+        "write_live_ipc" => {
+            let Some(app_data_dir) = req
+                .get("app_data_dir")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return err_json(
+                    2,
+                    "relay_engine.missingAppDataDir",
+                    "write_live_ipc requires `app_data_dir`",
+                );
+            };
+            let threshold_pct = req
+                .get("threshold_pct")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(98);
+            let child_pid = req
+                .get("child_pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let sweep_stale = req
+                .get("sweep_stale")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            match relay_engine::write_relay_live_state(
+                Path::new(app_data_dir),
+                threshold_pct,
+                child_pid,
+                sweep_stale,
+            ) {
+                Some(path) => (
+                    0,
+                    serde_json::json!({
+                        "schema": 1,
+                        "ok": true,
+                        "op": "write_live_ipc",
+                        "path": path.to_string_lossy(),
+                        "relay_pid": std::process::id(),
+                    })
+                    .to_string(),
+                ),
+                None => err_json(1, "relay_engine.liveIpcWriteFailed", "failed to write relay-live state"),
+            }
+        }
+        "sweep_live_ipc" => {
+            let Some(app_data_dir) = req
+                .get("app_data_dir")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return err_json(
+                    2,
+                    "relay_engine.missingAppDataDir",
+                    "sweep_live_ipc requires `app_data_dir`",
+                );
+            };
+            match sweep_stale_relay_live_files(Path::new(app_data_dir)) {
+                Ok(removed) => (
+                    0,
+                    serde_json::json!({
+                        "schema": 1,
+                        "ok": true,
+                        "op": "sweep_live_ipc",
+                        "removed": removed,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => err_json(1, &e, &e),
+            }
+        }
+        "rich_status" => {
+            let now = req
+                .get("now_sec")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(now_epoch_sec);
+            let accounts: Vec<relay_engine::DashboardAccountRow> = req
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| relay_engine::DashboardAccountRow {
+                            label: item
+                                .get("label")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("account")
+                                .to_string(),
+                            is_current: item
+                                .get("is_current")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            used_5h: item
+                                .get("used_5h")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok()),
+                            used_7d: item
+                                .get("used_7d")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok()),
+                            cooldown_remaining_sec: item
+                                .get("cooldown_remaining_sec")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0),
+                            banned: item
+                                .get("banned")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let last_request_ts_sec = req
+                .get("last_request_ts_sec")
+                .and_then(serde_json::Value::as_u64);
+            let input = relay_engine::StatusDashboardInput {
+                accounts,
+                last_switch_from: req
+                    .get("last_switch_from")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                last_switch_to: req
+                    .get("last_switch_to")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                last_switch_reason: req
+                    .get("last_switch_reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                last_switch_age_sec: req
+                    .get("last_switch_age_sec")
+                    .and_then(serde_json::Value::as_u64),
+                last_request_ts_sec,
+                now_sec: now,
+            };
+            let text = relay_engine::format_rich_status_dashboard(&input);
+            let prompt_cache = relay_engine::prompt_cache_warmth_label(last_request_ts_sec, now);
+            (
+                0,
+                serde_json::json!({
+                    "schema": 1,
+                    "ok": true,
+                    "op": "rich_status",
+                    "text": text,
+                    "prompt_cache": prompt_cache,
+                })
+                .to_string(),
+            )
+        }
+        _ => err_json(2, "relay.error.unknownOp", "unknown relay-engine op"),
+    }
+}
+
+#[cfg(test)]
+mod relay_engine_cli_tests {
+    use super::*;
+
+    #[test]
+    fn relay_engine_json_dispatch_covers_all_six_ops() {
+        let dir = std::env::temp_dir().join(format!(
+            "claude-local-relay-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. classify_tail (fail-closed on truncated tail, rate_limit on clean line)
+        let (c1, out1) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "classify_tail",
+                "lines": [{ "text": "{\"error\":\"rate_limit\"}", "truncated": true }]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c1, 0);
+        let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(v1["signal"], "none");
+        assert_eq!(v1["any_truncated"], true);
+
+        // 2. build_settings
+        let (c2, out2) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "build_settings",
+                "proxy": "http://127.0.0.1:7899",
+                "existing_no_proxy": ["localhost", "api.anthropic.com."],
+                "extra_env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "SAFE_FLAG": "ok" }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c2, 0);
+        let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(v2["settings"]["env"]["HTTPS_PROXY"], "http://127.0.0.1:7899");
+        assert!(v2["settings"]["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"].is_null());
+        assert_eq!(v2["settings"]["env"]["SAFE_FLAG"], "ok");
+
+        // 3. write_live_ipc + 4. sweep_live_ipc
+        let (c3, out3) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "write_live_ipc",
+                "app_data_dir": dir.to_string_lossy(),
+                "threshold_pct": 95
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c3, 0);
+        let v3: serde_json::Value = serde_json::from_str(&out3).unwrap();
+        assert!(Path::new(v3["path"].as_str().unwrap()).is_file());
+
+        let (c4, out4) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "sweep_live_ipc",
+                "app_data_dir": dir.to_string_lossy()
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c4, 0);
+        let v4: serde_json::Value = serde_json::from_str(&out4).unwrap();
+        assert_eq!(v4["removed"], 0);
+
+        // 5. scrub_fork
+        let src_jsonl = dir.join("orig-session.jsonl");
+        std::fs::write(
+            &src_jsonl,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"orig-session\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let (c5, out5) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "scrub_fork",
+                "source_jsonl": src_jsonl.to_string_lossy(),
+                "app_data_dir": dir.to_string_lossy()
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c5, 0);
+        let v5: serde_json::Value = serde_json::from_str(&out5).unwrap();
+        assert_eq!(v5["ok"], true);
+        assert_eq!(v5["kept_turns"], 1);
+
+        // 6. rich_status
+        let (c6, out6) = relay_engine_handle_json(
+            serde_json::json!({
+                "op": "rich_status",
+                "now_sec": 1_700_000_500u64,
+                "last_request_ts_sec": 1_700_000_400u64,
+                "accounts": [{ "label": "A", "is_current": true, "used_5h": 20, "used_7d": 15 }]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c6, 0);
+        let v6: serde_json::Value = serde_json::from_str(&out6).unwrap();
+        assert!(v6["prompt_cache"].as_str().unwrap().starts_with("HOT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub(crate) fn orchestrate_handle_json_in(
@@ -242,6 +711,47 @@ pub(crate) fn orchestrate_handle_json_in(
 }
 
 pub fn headless(args: &[String]) -> Option<i32> {
+    if let Some(pos) = args.iter().skip(1).position(|a| a == "--sentinel-hook") {
+        let flag_idx = pos + 1;
+        let (Some(event), Some(state_dir)) = (args.get(flag_idx + 1), args.get(flag_idx + 2))
+        else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": 1,
+                    "ok": false,
+                    "reason": "sentinel_hook.invalidArgs",
+                    "error": "usage: --sentinel-hook <event> <state_dir>",
+                })
+            );
+            return Some(2);
+        };
+        let res = sentinel_hook::run_sentinel_hook(event, Path::new(state_dir), io::stdin().lock());
+        if let Some(out) = res.stdout_json {
+            println!("{out}");
+        }
+        return Some(0);
+    }
+    if args.iter().skip(1).any(|a| a == "--relay-engine") {
+        let stdin_bytes = match read_bounded_stdin_limit(RELAY_ENGINE_STDIN_MAX_BYTES) {
+            Ok(b) => b,
+            Err(reason) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": 1,
+                        "ok": false,
+                        "reason": reason,
+                        "error": reason,
+                    })
+                );
+                return Some(2);
+            }
+        };
+        let (code, output) = relay_engine_handle_json(&stdin_bytes);
+        println!("{output}");
+        return Some(code);
+    }
     if !args.iter().skip(1).any(|a| a == "--orchestrate") {
         return None;
     }

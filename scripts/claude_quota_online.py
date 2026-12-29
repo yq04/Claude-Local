@@ -46,7 +46,13 @@ MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages?beta=true"
 TRACE_ENDPOINT = "https://www.cloudflare.com/cdn-cgi/trace"
 BETA = "oauth-2025-04-20"
 WAKEUP_BETA = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14"
-WAKEUP_MODELS = ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-5-6")
+# === BEGIN GENERATED SPEC:wakeup_models ===
+WAKEUP_MODELS = (
+    "claude-haiku-5-5",
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-5-6",
+)
+# === END GENERATED SPEC:wakeup_models ===
 WAKEUP_SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude."
 _WAKEUP_PROMPTS = (
     ("quota", 1),
@@ -59,6 +65,9 @@ _WAKEUP_PROMPTS = (
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_CLI_VERSION = "2.1.322"
 DEFAULT_ALLOWED_EXIT_COUNTRIES = ("US",)
+# Restricted jurisdictions synced with spec/routing.json::unsupported_exit_countries.
+# Always blocked by _check_exit_country_policy even when CLAUDE_LOCAL_ALLOWED_COUNTRIES is overridden.
+DEFAULT_DENIED_EXIT_COUNTRIES = ("CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.exe)?$", re.IGNORECASE)
 
 
@@ -85,7 +94,10 @@ def _cli_user_agent(claude_home: Path | None = None) -> str:
 USER_AGENT = _cli_user_agent()
 TIMEOUT_SECONDS = 9
 MAX_RESPONSE_BYTES = 128 * 1024
-MAX_LOCAL_JSON_BYTES = 2 * 1024 * 1024
+# === BEGIN GENERATED SPEC:max_web_meta_bytes ===
+_MAX_WEB_META_BYTES = 2097152
+# === END GENERATED SPEC:max_web_meta_bytes ===
+MAX_LOCAL_JSON_BYTES = _MAX_WEB_META_BYTES
 SUCCESS_COOLDOWN_MS = 60_000
 ERROR_COOLDOWN_MS = 180_000
 LEASE_MS = 180_000
@@ -94,10 +106,20 @@ MAX_ERROR_BACKOFF_MS = 30 * 60_000
 ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 IDENTITY_RE = re.compile(r"^[0-9a-f]{64}$")
 WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+# === BEGIN GENERATED SPEC:valid_kyc_statuses ===
 VALID_KYC_STATUSES = frozenset({
-    "not_required", "pending", "required", "in_progress",
-    "completed", "approved", "verified", "failed", "declined", "expired",
+    "not_required",
+    "pending",
+    "required",
+    "in_progress",
+    "completed",
+    "approved",
+    "verified",
+    "failed",
+    "declined",
+    "expired",
 })
+# === END GENERATED SPEC:valid_kyc_statuses ===
 KYC_CHECK_KIND_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
@@ -658,10 +680,9 @@ def _check_exit_country_policy(route, route_fields: dict) -> tuple[bool, str | N
     allowed_raw = route_fields.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_ALLOWED_COUNTRIES")
     allowed = _parse_country_list(allowed_raw) or DEFAULT_ALLOWED_EXIT_COUNTRIES
     denied_raw = route_fields.get("CLAUDE_LOCAL_DENIED_COUNTRIES") or os.environ.get("CLAUDE_LOCAL_DENIED_COUNTRIES")
-    denied = _parse_country_list(denied_raw)
-    if denied:
-        return _verify_exit_country(route, allowed, denied)
-    return _verify_exit_country(route, allowed)
+    extra_denied = _parse_country_list(denied_raw)
+    denied = tuple(dict.fromkeys((*DEFAULT_DENIED_EXIT_COUNTRIES, *extra_denied)))
+    return _verify_exit_country(route, allowed, denied)
 
 
 def _device_id(cj: dict, identity: str, account_id: str = "current") -> str:

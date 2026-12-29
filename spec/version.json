@@ -1,0 +1,41 @@
+{
+  "$schema_version": 1,
+  "description": "Single source of truth for synchronized version targets verified by scripts/ci_guard.py.",
+  "product_name": "Claude-Local",
+  "bundle_identifier": "ai.local.claude-local",
+  "main_binary_name": "claude-local",
+  "companion_browser_name": "Claude-Local-Browser",
+  "version_targets": [
+    {
+      "path": "package.json",
+      "kind": "json_key",
+      "key": "version"
+    },
+    {
+      "path": "src-tauri/Cargo.toml",
+      "kind": "toml_section_key",
+      "section": "package",
+      "key": "version"
+    },
+    {
+      "path": "src-tauri/tauri.conf.json",
+      "kind": "json_key",
+      "key": "version"
+    },
+    {
+      "path": "src-tauri/Cargo.lock",
+      "kind": "cargo_lock_package",
+      "package_name": "claude-local"
+    },
+    {
+      "path": "docs/RELEASE_POLICY.md",
+      "kind": "regex",
+      "pattern": "当前最新发行标签为\\s*`v(\\d+\\.\\d+\\.\\d+)`"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
+      "kind": "regex",
+      "pattern": "^\\s*-\\s*\"(\\d+\\.\\d+\\.\\d+)\\s*\\("
+    }
+  ]
+}

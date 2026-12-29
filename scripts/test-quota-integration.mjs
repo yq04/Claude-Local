@@ -68,7 +68,7 @@ for(const [source,target] of Object.entries(resourceManifest.resources)){
   assert.equal(installedHash,sourceHash,`installed resource must match source: ${target}`);
 }
 const extension=join(installedRoot,'browser-runtime','quota-bridge');
-await appendFile(join(extension,'background.v2.js'),`\nchrome.runtime.onMessage.addListener((message,sender)=>{\n  const key='__testQuotaMessages';\n  void chrome.storage.session.get(key).then(state=>chrome.storage.session.set({[key]:[...(state[key]||[]).slice(-19),{kind:message?.kind,tabUrl:sender.tab?.url||'',url:sender.url||''}]}));\n});\n`);
+await appendFile(join(extension,'background.v3.js'),`\nchrome.runtime.onMessage.addListener((message,sender)=>{\n  const key='__testQuotaMessages';\n  void chrome.storage.session.get(key).then(state=>chrome.storage.session.set({[key]:[...(state[key]||[]).slice(-19),{kind:message?.kind,tabUrl:sender.tab?.url||'',url:sender.url||''}]}));\n});\n`);
 let context;
 try{
   context=await chromium.launchPersistentContext(profile,{
@@ -125,7 +125,7 @@ try{
         if(restartWorker){
           restartStage='locating worker';
           const {targetInfos}=await browserCdp.send('Target.getTargets');
-          const target=targetInfos.find(item=>item.type==='service_worker'&&item.url.endsWith('/background.v2.js'));
+          const target=targetInfos.find(item=>item.type==='service_worker'&&item.url.endsWith('/background.v3.js'));
           assert.ok(target,'MV3 service worker target should be active before the restart test');
           restartStage='closing worker';
           await browserCdp.send('Target.closeTarget',{targetId:target.targetId});
@@ -387,12 +387,12 @@ try{
   context=null;
 
   // P0-5 Scenario A: Legacy v0.2.0 (1.0.0 + background.js without claim) warms persistent profile & ScriptCache,
-  // then in-place upgrade to 2.0.0 + background.v2.js activates background.v2.js on FIRST launch and completes
+  // then in-place upgrade to 3.0.0 + background.v3.js activates background.v3.js on FIRST launch and completes
   // /new#settings/usage + cedar_ember + kyc_status sync.
   await runInPlaceUpgradeRegression({deleteScriptCacheOnly:false});
 
   // P0-5 Scenario B: Legacy profile damaged by deleting ONLY Default/Service Worker/ScriptCache
-  // self-heals on FIRST launch after upgrading to 2.0.0 + background.v2.js.
+  // self-heals on FIRST launch after upgrading to 3.0.0 + background.v3.js.
   await runInPlaceUpgradeRegression({deleteScriptCacheOnly:true});
 
   // P1-1 Scenario C: Real Chromium protocolVersion mismatch between stale v1 worker and new content.js
@@ -469,19 +469,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await rm(swScriptCachePath,{recursive:true,force:true});
     }
 
-    // Phase 2: In-place extension upgrade (mirroring deploy-local.ps1: overwrite manifest/content/background.v2.js and remove retired background.js).
+    // Phase 2: In-place extension upgrade (mirroring deploy-local.ps1: overwrite manifest/content/background.v3.js and remove retired background.js).
     await rm(join(upgradeExt,'background.js'),{force:true});
-    for(const file of ['manifest.json','background.v2.js','content.js']){
+    for(const file of ['manifest.json','background.v3.js','content.js']){
       await copyFile(join(sourceBridgeDir,file),join(upgradeExt,file));
     }
 
-    // Phase 3: Relaunch on the SAME profile — FIRST launch must activate background.v2.js and complete full sync.
+    // Phase 3: Relaunch on the SAME profile — FIRST launch must activate background.v3.js and complete full sync.
     phaseCtx=await chromium.launchPersistentContext(upgradeProfile,{
       executablePath,headless:true,ignoreHTTPSErrors:true,
       args:[`--disable-extensions-except=${upgradeExt}`,`--load-extension=${upgradeExt}`,'--no-first-run','--no-default-browser-check','--disable-background-networking','--no-proxy-server']
     });
     const upgradedWorker=phaseCtx.serviceWorkers()[0]||await phaseCtx.waitForEvent('serviceworker',{timeout:15000});
-    assert.equal(upgradedWorker.url(),'chrome-extension://ejcmmmehjkifepdoejgbaleeogcfagjg/background.v2.js','first launch after upgrade must activate background.v2.js');
+    assert.equal(upgradedWorker.url(),'chrome-extension://ejcmmmehjkifepdoejgbaleeogcfagjg/background.v3.js','first launch after upgrade must activate background.v3.js');
     assert.ok(!phaseCtx.serviceWorkers().some(w=>w.url().endsWith('/background.js')),'retired background.js worker must not remain active');
 
     await phaseCtx.route('**/*',async route=>{
@@ -621,7 +621,7 @@ async function waitForTargetState(session,previousTargetId,expectReplacement,tim
   const started=Date.now();
   while(Date.now()-started<timeoutMs){
     const {targetInfos}=await session.send('Target.getTargets');
-    const workers=targetInfos.filter(item=>item.type==='service_worker'&&item.url.endsWith('/background.v2.js'));
+    const workers=targetInfos.filter(item=>item.type==='service_worker'&&item.url.endsWith('/background.v3.js'));
     if(expectReplacement){
       const replacement=workers[0];
       if(replacement)return replacement;

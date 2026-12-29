@@ -3,6 +3,7 @@
 /* [POS]: Productivity surface styling; shares panel/line/shadow tokens without new control or animation primitive. */
 /* [PROTOCOL]: Update this header and src/CLAUDE.md with changes. */
 
+@layer features {
 .command-palette-kbds kbd {
   display: inline-flex;
   align-items: center;
@@ -36,3 +37,4 @@
 .command-palette-empty, .command-palette-hint { margin: 0; padding: 6px 8px; color: var(--muted-foreground); font-size: 11px; }
 .command-palette-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted-foreground); font-size: 10.5px; flex-wrap: wrap; }
 .command-palette-kbds { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+}

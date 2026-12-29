@@ -7,8 +7,8 @@
 import {Button} from 'cromma-ui';
 import {Refresh} from 'cromma-ui/pika';
 import {useEffect, useState, type Dispatch, type SetStateAction} from 'react';
-import {invoke} from '@tauri-apps/api/core';
-import {useI18n} from './i18n';
+import {invokeCommand} from './ipc/client';
+import {useI18n, tNativeError} from './i18n';
 import {usePageRefresh} from './app-events';
 import type {BrowserState} from './browser-model';
 import type {IdentityState} from './identity-model';
@@ -38,9 +38,9 @@ export function QuickSetupPanel({onNavigate}: {onNavigate: (page: Page) => void}
   usePageRefresh(() => { if (!busy) setRevision(value => value + 1); });
   useEffect(() => {
     let live = true;
-    function read<T>(command: string, set: Dispatch<SetStateAction<ReadState<T>>>) {
+    function read<T>(command: 'identities_read' | 'browser_read' | 'system_read' | 'claude_cli_read', set: Dispatch<SetStateAction<ReadState<T>>>) {
       set(unread);
-      void invoke<T>(command).then(value => {
+      void invokeCommand<typeof command, T>(command).then(value => {
         if (live) set({value, pending: false, error: null});
       }, reason => {
         const message = typeof reason === 'string' ? reason : reason instanceof Error ? reason.message : '';
@@ -150,7 +150,7 @@ export function QuickSetupPanel({onNavigate}: {onNavigate: (page: Page) => void}
               </div>
               <strong title={displayValue}>{displayValue}</strong>
               <small title={state.pending || state.error ? '' : detail}>{displayDetail}</small>
-              {state.error && <small className="quick-read-error" title={t(state.error)}>{t(state.error)}</small>}
+              {state.error && <small className="quick-read-error" title={tNativeError(state.error)}>{tNativeError(state.error)}</small>}
             </div>;
           })}
         </div>

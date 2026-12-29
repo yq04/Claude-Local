@@ -4,8 +4,67 @@
  * [POS]: 仅原生owner调度唤醒；前端桥不设唤醒timer、不读取凭据或发HTTP，不写额度账本。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import {SPEC_ONLINE_QUOTA_FRONTEND_REASONS, type SpecOnlineQuotaReason} from './generated/specs';
+import type {I18nKeyNoParams, TranslateFn} from './i18n';
 import type { IdentitySubscriptionMetadata, ManualResetGrant } from './identity-model';
 import { evaluateQuota, type QuotaInput } from './identity-quota';
+
+const BROWSER_FALLBACK_KEYS: Record<BrowserFallbackStatus, I18nKeyNoParams> = {
+  profile_not_running: 'quotaOnline.browserFallback.profile_not_running',
+  unavailable: 'quotaOnline.browserFallback.unavailable',
+  deadline_exceeded: 'quotaOnline.browserFallback.deadline_exceeded',
+  cancelled: 'quotaOnline.browserFallback.cancelled',
+  account_mismatch: 'quotaOnline.browserFallback.account_mismatch',
+  identity_unavailable: 'quotaOnline.browserFallback.identity_unavailable',
+  invalid_response: 'quotaOnline.browserFallback.invalid_response',
+  no_quota_update: 'quotaOnline.browserFallback.no_quota_update',
+  usage_unavailable: 'quotaOnline.browserFallback.usage_unavailable',
+  web_auth_required: 'quotaOnline.browserFallback.web_auth_required',
+  web_access_denied: 'quotaOnline.browserFallback.web_access_denied',
+  request_timeout: 'quotaOnline.browserFallback.request_timeout',
+  bridge_version_mismatch: 'quotaOnline.browserFallback.bridge_version_mismatch',
+};
+
+const WAKEUP_GATE_KEYS: Partial<Record<OnlineQuotaReason, I18nKeyNoParams>> = {
+  auth_required: 'wakeup.gate.auth_required',
+  outcome_unknown: 'wakeup.gate.outcome_unknown',
+  cli_active: 'wakeup.gate.cli_active',
+  low_7d_quota: 'wakeup.gate.low_7d_quota',
+  disabled_by_user: 'wakeup.gate.disabled_by_user',
+  capability_blocked: 'wakeup.gate.capability_blocked',
+  not_expired: 'wakeup.gate.not_expired',
+  already_woken: 'wakeup.gate.already_woken',
+  scheduler_busy: 'wakeup.gate.scheduler_busy',
+  scheduler_unavailable: 'wakeup.gate.scheduler_unavailable',
+  backoff_cooldown: 'wakeup.gate.backoff_cooldown',
+  route_required: 'wakeup.gate.route_required',
+};
+
+const RUNTIME_REASON_KEYS: Record<'probe' | 'execute', Record<NonNullable<OnlineQuotaResult['runtime_reason']>, I18nKeyNoParams>> = {
+  probe: {
+    missing_resource: 'quotaOnline.runtime.probe.missingResource',
+    no_compatible_runtime: 'quotaOnline.runtime.probe.noCompatibleRuntime',
+    missing_dependency: 'quotaOnline.runtime.probe.missingDependency',
+    probe_failed: 'quotaOnline.runtime.probe.probeFailed',
+    timeout: 'quotaOnline.runtime.probe.timeout',
+    invalid_response: 'quotaOnline.runtime.probe.invalidResponse',
+  },
+  execute: {
+    missing_resource: 'quotaOnline.runtime.execute.missingResource',
+    no_compatible_runtime: 'quotaOnline.runtime.execute.noCompatibleRuntime',
+    missing_dependency: 'quotaOnline.runtime.execute.missingDependency',
+    probe_failed: 'quotaOnline.runtime.execute.probeFailed',
+    timeout: 'quotaOnline.runtime.execute.timeout',
+    invalid_response: 'quotaOnline.runtime.execute.invalidResponse',
+  },
+};
+
+const ONLINE_REASON_KEYS: Partial<Record<OnlineQuotaReason, I18nKeyNoParams>> = {
+  unsupported_proxy: 'quotaOnline.reason.unsupportedProxy',
+  route_changed: 'quotaOnline.reason.routeChanged',
+  auth_required: 'quotaOnline.reason.authRequired',
+  rate_limited: 'quotaOnline.reason.rateLimited',
+};
 
 export type OnlineQuotaStatus =
   | 'updated'
@@ -22,9 +81,8 @@ export type OnlineQuotaStatus =
   | 'not_run'
   | 'deadline_exceeded';
 
-export type OnlineQuotaReason = 'unsupported_proxy' | 'route_changed' | 'route_required' | 'auth_required' | 'rate_limited'
-  | 'outcome_unknown' | 'cli_active' | 'low_7d_quota' | 'disabled_by_user' | 'capability_blocked'
-  | 'not_expired' | 'already_woken' | 'scheduler_busy' | 'scheduler_unavailable' | 'backoff_cooldown';
+export const ONLINE_QUOTA_REASONS = SPEC_ONLINE_QUOTA_FRONTEND_REASONS;
+export type OnlineQuotaReason = SpecOnlineQuotaReason;
 export type OnlineQuotaStage = 'route' | 'commit' | 'profile' | 'usage' | 'messages' | 'exit_check' | 'scheduler';
 export type BrowserFallbackStatus = 'profile_not_running' | 'unavailable' | 'deadline_exceeded' | 'cancelled'
   | 'account_mismatch' | 'identity_unavailable' | 'invalid_response' | 'no_quota_update'
@@ -56,39 +114,27 @@ export interface OnlineQuotaResult {
 export function formatOnlineQuotaStatus(
   result: OnlineQuotaResult | null | undefined,
   nowMs: number,
-  t: (key: string, slots?: Record<string, string | number>) => string
+  t: TranslateFn
 ): { message: string; isError: boolean } {
   if (!result) return { message: '', isError: false };
 
   if (result.browser_fallback_status) {
-    return {message: t(`quotaOnline.browserFallback.${result.browser_fallback_status}`), isError: true};
+    return {message: t(BROWSER_FALLBACK_KEYS[result.browser_fallback_status]), isError: true};
   }
   if (result.stage === 'scheduler') {
     const seconds = result.retry_at_ms && result.retry_at_ms > nowMs
       ? Math.ceil((result.retry_at_ms - nowMs) / 1000) : 0;
-    return {message: `${t(`wakeup.gate.${result.reason || 'scheduler_unavailable'}`)}${seconds > 0 ? ` ${t('wakeup.retryIn', {seconds})}` : ''}`, isError: true};
+    const gateKey = (result.reason && WAKEUP_GATE_KEYS[result.reason]) ?? 'wakeup.gate.scheduler_unavailable';
+    return {message: `${t(gateKey)}${seconds > 0 ? ` ${t('wakeup.retryIn', {seconds})}` : ''}`, isError: true};
   }
 
   if (result.runtime_reason) {
-    const runtimeReasonKeys: Record<NonNullable<OnlineQuotaResult['runtime_reason']>, string> = {
-      missing_resource: 'missingResource',
-      no_compatible_runtime: 'noCompatibleRuntime',
-      missing_dependency: 'missingDependency',
-      probe_failed: 'probeFailed',
-      timeout: 'timeout',
-      invalid_response: 'invalidResponse',
-    };
     const stage = result.runtime_stage === 'execute' ? 'execute' : 'probe';
-    return {message: t(`quotaOnline.runtime.${stage}.${runtimeReasonKeys[result.runtime_reason]}`), isError: true};
+    return {message: t(RUNTIME_REASON_KEYS[stage][result.runtime_reason]), isError: true};
   }
   if (result.reason && result.status !== 'cooldown' && result.status !== 'rate_limited') {
-    const reasonKeys: Partial<Record<OnlineQuotaReason, string>> = {
-      unsupported_proxy: 'unsupportedProxy',
-      route_changed: 'routeChanged',
-      auth_required: 'authRequired',
-      rate_limited: 'rateLimited',
-    };
-    if (reasonKeys[result.reason]) return {message: t(`quotaOnline.reason.${reasonKeys[result.reason]}`), isError: result.reason !== 'rate_limited' || result.retry_scope !== 'oauth'};
+    const mappedReason = ONLINE_REASON_KEYS[result.reason];
+    if (mappedReason) return {message: t(mappedReason), isError: result.reason !== 'rate_limited' || result.retry_scope !== 'oauth'};
   }
   if (result.status === 'updated' && (!Array.isArray(result.updated_windows) || result.updated_windows.length === 0)) {
     return {message: t('quotaOnline.status.invalidResponse'), isError: true};
@@ -992,13 +1038,13 @@ export function initializeNativeWakeupBridge(): Promise<void> {
     && !(window as unknown as {__enableNativeWakeupTest?: boolean}).__enableNativeWakeupTest) return Promise.resolve();
   if (nativeWakeupInitialization) return nativeWakeupInitialization;
   nativeWakeupInitialization = (async () => {
-    const [{invoke}, {listen}] = await Promise.all([import('@tauri-apps/api/core'), import('@tauri-apps/api/event')]);
-    await listen<NativeWakeupSnapshot>('wakeup-scheduler-state', event => publishNativeWakeup(event.payload));
-    const snapshot = await invoke<NativeWakeupSnapshot>('identities_wakeup_state');
+    const {invokeCommand, listenEvent} = await import('./ipc/client');
+    await listenEvent<NativeWakeupSnapshot>('wakeup-scheduler-state', event => publishNativeWakeup(event.payload));
+    const snapshot = await invokeCommand<'identities_wakeup_state', NativeWakeupSnapshot>('identities_wakeup_state');
     publishNativeWakeup(snapshot);
     if (!snapshot.migrated) {
       // Old keys are retained. Only native acknowledgement confirms the enabled switch.
-      publishNativeWakeup(await invoke<NativeWakeupSnapshot>('identities_wakeup_migrate', {
+      publishNativeWakeup(await invokeCommand<'identities_wakeup_migrate', NativeWakeupSnapshot>('identities_wakeup_migrate', {
         migration: {schema: 1, config: loadAutoWakeupConfig(), state: boundedLegacyWakeupState(loadAutoWakeupState())},
       }));
     }
@@ -1026,12 +1072,12 @@ export function boundedLegacyWakeupState(state: AutoWakeupStateStore): LegacyWak
   return {lastGlobalWakeupAtMs: Number.isSafeInteger(state.lastGlobalWakeupAtMs) && state.lastGlobalWakeupAtMs >= 0 && state.lastGlobalWakeupAtMs <= 8_640_000_000_000 ? state.lastGlobalWakeupAtMs : 0, accounts};
 }
 export async function configureNativeWakeup(config: AutoWakeupConfig): Promise<void> {
-  const {invoke} = await import('@tauri-apps/api/core');
-  publishNativeWakeup(await invoke<NativeWakeupSnapshot>('identities_wakeup_configure', {config}));
+  const {invokeCommand} = await import('./ipc/client');
+  publishNativeWakeup(await invokeCommand<'identities_wakeup_configure', NativeWakeupSnapshot>('identities_wakeup_configure', {config}));
 }
 export async function resumeNativeWakeup(expectedIdentity: string): Promise<void> {
-  const {invoke} = await import('@tauri-apps/api/core');
-  publishNativeWakeup(await invoke<NativeWakeupSnapshot>('identities_wakeup_resume', {expectedIdentity}));
+  const {invokeCommand} = await import('./ipc/client');
+  publishNativeWakeup(await invokeCommand<'identities_wakeup_resume', NativeWakeupSnapshot>('identities_wakeup_resume', {expectedIdentity}));
 }
 
 export interface AutoWakeupAccountRuntime {

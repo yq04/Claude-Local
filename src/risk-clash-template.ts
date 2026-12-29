@@ -4,115 +4,30 @@
  * [POS]: 网络配置与风控页共享的纯模板与规则单一真源模块，不读取配置或写入系统。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-export const DEFAULT_DEDICATED_LISTENER_PORT = 7899;
+import {
+  SPEC_ANTHROPIC_CORE_DOMAINS,
+  SPEC_ANTHROPIC_OFFICIAL_IPV4_CIDRS,
+  SPEC_ANTHROPIC_OFFICIAL_IPV6_CIDRS,
+  SPEC_ANTHROPIC_PUSH_EXACT_DOMAINS,
+  SPEC_ANTHROPIC_SERVICE_DOMAINS,
+  SPEC_DEFAULT_DEDICATED_LISTENER_PORT,
+  SPEC_DESKTOP_SUPPORT_DOMAINS,
+  SPEC_PROTECTED_NO_PROXY_DOMAINS,
+} from './generated/specs';
+
+export const DEFAULT_DEDICATED_LISTENER_PORT: number = SPEC_DEFAULT_DEDICATED_LISTENER_PORT;
 
 export function isValidBridgePort(port: number): boolean {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
 }
 
-export const ANTHROPIC_CORE_DOMAINS = [
-  'claude.ai',
-  'a-cdn.claude.ai',
-  'claude.com',
-  'anthropic.com',
-  'anthropic-api.com',
-  'segment.com',
-  'clau.de',
-  'ant.dev',
-  'antspace.dev',
-  'anthropic.dev',
-  'anthropic.team',
-  'claude.app',
-  'claude.dev',
-  'claude.new',
-  'claude.site',
-  'claudeusercontent.com',
-  'claudemcpclient.com',
-  'claudemcpcontent.com',
-  'claudepages.dev',
-  'claudestudio.com',
-  'claudeacademy.com',
-  'chatbotclaude.com',
-  'claude-media.com',
-  'servd-anthropic-website.b-cdn.net',
-  'anthropic-com.ghost.io',
-  'anthropic.auth0.com',
-  'anthropic.com.cdn.cloudflare.net',
-  'claude.ai.cdn.cloudflare.net',
-  'claude.com.cdn.cloudflare.net',
-] as const;
+export const ANTHROPIC_CORE_DOMAINS = SPEC_ANTHROPIC_CORE_DOMAINS;
 
-export const PROTECTED_NO_PROXY_DOMAINS = [
-  ...ANTHROPIC_CORE_DOMAINS,
-  'datadoghq.com',
-] as const;
+export const PROTECTED_NO_PROXY_DOMAINS = SPEC_PROTECTED_NO_PROXY_DOMAINS;
 
-export const ANTHROPIC_SERVICE_DOMAINS = [
-  'http-intake.logs.us5.datadoghq.com',
-  'us5.datadoghq.com',
-  'datadoghq.com',
-  'browser-intake-us5-datadoghq.com',
-  'browser-intake-datadoghq.com',
-  'datadoghq.eu',
-  'ddog-gov.com',
-  'growthbook.io',
-  'storage.googleapis.com',
-  'withpersona.com',
-  'persona.com',
-  'persona.org',
-  'personacustomer.com',
-  'persona-cdn.com',
-  'yoti.com',
-  'stripe.com',
-  'stripe.network',
-  'stripecdn.com',
-  'stripe.global',
-  'paypal.com',
-  'paypalobjects.com',
-  'paypal-mktg.com',
-  'braintreegateway.com',
-  'braintree-api.com',
-  'challenges.cloudflare.com',
-  'hcaptcha.com',
-  'arkoselabs.com',
-  'funcaptcha.com',
-  'workos.com',
-  'authkit.app',
-  'sift.com',
-  'siftscience.com',
-  'hexagon-cdn.com',
-  'hexagon-analytics.com',
-  'sentry.io',
-  'sentry.dev',
-  'segment.io',
-  'intercom.io',
-  'intercom.com',
-  'intercomcdn.com',
-  'intercomassets.com',
-  'intercom-messenger.com',
-  'usefathom.com',
-  'statsig.anthropic.com',
-  'statsig.com',
-  'statsigapi.net',
-  'featuregates.org',
-  'prodregistryv2.org',
-  'beyondwickedmapping.org',
-  'modelcontextprotocol.io',
-] as const;
+export const ANTHROPIC_SERVICE_DOMAINS = SPEC_ANTHROPIC_SERVICE_DOMAINS;
 
-export const DESKTOP_SUPPORT_DOMAINS = [
-  'openai.com',
-  'chatgpt.com',
-  'oaistatic.com',
-  'oaiusercontent.com',
-  'auth0.com',
-  'ipquery.io',
-  'ipinfo.io',
-  'ip.sb',
-  'geojs.io',
-  'ipwho.is',
-  'ippure.com',
-] as const;
+export const DESKTOP_SUPPORT_DOMAINS = SPEC_DESKTOP_SUPPORT_DOMAINS;
 
 const MULTI_PORT_CLASH_DOMAINS = [
   ...ANTHROPIC_CORE_DOMAINS,
@@ -122,24 +37,15 @@ const MULTI_PORT_CLASH_DOMAINS = [
 
 // Exact Web/App Push token endpoints: safe to route to residential exit in single-slot or soft-fallback mode,
 // intentionally excluded from `REJECT-DROP` in multi-port `tunFailClosed` mode to avoid breaking non-Claude Chrome FCM push.
-export const ANTHROPIC_PUSH_EXACT_DOMAINS = [
-  'fcmtoken.googleapis.com',
-  'firebaseinstallations.googleapis.com',
-] as const;
+export const ANTHROPIC_PUSH_EXACT_DOMAINS = SPEC_ANTHROPIC_PUSH_EXACT_DOMAINS;
 
 // Official Anthropic-owned IPv4 blocks (AS399358 Inbound/Outbound; excludes shared GCP 34.8.0.0/16).
 // Always emitted AFTER domain rules with `,no-resolve` so Mihomo never triggers premature DNS resolution.
-export const ANTHROPIC_OFFICIAL_IPV4_CIDRS = [
-  '160.79.104.0/21',
-  '153.61.208.0/20',
-  '153.61.224.0/22',
-] as const;
+export const ANTHROPIC_OFFICIAL_IPV4_CIDRS = SPEC_ANTHROPIC_OFFICIAL_IPV4_CIDRS;
 
 // Official Anthropic-owned IPv6 inbound block (AS399358).
 // Kept commented in default `ipv6: false` templates as an optional dual-stack fallback reference.
-export const ANTHROPIC_OFFICIAL_IPV6_CIDRS = [
-  '2607:6bc0::/48',
-] as const;
+export const ANTHROPIC_OFFICIAL_IPV6_CIDRS = SPEC_ANTHROPIC_OFFICIAL_IPV6_CIDRS;
 
 export function buildMihomoStrictRouteSnippet(): string {
   return ['tun:', '  enable: true', '  strict-route: true'].join('\n');

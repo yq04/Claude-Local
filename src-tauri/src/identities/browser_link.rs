@@ -300,10 +300,7 @@ impl Database {
             .ok_or_else(|| "身份库目录不可用。".into())
     }
     pub(crate) fn bind_warming(&mut self, id: &str) -> Result<(String, u32), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -325,17 +322,14 @@ impl Database {
                 |r| r.get(0),
             )
             .map_err(error)?;
-        tx.commit().map_err(error)?;
+        tx.commit()?;
         Ok((slot, seed))
     }
     pub(crate) fn ensure_identity_binding(&mut self, id: &str) -> Result<(String, u32), String> {
         if !valid_id(id) {
             return Err("quotaOnline.accountMismatch".into());
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() || get(&tx, "browser.promotion")?.is_some() {
             return Err("quotaOnline.busy".into());
         }
@@ -360,7 +354,7 @@ impl Database {
                 |r| r.get(0),
             )
             .map_err(error)?;
-        tx.commit().map_err(error)?;
+        tx.commit()?;
         Ok((slot, seed))
     }
     pub(crate) fn current_browser_is_warming(&self) -> Result<bool, String> {
@@ -373,10 +367,7 @@ impl Database {
         if !super::valid_id(slot) {
             return Err("浏览器资料选择无效。".into());
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -395,7 +386,7 @@ impl Database {
         }
         set(&tx, "browser.enabled", "1")?;
         set(&tx, "browser.active", slot)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(crate) fn prepare_warming_promotion(&mut self, id: &str, slot: &str) -> Result<(), String> {
         if !valid_id(id)
@@ -404,10 +395,7 @@ impl Database {
         {
             return Err("养号身份不存在。".into());
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -426,25 +414,19 @@ impl Database {
         set(&tx, "browser.draft", id)?;
         set(&tx, "browser.enabled", "1")?;
         set(&tx, "browser.active", slot)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(crate) fn clear_warming_promotion(&mut self, id: &str) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "browser.promotion")?.as_deref() == Some(id)
             || get(&tx, "browser.draft")?.as_deref() == Some(id)
         {
             clear_promotion(&tx)?;
         }
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(crate) fn rollback_warming_promotion(&mut self, id: &str) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "browser.promotion")?.as_deref() == Some(id) && get(&tx, "recovery")?.is_none() {
             if let Some(previous) =
                 get(&tx, "browser.promotion.previous")?.filter(|s| valid_slot(s))
@@ -456,16 +438,13 @@ impl Database {
             }
             clear_promotion(&tx)?;
         }
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(crate) fn remove_warming_binding(&mut self, id: &str) -> Result<(), String> {
         if !valid_id(id) {
             return Err("身份编号无效。".into());
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -495,7 +474,7 @@ impl Database {
         }
         tx.execute("DELETE FROM browser_bindings WHERE identity=?1", [id])
             .map_err(error)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(crate) fn browser_draft(&self) -> Result<Option<String>, String> {
         if !self.browser_link()?.enabled {
@@ -641,10 +620,7 @@ impl Database {
         adopt: bool,
         current: Option<&str>,
     ) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if get(&tx, "recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -683,6 +659,6 @@ impl Database {
         };
         set(&tx, "browser.enabled", if enabled { "1" } else { "0" })?;
         set(&tx, "browser.active", &slot)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
 }

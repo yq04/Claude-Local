@@ -6,7 +6,7 @@
  */
 import { Button, MotionRoot, TooltipProvider } from 'cromma-ui';
 import { useEffect, useState } from 'react';
-import {setLocale,useI18n} from "./i18n";
+import {setLocale, tNativeError, translate, useI18n} from "./i18n";
 import { createRoot } from 'react-dom/client';
 import {
   classifyBrowserExitIsp,
@@ -877,14 +877,14 @@ function Start() {
         <p>{t('browserVerify.crossContext.blockingDesc')}</p>
         <ul>
          {crossContext.mismatches.map((mismatch, index) => (
-          <li key={`${mismatch.metricId}:${mismatch.context}:${index}`}>{t(mismatch.messageKey, mismatch.values)}</li>
+          <li key={`${mismatch.metricId}:${mismatch.context}:${index}`}>{translate(mismatch.messageKey, mismatch.values, locale)}</li>
          ))}
         </ul>
        </section>
       )}
       <div className="landing-section-band" aria-hidden="true"/>
-      {phase==='failed'&&problems.length>0&&<section className="verification-reasons" aria-labelledby="verification-reasons-title"><h2 id="verification-reasons-title">{t('未通过原因')}</h2><ul>{problems.map(problem=><li key={problem}>{t(problem)}</li>)}</ul></section>}
-      {checks.length>0&&<section className="verification-results" aria-label={t('逐项检测结果')}>{checks.map(check=><article className={`verification-check ${check.ok==null?'pending':check.ok?'ok':'failed'}`} key={check.label}><header><h2>{t(check.label)}</h2><span aria-label={t(check.ok==null?'尚未核验':check.ok?'检测通过':'检测未通过')}>{check.ok==null?'—':check.ok?'✓':'×'}</span></header><strong>{t(check.actual)}</strong>{!check.ok&&<p>{t('目标：{v0}',{v0:t(check.expected)})}</p>}{check.id==='probe.webrtc'&&report?.webrtc_elapsed_ms!=null&&<p>{t('browserVerify.probeElapsed',{seconds:(report.webrtc_elapsed_ms/1000).toFixed(1)})}</p>}</article>)}</section>}
+      {phase==='failed'&&problems.length>0&&<section className="verification-reasons" aria-labelledby="verification-reasons-title"><h2 id="verification-reasons-title">{t('未通过原因')}</h2><ul>{problems.map(problem=><li key={problem}>{tNativeError(problem)}</li>)}</ul></section>}
+      {checks.length>0&&<section className="verification-results" aria-label={t('逐项检测结果')}>{checks.map(check=><article className={`verification-check ${check.ok==null?'pending':check.ok?'ok':'failed'}`} key={check.label}><header><h2>{tNativeError(check.label)}</h2><span aria-label={t(check.ok==null?'尚未核验':check.ok?'检测通过':'检测未通过')}>{check.ok==null?'—':check.ok?'✓':'×'}</span></header><strong>{tNativeError(check.actual)}</strong>{!check.ok&&<p>{t('目标：{v0}',{v0:tNativeError(check.expected)})}</p>}{check.id==='probe.webrtc'&&report?.webrtc_elapsed_ms!=null&&<p>{t('browserVerify.probeElapsed',{seconds:(report.webrtc_elapsed_ms/1000).toFixed(1)})}</p>}</article>)}</section>}
       <section className="verification-cross-context" data-cross-context-panel aria-labelledby="cross-context-title">
        <header className="verification-cross-context-head">
         <h2 id="cross-context-title">{t('browserVerify.crossContext.panelTitle')}</h2>
@@ -901,7 +901,7 @@ function Start() {
           const pillStatus = crossContext ? crossContext.contextStates[pill.kind].status : 'pending';
           return (
            <div className="verification-context-pill" key={pill.kind} data-context-kind={pill.kind} data-context-status={pillStatus}>
-            <strong>{t(pill.labelKey)}</strong>
+            <strong>{tNativeError(pill.labelKey)}</strong>
             <span>{contextStatusLabel(pillStatus)}</span>
            </div>
           );
@@ -912,8 +912,8 @@ function Start() {
          {crossContext.metrics.map(metric => (
           <article className={`verification-cross-row${metric.status === 'mismatch' ? ' is-blocking-mismatch' : ''}`} key={metric.id} data-cross-context-metric={metric.id} data-metric-status={metric.status}>
            <div className="verification-cross-metric">
-            <strong>{t(metric.labelKey)}</strong>
-            <span className="verification-cross-scope">{t(metric.scopeKey)}</span>
+            <strong>{tNativeError(metric.labelKey)}</strong>
+            <span className="verification-cross-scope">{tNativeError(metric.scopeKey)}</span>
            </div>
            <div className="verification-cross-baseline" title={metric.baseline}>{metric.baseline}</div>
            {ISOLATED_CONTEXT_KINDS.map(kind => {
@@ -921,7 +921,7 @@ function Start() {
              const shortKind = ALL_CONTEXT_PILLS.find(p => p.kind === kind)?.labelKey ?? kind;
              return (
               <div className="verification-cross-cell" key={kind} data-cell-context={kind} data-cell-status={cell.status} title={cell.value || contextStatusLabel(cell.status)}>
-               <em>{t(shortKind)}</em>
+               <em>{tNativeError(shortKind)}</em>
                <span>{cell.status === 'matched' || cell.status === 'mismatch' ? (cell.value || contextStatusLabel(cell.status)) : contextStatusLabel(cell.status)}</span>
               </div>
              );
@@ -944,7 +944,7 @@ function Start() {
         {ispKind !== 'unknown' && <div><span>{t('browserVerify.ipAttribute')}</span><strong>{getExitPurityRiskReason(report.exit) === 'broadcast' ? t('browserVerify.purityBroadcast') : getExitPurityRiskReason(report.exit) === 'non_residential' ? t('browserVerify.purityNonResidential') : getExitPurityRiskReason(report.exit) === 'dirty_subnet' ? t('browserVerify.purityDirtySubnet') : getExitPurityRiskReason(report.exit) === 'rir_geo_mismatch' ? t('browserVerify.purityRirMismatch') : ispKind === 'hosting' ? t('browserVerify.ispHosting') : t('browserVerify.ispResidential')}</strong></div>}
        </section>
       )}
-      <footer className="verification-footer"><span className={linked?'connected':'disconnected'}>{t(linked?'已连接 Claude-Local':'主应用未连接')}</span><time>{reportedAt ? (isStale ? (t('browserSafety.staleResult', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') }) || `结果已过时（>10分钟）· 测于 ${new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}`) : t('结果回传成功 {v0}', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })) : t('等待检测回传')}</time></footer>
+      <footer className="verification-footer"><span className={linked?'connected':'disconnected'}>{linked?t('已连接 Claude-Local{v0}',{v0:''}):t('主应用未连接')}</span><time>{reportedAt ? (isStale ? (t('browserSafety.staleResult', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') }) || `结果已过时（>10分钟）· 测于 ${new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}`) : t('结果回传成功 {v0}', { v0: new Date(reportedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })) : t('等待检测回传')}</time></footer>
      </main>
     </div>;
 

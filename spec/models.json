@@ -1,0 +1,264 @@
+{
+  "$schema_version": 1,
+  "description": "Single source of truth for Claude model catalog, CLI aliases, effort levels, wakeup models, and 4-engine API USD pricing.",
+  "valid_default_cli_models": [
+    "",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "opus",
+    "fable",
+    "sonnet",
+    "haiku",
+    "opusplan",
+    "best",
+    "opus[1m]",
+    "sonnet[1m]",
+    "fable[1m]"
+  ],
+  "canonical_cli_models": [
+    "claude-opus-5-6",
+    "claude-fable-5-2",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5"
+  ],
+  "model_alias_map": {
+    "opus": "claude-opus-5-6",
+    "opus[1m]": "claude-opus-5-6",
+    "best": "claude-opus-5-6",
+    "claude-opus-5-5": "claude-opus-5-6",
+    "opus-5-5": "claude-opus-5-6",
+    "opus-5.5": "claude-opus-5-6",
+    "opus-5-6": "claude-opus-5-6",
+    "opus-5.6": "claude-opus-5-6",
+    "fable": "claude-fable-5-2",
+    "fable[1m]": "claude-fable-5-2",
+    "fable-5-2": "claude-fable-5-2",
+    "fable-5.2": "claude-fable-5-2",
+    "sonnet": "claude-sonnet-5-6",
+    "sonnet[1m]": "claude-sonnet-5-6",
+    "claude-sonnet-5-5": "claude-sonnet-5-6",
+    "sonnet-5-5": "claude-sonnet-5-6",
+    "sonnet-5.5": "claude-sonnet-5-6",
+    "sonnet-5-6": "claude-sonnet-5-6",
+    "sonnet-5.6": "claude-sonnet-5-6",
+    "haiku": "claude-haiku-5-5",
+    "haiku-5-5": "claude-haiku-5-5",
+    "haiku-5.5": "claude-haiku-5-5"
+  },
+  "valid_default_cli_efforts": [
+    "",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "wakeup_models": [
+    "claude-haiku-5-5",
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-5-6"
+  ],
+  "pricing": {
+    "unit": "usd_per_million_tokens",
+    "cache_write_5m_multiplier": 1.25,
+    "cache_write_1h_multiplier": 2.0,
+    "haiku_5_5_long_context_threshold_tokens": 100000,
+    "inference_geo_us_multiplier": 1.1,
+    "web_search_request_usd": 0.01,
+    "tiers": [
+      {
+        "id": "haiku-5-5-standard",
+        "family": "haiku",
+        "match_substrings": ["haiku-5-5", "haiku-5.5"],
+        "match_regex": "haiku[-.]5[-.]5",
+        "max_total_input_tokens": 100000,
+        "input_per_m": 0.1,
+        "output_per_m": 0.5,
+        "cache_write_5m_per_m": 0.125,
+        "cache_write_1h_per_m": 0.2,
+        "cache_read_per_m": 0.01
+      },
+      {
+        "id": "haiku-5-5-long",
+        "family": "haiku",
+        "match_substrings": ["haiku-5-5", "haiku-5.5"],
+        "match_regex": "haiku[-.]5[-.]5",
+        "min_total_input_tokens_exclusive": 100000,
+        "input_per_m": 0.5,
+        "output_per_m": 2.5,
+        "cache_write_5m_per_m": 0.625,
+        "cache_write_1h_per_m": 1.0,
+        "cache_read_per_m": 0.05
+      },
+      {
+        "id": "haiku-3-5",
+        "family": "haiku",
+        "match_substrings": ["3-5-haiku", "3.5-haiku"],
+        "match_regex": "3[-.]5-haiku",
+        "input_per_m": 0.8,
+        "output_per_m": 4.0,
+        "cache_write_5m_per_m": 1.0,
+        "cache_write_1h_per_m": 1.6,
+        "cache_read_per_m": 0.08
+      },
+      {
+        "id": "haiku-default",
+        "family": "haiku",
+        "match_substrings": ["haiku"],
+        "match_regex": "haiku",
+        "input_per_m": 1.0,
+        "output_per_m": 5.0,
+        "cache_write_5m_per_m": 1.25,
+        "cache_write_1h_per_m": 2.0,
+        "cache_read_per_m": 0.1
+      },
+      {
+        "id": "opus-5-5-plus",
+        "family": "opus",
+        "match_substrings": ["opus-5-6", "opus-5.6", "opus-5-5", "opus-5.5"],
+        "match_regex": "opus[-.]5[-.][56]",
+        "input_per_m": 4.0,
+        "output_per_m": 20.0,
+        "cache_write_5m_per_m": 5.0,
+        "cache_write_1h_per_m": 8.0,
+        "cache_read_per_m": 0.2
+      },
+      {
+        "id": "opus-4-5-to-5-0",
+        "family": "opus",
+        "match_substrings": [
+          "opus-4-5",
+          "opus-4.5",
+          "opus-4-6",
+          "opus-4.6",
+          "opus-4-7",
+          "opus-4.7",
+          "opus-4-8",
+          "opus-4.8",
+          "opus-5"
+        ],
+        "match_regex": "opus[-.](?:4[-.][5-8]|5)",
+        "input_per_m": 5.0,
+        "output_per_m": 25.0,
+        "cache_write_5m_per_m": 6.25,
+        "cache_write_1h_per_m": 10.0,
+        "cache_read_per_m": 0.5
+      },
+      {
+        "id": "opus-default",
+        "family": "opus",
+        "match_substrings": ["opus"],
+        "match_regex": "opus",
+        "input_per_m": 15.0,
+        "output_per_m": 75.0,
+        "cache_write_5m_per_m": 18.75,
+        "cache_write_1h_per_m": 30.0,
+        "cache_read_per_m": 1.5
+      },
+      {
+        "id": "sonnet-5-5-plus",
+        "family": "sonnet",
+        "match_substrings": ["sonnet-5-6", "sonnet-5.6", "sonnet-5-5", "sonnet-5.5"],
+        "match_regex": "sonnet[-.]5[-.][56]",
+        "input_per_m": 2.0,
+        "output_per_m": 10.0,
+        "cache_write_5m_per_m": 2.5,
+        "cache_write_1h_per_m": 4.0,
+        "cache_read_per_m": 0.1
+      },
+      {
+        "id": "sonnet-5-0",
+        "family": "sonnet",
+        "match_substrings": ["sonnet-5"],
+        "match_regex": "sonnet[-.]5",
+        "input_per_m": 2.0,
+        "output_per_m": 10.0,
+        "cache_write_5m_per_m": 2.5,
+        "cache_write_1h_per_m": 4.0,
+        "cache_read_per_m": 0.2
+      },
+      {
+        "id": "mythos-preview",
+        "family": "mythos",
+        "match_substrings": ["mythos-preview"],
+        "match_regex": "mythos-preview",
+        "input_per_m": 25.0,
+        "output_per_m": 125.0,
+        "cache_write_5m_per_m": 31.25,
+        "cache_write_1h_per_m": 50.0,
+        "cache_read_per_m": 2.5
+      },
+      {
+        "id": "fable-5-2",
+        "family": "fable",
+        "match_substrings": ["fable-5-2", "fable-5.2", "mythos-5-2", "mythos-5.2"],
+        "match_regex": "(?:fable|mythos)[-.]5[-.]2",
+        "input_per_m": 8.0,
+        "output_per_m": 40.0,
+        "cache_write_5m_per_m": 10.0,
+        "cache_write_1h_per_m": 16.0,
+        "cache_read_per_m": 0.2
+      },
+      {
+        "id": "fable-5-1",
+        "family": "fable",
+        "match_substrings": ["fable-5-1", "fable-5.1", "mythos-5-1", "mythos-5.1"],
+        "match_regex": "(?:fable|mythos)[-.]5[-.]1",
+        "input_per_m": 10.0,
+        "output_per_m": 50.0,
+        "cache_write_5m_per_m": 12.5,
+        "cache_write_1h_per_m": 20.0,
+        "cache_read_per_m": 0.25
+      },
+      {
+        "id": "fable-default",
+        "family": "fable",
+        "match_substrings": ["fable", "mythos"],
+        "match_regex": "(?:fable|mythos)",
+        "input_per_m": 10.0,
+        "output_per_m": 50.0,
+        "cache_write_5m_per_m": 12.5,
+        "cache_write_1h_per_m": 20.0,
+        "cache_read_per_m": 1.0
+      },
+      {
+        "id": "sonnet-default",
+        "family": "sonnet",
+        "match_substrings": [],
+        "match_regex": ".*",
+        "input_per_m": 3.0,
+        "output_per_m": 15.0,
+        "cache_write_5m_per_m": 3.75,
+        "cache_write_1h_per_m": 6.0,
+        "cache_read_per_m": 0.3
+      }
+    ],
+    "speed_multipliers": [
+      {
+        "speed": "ultrafast",
+        "match_substrings": ["fable-5-2", "fable-5.2", "mythos-5-2", "mythos-5.2"],
+        "multiplier": 4.0
+      },
+      {
+        "speed": "fast",
+        "match_substrings": [
+          "fable-5-2",
+          "fable-5.2",
+          "opus-4-8",
+          "opus-4.8",
+          "opus-5"
+        ],
+        "multiplier": 2.0
+      },
+      {
+        "speed": "fast",
+        "match_substrings": ["opus-4-6", "opus-4.6", "opus-4-7", "opus-4.7"],
+        "multiplier": 6.0
+      }
+    ]
+  }
+}

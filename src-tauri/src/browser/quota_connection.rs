@@ -339,9 +339,15 @@ pub(crate) fn launch_scope_url_with_options_locked(
         && (launch_config_drifted(prev_snapshot.as_ref(), &desired)
             || (options.enable_quota_bridge && prev_snapshot.is_none()));
 
-    super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
     let t_preflight = std::time::Instant::now();
-    super::config::preflight_browser_launch_policy(&config, &machine, !running || drifted)?;
+    super::launcher::BrowserLauncher::preflight(
+        app,
+        Some(&slot),
+        &config,
+        &machine,
+        !running || drifted,
+        options,
+    )?;
     if let Some(t) = timings.as_deref_mut() {
         t.exit_preflight_ms = t_preflight.elapsed().as_millis() as u64;
     }
@@ -410,11 +416,8 @@ pub(crate) fn launch_scope_url_with_options_locked(
         .spawn()
         .map_err(|_| "无法启动已绑定的浏览器资料。")?;
     if !running {
-        if let Err(err) = super::launch::wait_scope_launch_ready(&profile, &mut child) {
-            super::launch::cleanup_unverified_pending(&state, scope, &slot, child, true);
-            return Err(err);
-        }
-        state.record_launched_config(scope, &slot, &desired);
+        let guard = super::launcher::PendingLaunchGuard::new(&state, scope, &slot, child);
+        child = guard.wait_ready_and_commit(&profile, &desired, true)?;
     }
     super::kill_switch::on_managed_browser_spawned(app, &slot, true);
     if let Some(t) = timings {

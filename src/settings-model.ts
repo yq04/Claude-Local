@@ -152,8 +152,8 @@ function persistAppearanceToRust(prefs: UiPreferences): void {
   const dto = toAppearanceDto(prefs);
   appearanceQueue = appearanceQueue.then(async () => {
     try {
-      const {invoke} = await import('@tauri-apps/api/core');
-      await invoke('ui_appearance_write', {prefs: dto});
+      const {invokeCommand} = await import('./ipc/client');
+      await invokeCommand('ui_appearance_write', {prefs: dto});
     } catch {
       // Keep localStorage / in-memory preferences if native write is unavailable.
     }
@@ -264,8 +264,8 @@ export function synchronizePrivacyPreference(masked: boolean): Promise<boolean> 
   publishPreferences({...currentPreferences, privacyMask: masked || currentPreferences.privacyMask});
   privacyQueue = privacyQueue.then(async () => {
     try {
-      const {invoke} = await import('@tauri-apps/api/core');
-      await invoke('ui_privacy_write', {masked});
+      const {invokeCommand} = await import('./ipc/client');
+      await invokeCommand('ui_privacy_write', {masked});
       if (revision === privacyRevision) {
         privacyError = null;
         publishPreferences({...currentPreferences, privacyMask: masked});
@@ -361,12 +361,12 @@ export function initializePrivacyPreference(): Promise<boolean> {
   publishPreferences({...currentPreferences, privacyMask: true});
   privacyQueue = privacyQueue.then(async () => {
     try {
-      const {invoke} = await import('@tauri-apps/api/core');
-      const native = await invoke<boolean | null>('ui_privacy_read');
+      const {invokeCommand} = await import('./ipc/client');
+      const native = await invokeCommand<'ui_privacy_read', boolean | null>('ui_privacy_read');
       if (revision !== privacyRevision) return;
       if (native !== null && typeof native !== 'boolean') throw new Error('Invalid privacy preference');
       const masked = native === null ? legacyPrivacyMask : native;
-      if (native === null) await invoke('ui_privacy_write', {masked});
+      if (native === null) await invokeCommand('ui_privacy_write', {masked});
       if (revision === privacyRevision) {
         privacyError = null;
         publishPreferences({...currentPreferences, privacyMask: masked});
@@ -387,8 +387,8 @@ export function initializeAppearancePreferences(): Promise<UiPreferences> {
   if (appearanceInitialization) return appearanceInitialization;
   appearanceQueue = appearanceQueue.then(async () => {
     try {
-      const {invoke} = await import('@tauri-apps/api/core');
-      const native = await invoke<Partial<UiPreferences> | null>('ui_appearance_read');
+      const {invokeCommand} = await import('./ipc/client');
+      const native = await invokeCommand<'ui_appearance_read', Partial<UiPreferences> | null>('ui_appearance_read');
       if (native && typeof native === 'object') {
         publishPreferences({
           ...currentPreferences,
@@ -396,7 +396,7 @@ export function initializeAppearancePreferences(): Promise<UiPreferences> {
           privacyMask: currentPreferences.privacyMask,
         });
       } else {
-        await invoke('ui_appearance_write', {prefs: toAppearanceDto(currentPreferences)});
+        await invokeCommand('ui_appearance_write', {prefs: toAppearanceDto(currentPreferences)});
       }
     } catch {
       // Keep localStorage / in-memory preferences if native read is unavailable.

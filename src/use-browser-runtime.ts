@@ -5,7 +5,7 @@
  * [PROTOCOL]: Update this header and src/CLAUDE.md when changing polling or invalidation.
  */
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from './ipc/client';
 import {browserRuntimeStatus, type BrowserRuntime} from './browser-runtime';
 import {canSyncNativeSmartRelay} from './smart-relay-model';
 
@@ -41,7 +41,7 @@ export function useBrowserRuntime(selectedSlot: string | null | undefined, enabl
       queued.current = false;
       const version = generation.current;
       try {
-        const next = await invoke<BrowserRuntime>('browser_runtime_read');
+        const next = await invokeCommand<'browser_runtime_read', BrowserRuntime>('browser_runtime_read');
         if (visible() && version === generation.current) {
           const matched = next?.slot === selectedSlot ? next : null;
           setSample(prev =>

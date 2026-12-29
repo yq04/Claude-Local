@@ -5,9 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
-import {listen} from '@tauri-apps/api/event';
-import {getCurrentWindow} from '@tauri-apps/api/window';
+import {getCurrentAppWindow, invokeCommand, listenEvent, safeIgnoreIpc} from './ipc/client';
 import {useI18n, setLocale, type Locale} from './i18n';
 import {
   initializeAppearancePreferences,
@@ -130,7 +128,7 @@ export function FloatingMonitorApp() {
     if (telemetryPendingRef.current) return;
     telemetryPendingRef.current = true;
     try {
-      const snap = await invoke<ExtendedMonitorLiveTelemetry>('monitor_live_telemetry');
+      const snap = await invokeCommand<'monitor_live_telemetry', ExtendedMonitorLiveTelemetry>('monitor_live_telemetry');
       setTelemetry(snap);
       applyWindowState(snap.window);
       setNowSec(Math.floor(Date.now() / 1000));
@@ -146,9 +144,13 @@ export function FloatingMonitorApp() {
     void initializeAppearancePreferences();
     void initializeCustomWallpaper();
     void initializePrivacyPreference();
-    void invoke<Locale>('ui_language_read')
-      .then(next => setLocale(next))
-      .catch(() => {});
+    void safeIgnoreIpc(
+      invokeCommand<'ui_language_read', Locale | null>('ui_language_read'),
+      'monitor.ui_language_read',
+      null,
+    ).then(next => {
+      if (next) setLocale(next);
+    });
     void fetchTelemetry();
   }, [fetchTelemetry]);
 
@@ -179,7 +181,7 @@ export function FloatingMonitorApp() {
 
   useEffect(() => {
     let active = true;
-    const unlistenPromise = listen<MonitorWindowState>('monitor-window-state', event => {
+    const unlistenPromise = listenEvent<MonitorWindowState>('monitor-window-state', event => {
       if (!active || !mountedRef.current) return;
       applyWindowState(event.payload);
       if (event.payload.open) {
@@ -293,7 +295,7 @@ export function FloatingMonitorApp() {
     const next = !alwaysOnTop;
     setAlwaysOnTop(next);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_always_on_top', {
+      const state = await invokeCommand<'monitor_window_set_always_on_top', MonitorWindowState>('monitor_window_set_always_on_top', {
         alwaysOnTop: next,
       });
       applyWindowState(state);
@@ -307,7 +309,7 @@ export function FloatingMonitorApp() {
     const next = !locked;
     setLocked(next);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_locked', {
+      const state = await invokeCommand<'monitor_window_set_locked', MonitorWindowState>('monitor_window_set_locked', {
         locked: next,
       });
       applyWindowState(state);
@@ -321,7 +323,7 @@ export function FloatingMonitorApp() {
     const next = !clickThrough;
     setClickThrough(next);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_click_through', {
+      const state = await invokeCommand<'monitor_window_set_click_through', MonitorWindowState>('monitor_window_set_click_through', {
         clickThrough: next,
       });
       applyWindowState(state);
@@ -335,7 +337,7 @@ export function FloatingMonitorApp() {
     const next = !autoHide;
     setAutoHide(next);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_auto_hide', {
+      const state = await invokeCommand<'monitor_window_set_auto_hide', MonitorWindowState>('monitor_window_set_auto_hide', {
         autoHide: next,
       });
       applyWindowState(state);
@@ -353,7 +355,7 @@ export function FloatingMonitorApp() {
     setCollapsed(nextCollapsed);
     if (nextCollapsed) setOpacityMenuOpen(false);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_collapsed', {
+      const state = await invokeCommand<'monitor_window_set_collapsed', MonitorWindowState>('monitor_window_set_collapsed', {
         collapsed: nextCollapsed,
       });
       applyWindowState(state);
@@ -367,7 +369,7 @@ export function FloatingMonitorApp() {
     const next = !compact;
     setCompact(next);
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_compact', {
+      const state = await invokeCommand<'monitor_window_set_compact', MonitorWindowState>('monitor_window_set_compact', {
         compact: next,
       });
       applyWindowState(state);
@@ -379,12 +381,12 @@ export function FloatingMonitorApp() {
 
   const handleClose = async () => {
     try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_open', {
+      const state = await invokeCommand<'monitor_window_set_open', MonitorWindowState>('monitor_window_set_open', {
         open: false,
       });
       postMonitorBusMessage({type: 'window-state', state});
     } catch {
-      void getCurrentWindow().hide();
+      void getCurrentAppWindow().hide();
     }
   };
 
@@ -408,19 +410,18 @@ export function FloatingMonitorApp() {
       edgeSnapTimerRef.current = window.setTimeout(() => {
         edgeSnapTimerRef.current = null;
         if (!mountedRef.current) return;
-        void invoke<MonitorWindowState>('monitor_window_snap_edge')
+        void safeIgnoreIpc(invokeCommand<'monitor_window_snap_edge', MonitorWindowState | null>('monitor_window_snap_edge'), 'monitor.snap_edge', null)
           .then(state => {
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || !state) return;
             applyWindowState(state);
             postMonitorBusMessage({type: 'window-state', state});
-          })
-          .catch(() => {});
+          });
       }, 90);
     };
     window.addEventListener('mouseup', triggerEdgeSnap, {once: true});
     window.addEventListener('blur', triggerEdgeSnap, {once: true});
-    void invoke('monitor_window_start_drag').catch(() => {
-      void getCurrentWindow().startDragging();
+    void invokeCommand('monitor_window_start_drag').catch(() => {
+      void getCurrentAppWindow().startDragging();
     });
   };
 
@@ -573,7 +574,13 @@ export function FloatingMonitorApp() {
     ? metrics.latestModel
     : t(usageAvailable ? 'monitor.noModel' : 'monitor.accountUsageUnavailable');
   const composition = monitorTokenComposition(usageAvailable ? metrics : undefined);
-  const partLabel = (kind: typeof composition[number]['kind']) => t(`monitor.${kind}Short`);
+  const partLabelKeys: Record<typeof composition[number]['kind'], 'monitor.inputShort' | 'monitor.outputShort' | 'monitor.cacheWriteShort' | 'monitor.cacheReadShort'> = {
+    input: 'monitor.inputShort',
+    output: 'monitor.outputShort',
+    cacheWrite: 'monitor.cacheWriteShort',
+    cacheRead: 'monitor.cacheReadShort',
+  };
+  const partLabel = (kind: typeof composition[number]['kind']) => t(partLabelKeys[kind]);
   const usageScopeTitle = t('monitor.localUsageScope');
 
   const activeSlotCount =

@@ -494,7 +494,7 @@ fn return_locked(
                     "{error} 浏览器启动保护恢复未完成，请刷新后重试；CLI 身份未改变。"
                 ));
             }
-            *app.state::<Browser>().session.lock().unwrap() = None;
+            app.state::<Browser>().clear_published_session();
             forget_start_url(app);
             Err(format!(
                 "{error} 已保留原浏览器选择；浏览器窗口未自动重开，CLI 身份未改变。"

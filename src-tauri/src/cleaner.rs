@@ -1,5 +1,5 @@
 // [INPUT]: Claude 白名单、所选文件夹发现、配置变换、原子写入、官方原生 CLI 版本路径及 macOS/Linux/Windows 白名单路径边界。
-// [OUTPUT]: 全机/文件夹元数据扫描、文件残留专用快照与选择清理、实时 Claude 进程角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop，含 `parent_pid` 追踪）与子 Shell 检测、后台守护进程优雅挂起（`daemon stop --any` 保活脱离 Shell 并落盘 `adopt.json`）、排除活跃子代理槽位及其 4 跳子孙进程的进程停止（`stop_processes_in`）与退出后工作区文件句柄释放等待；支持排他写锁（enter）、并发只读配额门（enter_quota）与按账号分片并发的伴生浏览器打开门（enter_browser_account），身份写入显式提升代次。
+// [OUTPUT]: 全机/文件夹元数据扫描、文件残留专用快照与选择清理、实时 Claude 进程角色分类（InteractiveCli/BackgroundDaemon/BackgroundPtyHost/BackgroundWorker/Desktop，含 `parent_pid` 追踪）与子 Shell 检测、后台守护进程优雅挂起（`daemon stop --any` 保活脱离 Shell 并落盘 `adopt.json`）、排除活跃子代理槽位及其 4 跳子孙进程的进程停止（`stop_processes_in`）与退出后工作区文件句柄释放等待；支持排他写锁（enter，接入 `LockRankGuard(CleanerWrite)`）、并发只读配额门（enter_quota，接入 `LockRankGuard(CleanerQuota)`）与按账号分片并发的伴生浏览器打开门（enter_browser_account），身份写入显式提升代次。
 // [POS]: 白名单与进程共用边界；身份由 identities 编排，残留入口仅允许文件操作且不访问钥匙串。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use crate::native;
@@ -161,17 +161,23 @@ impl Drop for ShardGuard {
     }
 }
 
-pub(crate) struct CleanerWriteGuard<'a>(&'a Cleaner);
+pub(crate) struct CleanerWriteGuard<'a> {
+    cleaner: &'a Cleaner,
+    _rank: crate::lock_rank::LockRankGuard,
+}
 impl Drop for CleanerWriteGuard<'_> {
     fn drop(&mut self) {
-        self.0.leave_writer();
+        self.cleaner.leave_writer();
     }
 }
 
-pub(crate) struct CleanerQuotaGuard<'a>(&'a Cleaner);
+pub(crate) struct CleanerQuotaGuard<'a> {
+    cleaner: &'a Cleaner,
+    _rank: crate::lock_rank::LockRankGuard,
+}
 impl Drop for CleanerQuotaGuard<'_> {
     fn drop(&mut self) {
-        self.0.leave_quota();
+        self.cleaner.leave_quota_raw();
     }
 }
 
@@ -185,7 +191,7 @@ impl Drop for AppCleanerWriteGuard {
 pub(crate) struct AppCleanerQuotaGuard(tauri::AppHandle);
 impl Drop for AppCleanerQuotaGuard {
     fn drop(&mut self) {
-        self.0.state::<Cleaner>().leave_quota();
+        self.0.state::<Cleaner>().leave_quota_raw();
     }
 }
 
@@ -231,11 +237,35 @@ pub struct Cleaner {
 impl Cleaner {
     pub(crate) fn acquire_write(&self) -> Result<CleanerWriteGuard<'_>, String> {
         self.enter()?;
-        Ok(CleanerWriteGuard(self))
+        struct ReleaseOnPanic<'a>(&'a Cleaner);
+        impl Drop for ReleaseOnPanic<'_> {
+            fn drop(&mut self) {
+                self.0.leave_writer();
+            }
+        }
+        let release = ReleaseOnPanic(self);
+        let rank = crate::lock_rank::acquire(crate::lock_rank::LockLayer::CleanerWrite);
+        std::mem::forget(release);
+        Ok(CleanerWriteGuard {
+            cleaner: self,
+            _rank: rank,
+        })
     }
     pub(crate) fn acquire_quota(&self) -> Result<CleanerQuotaGuard<'_>, String> {
         self.enter_quota()?;
-        Ok(CleanerQuotaGuard(self))
+        struct ReleaseQuotaOnPanic<'a>(&'a Cleaner);
+        impl Drop for ReleaseQuotaOnPanic<'_> {
+            fn drop(&mut self) {
+                self.0.leave_quota_raw();
+            }
+        }
+        let release = ReleaseQuotaOnPanic(self);
+        let rank = crate::lock_rank::acquire(crate::lock_rank::LockLayer::CleanerQuota);
+        std::mem::forget(release);
+        Ok(CleanerQuotaGuard {
+            cleaner: self,
+            _rank: rank,
+        })
     }
     pub(crate) fn acquire_write_app(app: &tauri::AppHandle) -> Result<AppCleanerWriteGuard, String> {
         app.state::<Cleaner>().enter()?;
@@ -341,7 +371,7 @@ impl Cleaner {
             }
         }
     }
-    pub(crate) fn leave_quota(&self) {
+    fn leave_quota_raw(&self) {
         let mut cur = self.lock_state.load(Ordering::SeqCst);
         loop {
             if (cur & QUOTA_MASK) == 0 {
@@ -357,6 +387,10 @@ impl Cleaner {
                 Err(actual) => cur = actual,
             }
         }
+    }
+    pub(crate) fn leave_quota(&self) {
+        self.leave_quota_raw();
+        crate::lock_rank::pop_if_held(crate::lock_rank::LockLayer::CleanerQuota);
     }
     pub(crate) fn leave(&self) {
         let mut cur = self.lock_state.load(Ordering::SeqCst);

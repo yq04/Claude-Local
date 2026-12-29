@@ -10,6 +10,7 @@ mod config_source;
 mod mihomo;
 mod probe;
 mod system_net;
+mod yaml_ast;
 #[cfg(test)]
 mod tests;
 
@@ -141,6 +142,10 @@ pub struct SystemNetworkAudit {
     pub global_ipv6_active: bool,
     #[serde(default)]
     pub non_english_system_locale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smhnr_disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpapi_claude_credential_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

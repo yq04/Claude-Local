@@ -329,7 +329,7 @@ fn load_cursors(conn: &Connection) -> HashMap<String, FileCursor> {
 
 fn load_boundaries(conn: &Connection) -> Vec<(u64, Option<String>)> {
     let mut boundaries = Vec::new();
-    if let Ok(mut q) = conn.prepare("SELECT ts,account_key FROM boundaries ORDER BY ts") {
+    if let Ok(mut q) = conn.prepare("SELECT ts,account_key FROM boundaries ORDER BY ts,rowid") {
         if let Ok(rows) = q.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?.max(0) as u64,
@@ -885,16 +885,29 @@ fn effort_rank(effort: &str) -> u8 {
     }
 }
 
-fn bounded_line(reader: &mut BufReader<File>) -> io::Result<Option<(Vec<u8>, bool)>> {
+const MAX_STREAM_LINE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STREAM_SCALAR_BYTES: usize = 512;
+const MAX_STREAM_USAGE_BYTES: usize = 8 * 1024;
+const MAX_STREAM_TOOL_IDS: usize = 64;
+
+enum LineRead {
+    Complete(Vec<u8>),
+    Incomplete,
+    Overflow { terminated: bool },
+}
+
+fn read_line_bounded_or_overflow(reader: &mut BufReader<File>) -> io::Result<Option<LineRead>> {
     let mut line = Vec::new();
     let mut overflow = false;
     loop {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
             return Ok(if overflow {
-                Some((Vec::new(), false))
+                Some(LineRead::Overflow { terminated: false })
+            } else if !line.is_empty() {
+                Some(LineRead::Incomplete)
             } else {
-                (!line.is_empty()).then_some((line, false))
+                None
             });
         }
         let newline = buf.iter().position(|b| *b == b'\n');
@@ -906,21 +919,621 @@ fn bounded_line(reader: &mut BufReader<File>) -> io::Result<Option<(Vec<u8>, boo
         }
         reader.consume(take);
         if newline.is_some() {
-            return Ok(Some((if overflow { Vec::new() } else { line }, true)));
+            return Ok(Some(if overflow {
+                LineRead::Overflow { terminated: true }
+            } else {
+                LineRead::Complete(line)
+            }));
         }
         if overflow {
             while !reader.fill_buf()?.is_empty() {
                 let b = reader.fill_buf()?;
                 if let Some(p) = b.iter().position(|x| *x == b'\n') {
                     reader.consume(p + 1);
-                    return Ok(Some((Vec::new(), true)));
+                    return Ok(Some(LineRead::Overflow { terminated: true }));
                 }
                 let n = b.len();
                 reader.consume(n);
             }
-            return Ok(Some((Vec::new(), false)));
+            return Ok(Some(LineRead::Overflow { terminated: false }));
         }
     }
+}
+
+fn bounded_line(reader: &mut BufReader<File>) -> io::Result<Option<(Vec<u8>, bool)>> {
+    match read_line_bounded_or_overflow(reader)? {
+        None => Ok(None),
+        Some(LineRead::Complete(bytes)) => Ok(Some((bytes, true))),
+        Some(LineRead::Incomplete) => Ok(Some((Vec::new(), false))),
+        Some(LineRead::Overflow { terminated }) => Ok(Some((Vec::new(), terminated))),
+    }
+}
+
+struct StreamJsonReader<'a> {
+    reader: &'a mut BufReader<File>,
+    remaining: u64,
+    ended_at_newline: bool,
+}
+
+impl<'a> StreamJsonReader<'a> {
+    fn new(reader: &'a mut BufReader<File>, max_bytes: u64) -> Self {
+        Self {
+            reader,
+            remaining: max_bytes,
+            ended_at_newline: false,
+        }
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>, ()> {
+        if self.ended_at_newline {
+            return Ok(None);
+        }
+        let buf = self.reader.fill_buf().map_err(|_| ())?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let b = buf[0];
+        if b == b'\n' {
+            self.reader.consume(1);
+            self.ended_at_newline = true;
+            return Ok(None);
+        }
+        Ok(Some(b))
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>, ()> {
+        if self.ended_at_newline {
+            return Ok(None);
+        }
+        let buf = self.reader.fill_buf().map_err(|_| ())?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let b = buf[0];
+        self.reader.consume(1);
+        if b == b'\n' {
+            self.ended_at_newline = true;
+            return Ok(None);
+        }
+        if self.remaining == 0 {
+            return Err(());
+        }
+        self.remaining -= 1;
+        Ok(Some(b))
+    }
+
+    fn skip_ws(&mut self) -> Result<(), ()> {
+        loop {
+            match self.peek()? {
+                Some(b' ' | b'\t' | b'\r') => {
+                    let _ = self.next_byte()?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn expect_byte(&mut self, want: u8) -> Result<(), ()> {
+        match self.next_byte()? {
+            Some(b) if b == want => Ok(()),
+            _ => Err(()),
+        }
+    }
+
+    /// Reads a JSON string literal (after opening quote was consumed) into `out` up to
+    /// `cap` raw bytes. Returns `Ok(true)` if the string fit without truncation.
+    fn read_string_inner(&mut self, out: Option<&mut Vec<u8>>, cap: usize) -> Result<bool, ()> {
+        let mut out = out;
+        let mut truncated = false;
+        let mut escaped = false;
+        loop {
+            let buf = self.reader.fill_buf().map_err(|_| ())?;
+            if buf.is_empty() {
+                return Err(());
+            }
+            let stop = buf
+                .iter()
+                .position(|&b| b == b'\n' || b == b'"' || b == b'\\');
+            let chunk_end = stop.unwrap_or(buf.len());
+            if chunk_end > 0 {
+                if self.remaining < chunk_end as u64 {
+                    return Err(());
+                }
+                self.remaining -= chunk_end as u64;
+                if let Some(ref mut target) = out {
+                    if !truncated && target.len().saturating_add(chunk_end) <= cap {
+                        target.extend_from_slice(&buf[..chunk_end]);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                escaped = false;
+                self.reader.consume(chunk_end);
+                continue;
+            }
+            let b = buf[0];
+            if b == b'\n' {
+                return Err(());
+            }
+            if self.remaining == 0 {
+                return Err(());
+            }
+            self.reader.consume(1);
+            self.remaining -= 1;
+            if escaped {
+                if let Some(ref mut target) = out {
+                    if !truncated && target.len() < cap {
+                        target.push(b);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                escaped = false;
+            } else if b == b'\\' {
+                if let Some(ref mut target) = out {
+                    if !truncated && target.len() < cap {
+                        target.push(b);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                escaped = true;
+            } else if b == b'"' {
+                return Ok(!truncated);
+            }
+        }
+    }
+
+    fn read_json_string(&mut self, cap: usize) -> Result<Option<String>, ()> {
+        self.expect_byte(b'"')?;
+        let mut raw = Vec::new();
+        raw.push(b'"');
+        let fit = self.read_string_inner(Some(&mut raw), cap.saturating_add(1))?;
+        if !fit {
+            return Ok(None);
+        }
+        raw.push(b'"');
+        serde_json::from_slice::<String>(&raw)
+            .map(Some)
+            .map_err(|_| ())
+    }
+
+    fn skip_string(&mut self) -> Result<(), ()> {
+        self.expect_byte(b'"')?;
+        let _ = self.read_string_inner(None, 0)?;
+        Ok(())
+    }
+
+    fn capture_value_bytes(&mut self, out: &mut Vec<u8>, cap: usize, depth: usize) -> Result<bool, ()> {
+        if depth > 32 {
+            return Err(());
+        }
+        self.skip_ws()?;
+        let mut fit = true;
+        let first = match self.peek()? {
+            Some(b) => b,
+            None => return Err(()),
+        };
+        match first {
+            b'"' => {
+                self.expect_byte(b'"')?;
+                if out.len() < cap {
+                    out.push(b'"');
+                } else {
+                    fit = false;
+                }
+                let ok = self.read_string_inner(Some(out), cap.saturating_sub(1))?;
+                if !ok {
+                    fit = false;
+                }
+                if out.len() < cap {
+                    out.push(b'"');
+                } else {
+                    fit = false;
+                }
+                Ok(fit)
+            }
+            b'{' => {
+                self.expect_byte(b'{')?;
+                if out.len() < cap {
+                    out.push(b'{');
+                } else {
+                    fit = false;
+                }
+                self.skip_ws()?;
+                if self.peek()? == Some(b'}') {
+                    self.expect_byte(b'}')?;
+                    if out.len() < cap {
+                        out.push(b'}');
+                    } else {
+                        fit = false;
+                    }
+                    return Ok(fit);
+                }
+                loop {
+                    self.skip_ws()?;
+                    if !self.capture_value_bytes(out, cap, depth + 1)? {
+                        fit = false;
+                    }
+                    self.skip_ws()?;
+                    self.expect_byte(b':')?;
+                    if out.len() < cap {
+                        out.push(b':');
+                    } else {
+                        fit = false;
+                    }
+                    if !self.capture_value_bytes(out, cap, depth + 1)? {
+                        fit = false;
+                    }
+                    self.skip_ws()?;
+                    match self.next_byte()? {
+                        Some(b',') => {
+                            if out.len() < cap {
+                                out.push(b',');
+                            } else {
+                                fit = false;
+                            }
+                        }
+                        Some(b'}') => {
+                            if out.len() < cap {
+                                out.push(b'}');
+                            } else {
+                                fit = false;
+                            }
+                            return Ok(fit);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'[' => {
+                self.expect_byte(b'[')?;
+                if out.len() < cap {
+                    out.push(b'[');
+                } else {
+                    fit = false;
+                }
+                self.skip_ws()?;
+                if self.peek()? == Some(b']') {
+                    self.expect_byte(b']')?;
+                    if out.len() < cap {
+                        out.push(b']');
+                    } else {
+                        fit = false;
+                    }
+                    return Ok(fit);
+                }
+                loop {
+                    if !self.capture_value_bytes(out, cap, depth + 1)? {
+                        fit = false;
+                    }
+                    self.skip_ws()?;
+                    match self.next_byte()? {
+                        Some(b',') => {
+                            if out.len() < cap {
+                                out.push(b',');
+                            } else {
+                                fit = false;
+                            }
+                        }
+                        Some(b']') => {
+                            if out.len() < cap {
+                                out.push(b']');
+                            } else {
+                                fit = false;
+                            }
+                            return Ok(fit);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            _ => {
+                while let Some(b) = self.peek()? {
+                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r') {
+                        break;
+                    }
+                    let ch = self.next_byte()?.ok_or(())?;
+                    if out.len() < cap {
+                        out.push(ch);
+                    } else {
+                        fit = false;
+                    }
+                }
+                Ok(fit)
+            }
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), ()> {
+        if depth > 64 {
+            return Err(());
+        }
+        self.skip_ws()?;
+        let first = self.peek()?.ok_or(())?;
+        match first {
+            b'"' => self.skip_string(),
+            b'{' => {
+                self.expect_byte(b'{')?;
+                self.skip_ws()?;
+                if self.peek()? == Some(b'}') {
+                    return self.expect_byte(b'}');
+                }
+                loop {
+                    self.skip_ws()?;
+                    self.skip_string()?;
+                    self.skip_ws()?;
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws()?;
+                    match self.next_byte()? {
+                        Some(b',') => continue,
+                        Some(b'}') => return Ok(()),
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'[' => {
+                self.expect_byte(b'[')?;
+                self.skip_ws()?;
+                if self.peek()? == Some(b']') {
+                    return self.expect_byte(b']');
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws()?;
+                    match self.next_byte()? {
+                        Some(b',') => continue,
+                        Some(b']') => return Ok(()),
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b't' => self.skip_literal(b"true"),
+            b'f' => self.skip_literal(b"false"),
+            b'n' => self.skip_literal(b"null"),
+            b'-' | b'0'..=b'9' => {
+                let mut seen = false;
+                while let Some(b) = self.peek()? {
+                    if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                        let _ = self.next_byte()?;
+                        seen = true;
+                    } else {
+                        break;
+                    }
+                }
+                if seen { Ok(()) } else { Err(()) }
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn skip_literal(&mut self, lit: &[u8]) -> Result<(), ()> {
+        for &want in lit {
+            self.expect_byte(want)?;
+        }
+        Ok(())
+    }
+
+    fn read_bool(&mut self) -> Result<bool, ()> {
+        self.skip_ws()?;
+        match self.peek()? {
+            Some(b't') => {
+                self.skip_literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.skip_literal(b"false")?;
+                Ok(false)
+            }
+            _ => {
+                self.skip_value(1)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn parse_content_tool_ids(&mut self) -> Result<Vec<Value>, ()> {
+        self.skip_ws()?;
+        if self.peek()? != Some(b'[') {
+            self.skip_value(1)?;
+            return Ok(Vec::new());
+        }
+        self.expect_byte(b'[')?;
+        let mut tools = Vec::new();
+        self.skip_ws()?;
+        if self.peek()? == Some(b']') {
+            self.expect_byte(b']')?;
+            return Ok(tools);
+        }
+        loop {
+            self.skip_ws()?;
+            if self.peek()? == Some(b'{') {
+                self.expect_byte(b'{')?;
+                let mut is_tool_use = false;
+                let mut tool_id: Option<String> = None;
+                self.skip_ws()?;
+                if self.peek()? != Some(b'}') {
+                    loop {
+                        self.skip_ws()?;
+                        let key = self.read_json_string(64)?.unwrap_or_default();
+                        self.skip_ws()?;
+                        self.expect_byte(b':')?;
+                        match key.as_str() {
+                            "type" => {
+                                self.skip_ws()?;
+                                if self.peek()? == Some(b'"') {
+                                    if let Some(t) = self.read_json_string(64)? {
+                                        is_tool_use = t == "tool_use" || t == "server_tool_use";
+                                    }
+                                } else {
+                                    self.skip_value(2)?;
+                                }
+                            }
+                            "id" => {
+                                self.skip_ws()?;
+                                if self.peek()? == Some(b'"') {
+                                    tool_id = self.read_json_string(128)?;
+                                } else {
+                                    self.skip_value(2)?;
+                                }
+                            }
+                            _ => self.skip_value(2)?,
+                        }
+                        self.skip_ws()?;
+                        match self.next_byte()? {
+                            Some(b',') => continue,
+                            Some(b'}') => break,
+                            _ => return Err(()),
+                        }
+                    }
+                } else {
+                    self.expect_byte(b'}')?;
+                }
+                if is_tool_use && tools.len() < MAX_STREAM_TOOL_IDS {
+                    let mut m = serde_json::Map::new();
+                    m.insert("type".into(), Value::String("tool_use".into()));
+                    if let Some(id) = tool_id {
+                        m.insert("id".into(), Value::String(id));
+                    }
+                    tools.push(Value::Object(m));
+                }
+            } else {
+                self.skip_value(2)?;
+            }
+            self.skip_ws()?;
+            match self.next_byte()? {
+                Some(b',') => continue,
+                Some(b']') => return Ok(tools),
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_message_object(&mut self) -> Result<Value, ()> {
+        self.skip_ws()?;
+        if self.peek()? != Some(b'{') {
+            self.skip_value(1)?;
+            return Ok(Value::Null);
+        }
+        self.expect_byte(b'{')?;
+        let mut map = serde_json::Map::new();
+        self.skip_ws()?;
+        if self.peek()? == Some(b'}') {
+            self.expect_byte(b'}')?;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws()?;
+            let key = self.read_json_string(64)?.unwrap_or_default();
+            self.skip_ws()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "id" | "model" | "stop_reason" | "effort" | "effortLevel" => {
+                    self.skip_ws()?;
+                    if self.peek()? == Some(b'"') {
+                        if let Some(v) = self.read_json_string(MAX_STREAM_SCALAR_BYTES)? {
+                            map.insert(key, Value::String(v));
+                        }
+                    } else {
+                        self.skip_value(2)?;
+                    }
+                }
+                "usage" => {
+                    let mut raw = Vec::new();
+                    let fit = self.capture_value_bytes(&mut raw, MAX_STREAM_USAGE_BYTES, 2)?;
+                    if fit {
+                        let parsed: Value = serde_json::from_slice(&raw).map_err(|_| ())?;
+                        map.insert(key, parsed);
+                    }
+                }
+                "content" => {
+                    let tools = self.parse_content_tool_ids()?;
+                    if !tools.is_empty() {
+                        map.insert("content".into(), Value::Array(tools));
+                    }
+                }
+                _ => self.skip_value(2)?,
+            }
+            self.skip_ws()?;
+            match self.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(Value::Object(map)),
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn finish_to_newline(&mut self) -> Result<(), ()> {
+        while !self.ended_at_newline {
+            match self.peek()? {
+                Some(b' ' | b'\t' | b'\r') => {
+                    let _ = self.next_byte()?;
+                }
+                None => break,
+                Some(_) => return Err(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streams an oversized (>2 MiB, <=64 MiB) terminated JSONL object in O(1) memory, skipping
+/// giant content/result/base64 fields while preserving every metadata field consumed by
+/// `parse_file_core`. Returns `Ok((obj, next_offset))` on valid JSON ending at `\n`.
+fn stream_extract_oversized_record(
+    reader: &mut BufReader<File>,
+    line_start_offset: u64,
+) -> Result<(Value, u64), ()> {
+    reader.seek(SeekFrom::Start(line_start_offset)).map_err(|_| ())?;
+    let mut sr = StreamJsonReader::new(reader, MAX_STREAM_LINE_BYTES);
+    sr.skip_ws()?;
+    sr.expect_byte(b'{')?;
+    let mut map = serde_json::Map::new();
+    sr.skip_ws()?;
+    if sr.peek()? != Some(b'}') {
+        loop {
+            sr.skip_ws()?;
+            let key = sr.read_json_string(64)?.unwrap_or_default();
+            sr.skip_ws()?;
+            sr.expect_byte(b':')?;
+            match key.as_str() {
+                "type" | "timestamp" | "uuid" | "parentUuid" | "sessionId" | "requestId"
+                | "effort" | "effortLevel" => {
+                    sr.skip_ws()?;
+                    if sr.peek()? == Some(b'"') {
+                        if let Some(v) = sr.read_json_string(MAX_STREAM_SCALAR_BYTES)? {
+                            map.insert(key, Value::String(v));
+                        }
+                    } else {
+                        sr.skip_value(1)?;
+                    }
+                }
+                "isSidechain" => {
+                    let b = sr.read_bool()?;
+                    map.insert(key, Value::Bool(b));
+                }
+                "message" => {
+                    let msg = sr.parse_message_object()?;
+                    if msg.is_object() {
+                        map.insert(key, msg);
+                    }
+                }
+                _ => sr.skip_value(1)?,
+            }
+            sr.skip_ws()?;
+            match sr.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                _ => return Err(()),
+            }
+        }
+    } else {
+        sr.expect_byte(b'}')?;
+    }
+    sr.finish_to_newline()?;
+    let next_offset = reader.stream_position().map_err(|_| ())?;
+    Ok((Value::Object(map), next_offset))
 }
 
 #[cfg(test)]
@@ -1079,7 +1692,8 @@ fn parse_file_core(
     let mut line_seq: usize = 0;
     loop {
         line_seq = line_seq.saturating_add(1);
-        let (line, terminated) = match bounded_line(&mut reader) {
+        let line_start = complete_offset;
+        let line_read = match read_line_bounded_or_overflow(&mut reader) {
             Ok(Some(v)) => v,
             Ok(None) => break,
             Err(_) => {
@@ -1088,61 +1702,87 @@ fn parse_file_core(
                 break;
             }
         };
-        if !terminated {
-            // Claude often appends a JSONL record in multiple writes. Keep the offset at
-            // the start of this tail so the next poll retries only this unfinished line.
-            break;
-        }
-        complete_offset = reader.stream_position().ok()?;
-        if line.is_empty() {
-            warnings.push("invalid_records".into());
-            damaged = true;
-            continue;
-        }
-        let has_byte_seq = |haystack: &[u8], needle: &[u8]| {
-            haystack.windows(needle.len()).any(|w| w == needle)
-        };
-        if line.len() > 1024
-            && !has_byte_seq(&line, b"\"assistant\"")
-            && !has_byte_seq(&line, b"\"effort\"")
-            && !has_byte_seq(&line, b"\"effortLevel\"")
-            && !has_byte_seq(&line, b"\\u")
-        {
-            match serde_json::from_slice::<LightEnvelope>(&line) {
-                Ok(env) => {
-                    if let (Some(u), Some(ts_str)) = (env.uuid, env.timestamp) {
-                        if !u.is_empty() {
-                            if let Some(ts_ms) = parse_iso_epoch_ms(&ts_str) {
-                                let is_user = env.record_type.as_deref() == Some("user");
-                                let parent_uuid = env
-                                    .parent_uuid
-                                    .filter(|s| !s.is_empty())
-                                    .map(std::borrow::Cow::into_owned);
-                                uuid_nodes.insert(
-                                    u.into_owned(),
-                                    UuidNode {
-                                        ts_ms,
-                                        parent_uuid,
-                                        event_key: None,
-                                        is_user,
-                                        request_start_ms: None,
-                                    },
-                                );
-                            }
-                        }
+        let obj: Value = match line_read {
+            LineRead::Incomplete => {
+                // Claude often appends a JSONL record in multiple writes. Keep the offset at
+                // the start of this tail so the next poll retries only this unfinished line.
+                break;
+            }
+            LineRead::Overflow { terminated: false } => {
+                // Oversized tail without terminating newline: retry on the next poll.
+                break;
+            }
+            LineRead::Overflow { terminated: true } => {
+                let after_overflow = reader.stream_position().ok()?;
+                match stream_extract_oversized_record(&mut reader, line_start) {
+                    Ok((parsed, next_off)) => {
+                        complete_offset = next_off;
+                        let _ = reader.seek(SeekFrom::Start(next_off));
+                        parsed
+                    }
+                    Err(_) => {
+                        let _ = reader.seek(SeekFrom::Start(after_overflow));
+                        complete_offset = after_overflow;
+                        warnings.push("invalid_records".into());
+                        damaged = true;
+                        continue;
                     }
                 }
-                Err(_) => {
+            }
+            LineRead::Complete(line) => {
+                complete_offset = reader.stream_position().ok()?;
+                if line.is_empty() {
                     warnings.push("invalid_records".into());
                     damaged = true;
+                    continue;
                 }
+                let has_byte_seq = |haystack: &[u8], needle: &[u8]| {
+                    haystack.windows(needle.len()).any(|w| w == needle)
+                };
+                if line.len() > 1024
+                    && !has_byte_seq(&line, b"\"assistant\"")
+                    && !has_byte_seq(&line, b"\"effort\"")
+                    && !has_byte_seq(&line, b"\"effortLevel\"")
+                    && !has_byte_seq(&line, b"\\u")
+                {
+                    match serde_json::from_slice::<LightEnvelope>(&line) {
+                        Ok(env) => {
+                            if let (Some(u), Some(ts_str)) = (env.uuid, env.timestamp) {
+                                if !u.is_empty() {
+                                    if let Some(ts_ms) = parse_iso_epoch_ms(&ts_str) {
+                                        let is_user = env.record_type.as_deref() == Some("user");
+                                        let parent_uuid = env
+                                            .parent_uuid
+                                            .filter(|s| !s.is_empty())
+                                            .map(std::borrow::Cow::into_owned);
+                                        uuid_nodes.insert(
+                                            u.into_owned(),
+                                            UuidNode {
+                                                ts_ms,
+                                                parent_uuid,
+                                                event_key: None,
+                                                is_user,
+                                                request_start_ms: None,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            warnings.push("invalid_records".into());
+                            damaged = true;
+                        }
+                    }
+                    continue;
+                }
+                let Ok(parsed) = serde_json::from_slice::<Value>(&line) else {
+                    warnings.push("invalid_records".into());
+                    damaged = true;
+                    continue;
+                };
+                parsed
             }
-            continue;
-        }
-        let Ok(obj) = serde_json::from_slice::<Value>(&line) else {
-            warnings.push("invalid_records".into());
-            damaged = true;
-            continue;
         };
         let line_effort = clean_effort(&obj, obj.get("message").unwrap_or(&Value::Null));
         if !line_effort.is_empty() {
@@ -2027,7 +2667,7 @@ fn open_ledger_full(path: &Path) -> Result<Connection, String> {
         )
         .map_err(|_| "usage ledger migration failed")?;
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_timestamp ON events(ts); CREATE INDEX IF NOT EXISTS events_message ON events(message_key,sidechain); CREATE INDEX IF NOT EXISTS events_account ON events(account_key); CREATE INDEX IF NOT EXISTS events_ts_desc ON events(ts DESC, ts_ms DESC);")
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_timestamp ON events(ts); CREATE INDEX IF NOT EXISTS events_message ON events(message_key,sidechain); CREATE INDEX IF NOT EXISTS events_account ON events(account_key); CREATE INDEX IF NOT EXISTS events_ts_desc ON events(ts DESC, ts_ms DESC); CREATE INDEX IF NOT EXISTS events_model_ts ON events(model, ts DESC);")
         .map_err(|_| "usage ledger index unavailable")?;
     let repaired_v5: bool = conn
         .query_row(
@@ -2049,6 +2689,10 @@ fn open_ledger_full(path: &Path) -> Result<Connection, String> {
         );
     }
     attribution::migrate(&conn)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS events_session_ts ON events(session_key, ts DESC);",
+    )
+    .map_err(|_| "usage ledger index unavailable")?;
     Ok(conn)
 }
 
@@ -2142,7 +2786,7 @@ pub(crate) fn live_account_key(vault: &Path, home: &Path) -> Option<String> {
     }
     catalog::live_key(home, &key).ok().flatten()
 }
-fn mark_external_gap(conn: &Connection, vault: &Path, home: &Path) {
+pub(super) fn mark_external_gap(conn: &Connection, vault: &Path, home: &Path) {
     let latest: Option<(u64, Option<String>)> = conn
         .query_row(
             "SELECT ts,account_key FROM boundaries ORDER BY ts DESC,rowid DESC LIMIT 1",
@@ -2176,23 +2820,30 @@ fn mark_external_gap(conn: &Connection, vault: &Path, home: &Path) {
     } else {
         None
     };
-    let actual = live_account_key(vault, home);
-    let valid = if let (Some(key), Some(id), Some(db)) =
-        (actual.as_ref(), active.as_ref(), identity_db.as_ref())
-    {
+    // Only record an unattributed gap boundary when we positively observe a different live
+    // account key. Transient read errors (`None`) must never poison `boundaries` with NULL.
+    let Some(actual_key) = live_account_key(vault, home) else {
+        return;
+    };
+    if actual_key == previous {
+        return;
+    }
+    let valid = if let (Some(id), Some(db)) = (active.as_ref(), identity_db.as_ref()) {
         let Ok(found_row) = db
             .query_row(
                 "SELECT id FROM identities WHERE account_key=?1 AND empty=0",
-                [key],
+                [&actual_key],
                 |r| r.get::<_, String>(0),
             )
             .optional()
         else {
             return;
         };
-        found_row.filter(|found| found == id).map(|_| key.clone())
+        found_row
+            .filter(|found| found == id)
+            .map(|_| actual_key.clone())
     } else {
-        None
+        return;
     };
     if valid.as_deref() == Some(previous.as_str()) {
         return;
@@ -2263,7 +2914,7 @@ fn persist_scan_with_resolver(
         .unchecked_transaction()
         .map_err(|_| "usage ledger write failed")?;
     let mut sorted: Vec<_> = events.into_values().collect();
-    sorted.sort_by_key(|e| e.ts);
+    sorted.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.event_key.cmp(&b.event_key)));
     for mut e in sorted {
         e.account = resolve_owner(&tx, &e);
         if let Some(message_key) = e.message_key.as_ref() {

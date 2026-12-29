@@ -76,14 +76,16 @@ function Sync-QuotaRuntimeResources {
         }
         throw
     }
-    # All manifest resources are copied and hash-verified; now prune retired background.js and historical *.backup-* inside quota-bridge.
+    # All manifest resources are copied and hash-verified; now prune retired workers (background.js / background.v2.js) and historical *.backup-* inside quota-bridge.
     if (Test-Path -LiteralPath $quotaBridgeDir -PathType Container) {
-        $retiredWorker = [IO.Path]::GetFullPath((Join-Path $quotaBridgeDir 'background.js'))
-        if ((Test-Path -LiteralPath $retiredWorker -PathType Leaf) -and -not $manifestDestinations.Contains($retiredWorker)) {
-            $retiredBackup = [IO.Path]::GetFullPath((Join-Path $resourceBackupRoot 'browser-runtime\quota-bridge\background.js'))
-            New-Item -ItemType Directory -Path (Split-Path -Parent $retiredBackup) -Force | Out-Null
-            Copy-Item -LiteralPath $retiredWorker -Destination $retiredBackup -Force
-            Remove-Item -LiteralPath $retiredWorker -Force
+        foreach ($retiredName in @('background.js', 'background.v2.js')) {
+            $retiredWorker = [IO.Path]::GetFullPath((Join-Path $quotaBridgeDir $retiredName))
+            if ((Test-Path -LiteralPath $retiredWorker -PathType Leaf) -and -not $manifestDestinations.Contains($retiredWorker)) {
+                $retiredBackup = [IO.Path]::GetFullPath((Join-Path $resourceBackupRoot (Join-Path 'browser-runtime\quota-bridge' $retiredName)))
+                New-Item -ItemType Directory -Path (Split-Path -Parent $retiredBackup) -Force | Out-Null
+                Copy-Item -LiteralPath $retiredWorker -Destination $retiredBackup -Force
+                Remove-Item -LiteralPath $retiredWorker -Force
+            }
         }
         foreach ($staleBackup in @(Get-ChildItem -LiteralPath $quotaBridgeDir -File -Force | Where-Object { $_.Name -like '*.backup-*' })) {
             if (-not $manifestDestinations.Contains($staleBackup.FullName)) {

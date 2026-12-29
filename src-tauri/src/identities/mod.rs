@@ -1,4 +1,4 @@
-// [INPUT]: SQLite 身份目录、加密压缩保险库、独立侧车（warming_cards.json / manual_subscriptions.json / banned_identities.json）、Cleaner 全局事务门与显式身份写入代次、Tauri 进度通道、SmartRelay 配置与 cli-slots 运行会话。
+// [INPUT]: SQLite 身份目录（`ImmediateWriteTx`）、加密压缩保险库、五阶段切号状态机（`switch_tx::SwitchTx`）、跨文件级联工作单元（`unit_of_work::VaultUnitOfWork`）、独立侧车（warming_cards.json / manual_subscriptions.json / banned_identities.json）、Cleaner 全局事务门与显式身份写入代次、Tauri 进度通道、SmartRelay 配置与 cli-slots 运行会话。
 // [OUTPUT]: 有界归档加载、单次解析共享额度账本的身份/网页摘要（含 Ultra/Team/Enterprise 套餐消歧）、封禁归档状态投影（banned_accounts）与管理命令（identities_set_banned）、轻量实时会话快照（identities_live_sessions，分离主配置 sessions、子代理 slot_sessions、纯后台守护态 background_only 与后台待接管作业 active_adopt_jobs）、防封交接检查点（handoff 子模块与 identities_latest_handoff / identities_dismiss_handoff 命令）、一键无残留恢复接线（recover_clean 与句柄排空等待）、浏览器独立养号卡及受控转正、全局代理基线只读投影（effective_global_proxy / effective_global_proxy_with_db）、绑定浏览器槽位代理快照（slot_browser_proxies）、按账号同步浏览器代理（identities_sync_browser_proxy）与活跃正式身份代理即时对齐命令（identities_apply_active_slot_proxy）、手动订阅到期管理命令、原生 SmartRelay 接力与子代理隔离槽位编排（orchestrator）、轻量usage身份观察登记与唯一进程级唤醒owner。
 // [POS]: GUI 身份管理与原生多路编排入口；在线子模块仅允许固定额度端点和白名单回执，不提供凭据读取或任意文件/网络接口。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -26,6 +26,7 @@ pub(crate) use orchestrator::config::read_claude_dir_http_proxy;
 pub(crate) mod private;
 pub(crate) mod profile;
 pub(crate) mod store;
+mod switch_tx;
 pub(crate) use store::{
     effective_global_proxy, effective_global_proxy_with_db, resolve_active_cli_http_proxy_in,
     FULL_SAFE_NO_PROXY,
@@ -39,6 +40,7 @@ pub(crate) fn resolve_active_cli_http_proxy(app: &tauri::AppHandle) -> Option<St
 pub(crate) mod subscription;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unit_of_work;
 pub(crate) mod usage;
 #[cfg(test)]
 mod usage_tests;
@@ -591,6 +593,8 @@ pub async fn identities_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let _write_guard = write_guard;
         let reporter = Reporter::channel(Some(on_progress));
+        let mut deleted_orphan_qi: Option<String> = None;
+        let mut app_dir_opt: Option<std::path::PathBuf> = None;
         let action = || {
             let app_dir = worker
                 .path()
@@ -603,19 +607,21 @@ pub async fn identities_delete(
                 crate::cleaner::wait_claude_workspace_handles_released(&root, 600);
             }
             let mut store = store::Store::open(&vault_path, &root)?;
-            store.delete(&id, &policy, &reporter)?;
-            if id != "current" {
-                subscription::remove_record_entry(&vault_path, &id);
-                banned::remove_record_entry(&vault_path, &id);
-            }
+            deleted_orphan_qi = store.delete_with_cascade(&id, &policy, &reporter)?;
+            app_dir_opt = Some(app_dir);
             Ok(())
         };
         let result = if id == "current" {
             crate::browser::identity_action(&worker, &reporter, action)
         } else {
             crate::browser::delete_saved(&worker, &id, delete_browser.unwrap_or(false), action)
+        };
+        if result.is_ok() {
+            if let (Some(app_dir), Some(qi)) = (app_dir_opt.as_deref(), deleted_orphan_qi.as_deref()) {
+                wakeup::sync_banned_identity(&worker, app_dir, Some(qi), true);
+            }
         }
-        .and_then(|_| state(&worker));
+        let result = result.and_then(|_| state(&worker));
         if let Err(e) = &result {
             reporter.fail(e);
         }
@@ -729,9 +735,7 @@ pub async fn identities_set_banned(
             .unwrap_or(0);
         let quota_identity = {
             let _orch_lock = orchestrator::acquire_orchestrate_lock(&app_dir)?;
-            banned::set_banned_locked(
-                &app_dir,
-                &vault_path,
+            unit_of_work::VaultUnitOfWork::new(Some(&app_dir), &vault_path).cascade_set_banned(
                 root_opt.as_deref(),
                 &id,
                 banned,

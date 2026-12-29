@@ -1,10 +1,13 @@
-// [INPUT]: An explicit batch query or subscription sync, frozen account fingerprint and an isolated managed browser profile.
-// [OUTPUT]: One bounded, extension-origin, account-bound live usage/subscription snapshot or specific bridge failure on an independent ephemeral loopback listener (250ms first-byte timeout & invalid/concurrent budget isolation against local 32-request DoS; narrow zero-write `POST /{token}/bridge-diagnostic` fast-fail for stale extension protocol mismatch; immediate `quotaOnline.invalidResponse` convergence on valid-ORIGIN `/quota-sync` JSON deserialization errors); acquires per-slot `SlotGate` and performs controlled reopen into `QuotaSync` when the running profile lacks the current extension revision; `cfg(test)` exposes the receiver for synthetic native-chain tests; no cookies or browser data are read.
+// [INPUT]: An explicit batch query or subscription sync, frozen account fingerprint, unified `loopback_http` protocol helpers, and an isolated managed browser profile.
+// [OUTPUT]: One bounded, extension-origin, account-bound live usage/subscription snapshot or specific bridge failure on an independent ephemeral loopback listener (reusing `loopback_http` strict RFC 9112 parsing & security-header responses, 250ms first-byte timeout & invalid/concurrent budget isolation against local 32-request DoS; narrow zero-write `POST /{token}/bridge-diagnostic` fast-fail for stale extension protocol mismatch; immediate `quotaOnline.invalidResponse` convergence on valid-ORIGIN `/quota-sync` JSON deserialization errors); acquires per-slot `SlotGate` with binding revalidation, preserves active non-bridge user browsing/OAuth windows (`BrowseClaudeAi`/`Verification`/`OAuth`/untracked) non-destructively instead of force-closing them during batch fallback, and performs controlled reopen only for stale/drifted existing `QuotaSync` windows; `cfg(test)` exposes the receiver for synthetic native-chain tests; no cookies or browser data are read.
 // [POS]: Independent per-request loopback bridge for unified quota reads and web subscription sync; never changes selected identity, global Browser.session, seed, profile or credentials.
 // [PROTOCOL]: Only manual batches may use this bridge; update browser/CLAUDE.md with changes.
+use super::loopback_http::{
+    self, is_json_content_type, HttpRequest as Request, ReadRequestOptions, Response,
+    MAX_BODY_BYTES as MAX_BODY,
+};
 use serde_json::Value;
 use std::{
-    io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::{Command, Stdio},
     sync::{
@@ -15,11 +18,12 @@ use std::{
 };
 use tauri::Manager;
 
-const ORIGIN: &str = "chrome-extension://ejcmmmehjkifepdoejgbaleeogcfagjg";
-const MAX_BODY: usize = 16_384;
-const WAIT: Duration = Duration::from_secs(20);
-const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(250);
-const HEADER_BODY_TIMEOUT: Duration = Duration::from_millis(1500);
+const ORIGIN: &str = crate::generated_specs::MV3_EXTENSION_ORIGIN;
+const WAIT: Duration = Duration::from_secs(crate::generated_specs::MV3_EXISTING_WAIT_SEC);
+const FIRST_BYTE_TIMEOUT: Duration =
+    Duration::from_millis(crate::generated_specs::MV3_FIRST_BYTE_TIMEOUT_MS);
+const HEADER_BODY_TIMEOUT: Duration =
+    Duration::from_millis(crate::generated_specs::MV3_HEADER_BODY_TIMEOUT_MS);
 const MAX_ACTIVE_CONNS: usize = 8;
 const MAX_VALID_REQUESTS: usize = 32;
 const MAX_INVALID_CONNS: usize = 256;
@@ -31,178 +35,24 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    origin: Option<String>,
-    content_type: Option<String>,
-    requested_method: Option<String>,
-    requested_headers: Option<String>,
-    body: Vec<u8>,
-}
-
 fn read_request(
     stream: &mut TcpStream,
     port: u16,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Request> {
-    let mut header = Vec::new();
-    let mut byte = [0u8; 1];
-    let first_byte_deadline = deadline.min(Instant::now() + FIRST_BYTE_TIMEOUT);
-    loop {
-        if cancelled() {
-            return None;
-        }
-        let wait = first_byte_deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?
-            .min(Duration::from_millis(50));
-        stream.set_read_timeout(Some(wait)).ok()?;
-        match stream.read(&mut byte) {
-            Ok(0) => return None,
-            Ok(_) => {
-                header.push(byte[0]);
-                break;
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue
-            }
-            Err(_) => return None,
-        }
-    }
-
-    let request_deadline = deadline.min(Instant::now() + HEADER_BODY_TIMEOUT);
-    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
-        if cancelled() {
-            return None;
-        }
-        let wait = request_deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?
-            .min(Duration::from_millis(250));
-        stream.set_read_timeout(Some(wait)).ok()?;
-        match stream.read(&mut byte) {
-            Ok(0) => return None,
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue
-            }
-            Err(_) => return None,
-        }
-        header.push(byte[0]);
-    }
-    if !header.ends_with(b"\r\n\r\n") {
-        return None;
-    }
-    let text = std::str::from_utf8(&header).ok()?;
-    let mut lines = text.lines();
-    let first: Vec<_> = lines.next()?.split_whitespace().collect();
-    if first.len() != 3 || first[2] != "HTTP/1.1" {
-        return None;
-    }
-    let mut host_count = 0;
-    let mut host_valid = false;
-    let mut length = None;
-    let mut request = Request {
-        method: first[0].into(),
-        path: first[1].into(),
-        origin: None,
-        content_type: None,
-        requested_method: None,
-        requested_headers: None,
-        body: vec![],
-    };
-    for line in lines.filter(|line| !line.is_empty()) {
-        let (name, value) = line.split_once(':')?;
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
-            return None;
-        }
-        let value = value.trim();
-        match name.to_ascii_lowercase().as_str() {
-            "host" => {
-                host_count += 1;
-                host_valid = value == format!("127.0.0.1:{port}");
-            }
-            "origin" => {
-                if request.origin.is_some() {
-                    return None;
-                }
-                request.origin = Some(value.into());
-            }
-            "content-length" => {
-                if length.is_some() {
-                    return None;
-                }
-                length = Some(value.parse::<usize>().ok()?);
-            }
-            "content-type" => {
-                if request.content_type.is_some() {
-                    return None;
-                }
-                request.content_type = Some(value.to_ascii_lowercase());
-            }
-            "access-control-request-method" => {
-                if request.requested_method.is_some() {
-                    return None;
-                }
-                request.requested_method = Some(value.into());
-            }
-            "access-control-request-headers" => {
-                if request.requested_headers.is_some() {
-                    return None;
-                }
-                request.requested_headers = Some(value.to_ascii_lowercase());
-            }
-            "transfer-encoding" => return None,
-            _ => {}
-        }
-    }
-    if host_count != 1 || !host_valid || length.is_some_and(|n| n > MAX_BODY) {
-        return None;
-    }
-    if request.method == "POST" && length.unwrap_or(0) == 0 {
-        return None;
-    }
-    let size = length.unwrap_or(0);
-    request.body.resize(size, 0);
-    let mut offset = 0;
-    while offset < size {
-        if cancelled() {
-            return None;
-        }
-        let wait = request_deadline
-            .checked_duration_since(Instant::now())?
-            .min(Duration::from_millis(250));
-        stream.set_read_timeout(Some(wait)).ok()?;
-        let count = match stream.read(&mut request.body[offset..]) {
-            Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue
-            }
-            Err(_) => return None,
-        };
-        if count == 0 {
-            return None;
-        }
-        offset += count;
-    }
-    Some(request)
+    loopback_http::read_request(
+        stream,
+        &ReadRequestOptions {
+            port,
+            deadline,
+            first_byte_timeout: Some(FIRST_BYTE_TIMEOUT),
+            header_body_timeout: Some(HEADER_BODY_TIMEOUT),
+            max_body: MAX_BODY,
+            require_post_body: true,
+            cancelled,
+        },
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -213,32 +63,53 @@ struct BridgeDiagnostic {
 }
 
 fn reply(stream: &mut TcpStream, code: &str, body: &[u8], html: bool, cors: bool) {
-    let kind = if html {
-        "text/html; charset=utf-8"
-    } else {
-        "application/json"
-    };
-    let csp = if html {
-        "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
-    } else {
-        "default-src 'none'; frame-ancestors 'none'"
-    };
-    let extra = if cors {
-        format!("Access-Control-Allow-Origin: {ORIGIN}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n")
-    } else {
-        String::new()
-    };
-    let head = format!("HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {csp}\r\n{extra}\r\n", body.len());
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
+    let cors_headers = format!(
+        "Access-Control-Allow-Origin: {ORIGIN}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
+    );
+    loopback_http::write_response(
+        stream,
+        &Response {
+            status: code,
+            content_type: if html {
+                "text/html; charset=utf-8"
+            } else {
+                "application/json"
+            },
+            csp: if html {
+                "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
+            } else {
+                "default-src 'none'; frame-ancestors 'none'"
+            },
+            extra_headers: if cors { &cors_headers } else { "" },
+            body,
+            write_timeout: Duration::from_secs(1),
+        },
+    );
 }
 
-fn is_json_content_type(ct: Option<&str>) -> bool {
-    ct.is_some_and(|raw| {
-        let media_type = raw.split(';').next().unwrap_or("").trim();
-        media_type == "application/json"
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingWindowAction {
+    HotForward,
+    ControlledReopen,
+    PreserveActiveNonBridgeWindow,
+}
+
+/// Non-destructive policy for batch fallback against an already-running browser profile:
+/// - Active non-bridge user windows (`BrowseClaudeAi`, `Verification`, `OAuth`, or untracked
+///   shortcut launches with no snapshot) MUST NOT be force-closed during a batch quota check.
+/// - Matching `QuotaSync` windows reuse the live window via hot tab forwarding.
+/// - Drifted `QuotaSync` windows (stale MV3 extension revision or config change) undergo
+///   controlled reopen.
+fn decide_existing_window_action(
+    prev: Option<&super::LaunchRuntimeSnapshot>,
+    desired: &super::LaunchRuntimeSnapshot,
+) -> ExistingWindowAction {
+    match prev {
+        Some(p) if !p.enable_quota_bridge => ExistingWindowAction::PreserveActiveNonBridgeWindow,
+        None => ExistingWindowAction::PreserveActiveNonBridgeWindow,
+        Some(p) if !desired.drifted_from(p) => ExistingWindowAction::HotForward,
+        Some(_) => ExistingWindowAction::ControlledReopen,
+    }
 }
 
 fn receive_with<T>(
@@ -533,6 +404,14 @@ pub(crate) fn query_existing_profile(
         let slot_gate = browser.slot_gate(&slot);
         let _slot_guard = slot_gate.lock();
 
+        // Re-verify account -> slot binding after acquiring SlotGate to close TOCTOU window.
+        let current_slot = super::workspaces::database(&root)?
+            .browser_for(&id)?
+            .ok_or("quotaOnline.unavailable")?;
+        if current_slot != slot {
+            return Err("quotaOnline.unavailable".into());
+        }
+
         let scope = super::workspaces::slot_path(&root, &slot)?;
         let profile = scope.join("profile");
         super::profile::check_path(&root, &profile)?;
@@ -551,9 +430,24 @@ pub(crate) fn query_existing_profile(
         let desired =
             super::LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
         let prev = browser.read_launched_config(&scope, &slot);
-        let needs_reopen = prev.as_ref().is_none_or(|p| desired.drifted_from(p));
-        super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
-        super::config::preflight_browser_launch_policy(&config, &machine, needs_reopen)?;
+        let needs_reopen = match decide_existing_window_action(prev.as_ref(), &desired) {
+            ExistingWindowAction::PreserveActiveNonBridgeWindow => {
+                eprintln!(
+                    "[claude-local][quota-existing] preserving active non-bridge window on slot={slot}; skipping destructive batch reopen"
+                );
+                return Err("quotaOnline.unavailable".into());
+            }
+            ExistingWindowAction::HotForward => false,
+            ExistingWindowAction::ControlledReopen => true,
+        };
+        super::launcher::BrowserLauncher::preflight(
+            app,
+            Some(&slot),
+            &config,
+            &machine,
+            needs_reopen,
+            options,
+        )?;
 
         let engine = super::engine(app)?;
         let binary = super::binary(&engine);
@@ -592,11 +486,8 @@ pub(crate) fn query_existing_profile(
         }
         let mut child = command.spawn().map_err(|_| "quotaOnline.unavailable")?;
         if needs_reopen {
-            if let Err(err) = super::launch::wait_scope_launch_ready(&profile, &mut child) {
-                super::launch::cleanup_unverified_pending(&browser, &scope, &slot, child, true);
-                return Err(err);
-            }
-            browser.record_launched_config(&scope, &slot, &desired);
+            let guard = super::launcher::PendingLaunchGuard::new(&browser, &scope, &slot, child);
+            child = guard.wait_ready_and_commit(&profile, &desired, true)?;
         }
         super::kill_switch::on_managed_browser_spawned(app, &slot, true);
         std::thread::spawn(move || {
@@ -609,6 +500,7 @@ pub(crate) fn query_existing_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     #[test]
     fn bounded_loopback_parser_rejects_wrong_host_origin_duplicates_and_transfer_encoding() {
         fn parse(raw: &str) -> Option<Request> {
@@ -894,5 +786,73 @@ mod tests {
         assert!(is_json_content_type(Some("application/json; charset=utf-8")));
         assert!(!is_json_content_type(Some("application/jsonx")));
         assert!(!is_json_content_type(Some("text/plain")));
+    }
+
+    #[test]
+    fn batch_query_preserves_active_non_bridge_windows_and_only_reopens_drifted_quota_sync() {
+        let cfg = super::super::config::Config {
+            proxy: "socks5h://127.0.0.1:7899".into(),
+            seed: 24681357,
+            ..Default::default()
+        };
+        let m = super::super::config::Machine {
+            platform: "Win32".into(),
+            version: "10.0.22631".into(),
+            cores: 8,
+            timezone: "America/New_York".into(),
+            languages: vec!["en-US".into()],
+            locale: "en_US".into(),
+            locale_country: "US".into(),
+            location_enabled: Some(false),
+            timezones: vec!["America/New_York".into()],
+            system_proxy: String::new(),
+        };
+        let desired = super::super::LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            super::super::config::LaunchOptions::for_purpose(
+                super::super::config::LaunchPurpose::QuotaSync,
+            ),
+        );
+        let browse = super::super::LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            super::super::config::LaunchOptions::for_purpose(
+                super::super::config::LaunchPurpose::BrowseClaudeAi,
+            ),
+        );
+        let oauth = super::super::LaunchRuntimeSnapshot::from_config_with_options(
+            &cfg,
+            &m,
+            super::super::config::LaunchOptions::for_purpose(
+                super::super::config::LaunchPurpose::OAuth,
+            ),
+        );
+        let mut stale_qsync = desired.clone();
+        stale_qsync.quota_bridge_revision = "0000000000000000".into();
+
+        assert_eq!(
+            decide_existing_window_action(Some(&browse), &desired),
+            ExistingWindowAction::PreserveActiveNonBridgeWindow,
+            "active BrowseClaudeAi window must not be killed during batch quota refresh"
+        );
+        assert_eq!(
+            decide_existing_window_action(Some(&oauth), &desired),
+            ExistingWindowAction::PreserveActiveNonBridgeWindow,
+            "active OAuth window must not be killed during batch quota refresh"
+        );
+        assert_eq!(
+            decide_existing_window_action(None, &desired),
+            ExistingWindowAction::PreserveActiveNonBridgeWindow,
+            "untracked shortcut window must not be killed during batch quota refresh"
+        );
+        assert_eq!(
+            decide_existing_window_action(Some(&desired), &desired),
+            ExistingWindowAction::HotForward
+        );
+        assert_eq!(
+            decide_existing_window_action(Some(&stale_qsync), &desired),
+            ExistingWindowAction::ControlledReopen
+        );
     }
 }

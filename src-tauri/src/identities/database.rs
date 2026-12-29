@@ -1,6 +1,6 @@
-// [INPUT]: rusqlite/内嵌 SQLite、私有保险库目录和脱敏身份元数据与本机加盐的账号索引。
-// [OUTPUT]: 默认联动/显式关闭保留、首身份预留编号与 32-hex 初始 `browser.active`（禁止新建回退 `'legacy'`）、保留策略、当前身份、`pending_device_id` 事务管理、进程内 `DB_PROTECTED` ACL 缓存、SQLite v3 浏览器绑定与只读投影（`read_browser_slot_owners_readonly` / `read_risk_audit_vault_readonly`）、切换前目录快照与无残留回滚撤销（abort_pending / finish_transient_recovery）及身份移除事务；已初始化 v3 库的无写锁快速打开与首开/迁移的进程内串行化。
-// [POS]: 保险库的索引事务；短期 Mutex 保护打开边界，v3 已就绪时跳过写事务与重复 DDL，未初始化或旧版本时以 IMMEDIATE 事务保护跨连接版本迁移与默认状态，凭据和会话正文仅进入加密归档。
+// [INPUT]: rusqlite/内嵌 SQLite、私有保险库目录、LockRank 编排车道守卫与脱敏身份元数据及本机加盐的账号索引。
+// [OUTPUT]: 统一 `ImmediateWriteTx<'a>`（`Database::write_tx`，绑定 `LockLayer::ImmediateDbTx` 与 `!Send`，禁止生产代码裸调 `.transaction()`）、默认联动/显式关闭保留、首身份预留编号与 32-hex 初始 `browser.active`（禁止新建回退 `'legacy'`）、保留策略、当前身份、`pending_device_id` 事务管理、进程内 `DB_PROTECTED` ACL 缓存、SQLite v3 浏览器绑定与只读投影（`read_browser_slot_owners_readonly` / `read_risk_audit_vault_readonly`）、切换前目录快照与无残留回滚撤销（abort_pending / finish_transient_recovery）及身份移除事务；已初始化 v3 库的无写锁快速打开与首开/迁移的进程内串行化。
+// [POS]: 保险库的索引事务；短期 Mutex 保护打开边界，v3 已就绪时跳过写事务与重复 DDL，未初始化或旧版本及全部写事务统一经 `ImmediateWriteTx` 以 IMMEDIATE 事务提交，凭据和会话正文仅进入加密归档。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,43 @@ pub struct Record {
 }
 pub struct Database {
     pub(super) connection: Connection,
+}
+
+/// Exclusive SQLite `BEGIN IMMEDIATE` write transaction bound to `LockLayer::ImmediateDbTx`
+/// (L2O) and `!Send`, preventing deferred write upgrades or cross-`.await` lock holding.
+pub(crate) struct ImmediateWriteTx<'a> {
+    // Declared first so SQLite commits/rolls back before `_rank` pops from LOCK_STACK.
+    tx: rusqlite::Transaction<'a>,
+    _rank: crate::lock_rank::LockRankGuard,
+}
+
+impl<'a> ImmediateWriteTx<'a> {
+    fn begin(connection: &'a mut Connection) -> Result<Self, String> {
+        let rank = crate::lock_rank::acquire(crate::lock_rank::LockLayer::ImmediateDbTx);
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        Ok(Self { tx, _rank: rank })
+    }
+
+    pub(crate) fn commit(self) -> Result<(), String> {
+        let Self { tx, _rank } = self;
+        tx.commit().map_err(error)
+    }
+}
+
+impl<'a> std::ops::Deref for ImmediateWriteTx<'a> {
+    type Target = rusqlite::Transaction<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl<'a> std::ops::DerefMut for ImmediateWriteTx<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
 }
 pub(super) struct PreSwitchSnapshot {
     pub(super) prior_record: Option<Record>,
@@ -140,9 +177,7 @@ impl Database {
             .map_err(error)?;
         // Acquire the write reservation before reading user_version so concurrent first-open
         // and migration callers cannot both make decisions from the same stale schema version.
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = ImmediateWriteTx::begin(&mut connection)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY, name TEXT NOT NULL, archive TEXT NOT NULL, saved_at INTEGER NOT NULL, bytes INTEGER NOT NULL, policy TEXT NOT NULL,empty INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS identity_summaries(id TEXT PRIMARY KEY,summary TEXT NOT NULL);
@@ -173,8 +208,11 @@ impl Database {
             [super::new_id()?],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)?;
+        tx.commit()?;
         Ok(Self { connection })
+    }
+    pub(crate) fn write_tx(&mut self) -> Result<ImmediateWriteTx<'_>, String> {
+        ImmediateWriteTx::begin(&mut self.connection)
     }
     pub fn summaries(
         &self,
@@ -278,10 +316,7 @@ impl Database {
         Ok(())
     }
     pub fn compact(&mut self) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         let recovery: Option<String> = tx
             .query_row("SELECT value FROM state WHERE key='recovery'", [], |r| {
                 r.get(0)
@@ -328,7 +363,7 @@ impl Database {
             [],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
         self.connection
@@ -417,10 +452,7 @@ impl Database {
         let saved_at = i64::try_from(record.saved_at).map_err(|_| "身份元数据无效。")?;
         let bytes = i64::try_from(record.bytes).map_err(|_| "身份元数据无效。")?;
         let warming_active = self.current_browser_is_warming().unwrap_or(false);
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         let existed: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM identities WHERE id=?1)",
@@ -461,7 +493,7 @@ impl Database {
             .map_err(error)?;
         }
         super::browser_link::pending(&tx, record, target, warming_active)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(super) fn abort_pending(
         &mut self,
@@ -469,10 +501,7 @@ impl Database {
         record_id: &str,
         target: &str,
     ) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if let Some(prev) = &snap.prior_record {
             let saved_at = i64::try_from(prev.saved_at).map_err(|_| "身份元数据无效。")?;
             let bytes = i64::try_from(prev.bytes).map_err(|_| "身份元数据无效。")?;
@@ -546,17 +575,14 @@ impl Database {
         if snap.prior_browser_promotion.is_some() {
             super::browser_link::abort_promotion(&tx)?;
         }
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub(super) fn finish_transient_recovery(
         &mut self,
         transient_id: &str,
         restored_empty: bool,
     ) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         let previous_slot: Option<String> = tx
             .query_row(
                 "SELECT value FROM state WHERE key='browser.previous'",
@@ -611,7 +637,7 @@ impl Database {
             [next_active],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub fn complete(&mut self, active: &str) -> Result<(), String> {
         self.complete_with_pending(active, None)
@@ -630,10 +656,7 @@ impl Database {
         extra_state: &[(&str, Option<&str>)],
     ) -> Result<(), String> {
         let warming_active = self.current_browser_is_warming().unwrap_or(false);
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         super::browser_link::complete(&tx, active, warming_active)?;
         let pending_target: Option<String> = tx
             .query_row("SELECT value FROM state WHERE key='target'", [], |row| {
@@ -687,13 +710,10 @@ impl Database {
                 }
             }
         }
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub fn forget(&mut self, id: &str) -> Result<(), String> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        let tx = self.write_tx()?;
         if tx
             .execute("DELETE FROM identities WHERE id=?1", [id])
             .map_err(error)?
@@ -710,7 +730,7 @@ impl Database {
             [id],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)
+        tx.commit()
     }
     pub fn rename(&self, id: &str, name: &str) -> Result<(), String> {
         if self

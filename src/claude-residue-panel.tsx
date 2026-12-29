@@ -7,11 +7,11 @@
 import {useEffect,useState} from 'react';
 import {Button,Checkbox,Disclosure} from 'cromma-ui';
 import {Refresh} from 'cromma-ui/pika';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from './ipc/client';
 import {AppDialog} from './dialog';
 import type {ActivityController} from './cleaner-activity';
 import {deselectItems,effectiveItems,formatBytes,presetIds,riskLabels,type CleanResult,type Scan} from './cleaner-model';
-import {useI18n} from './i18n';
+import {useI18n, tNativeError} from './i18n';
 import {buildClaudeCliAntiLeakSettingsJson,isCliMcpBoundarySafe,isCliSecurityShieldOk} from './risk-model';
 
 export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:{activity:ActivityController;blocked:boolean;revision:number;onBusy:(busy:boolean)=>void;onChanged:()=>Promise<void>}){
@@ -35,7 +35,7 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
  async function copyCliAntiLeakJson(){
   const text=buildClaudeCliAntiLeakSettingsJson().configText;
   try{
-   try{await invoke('copy_result',{text});}
+   try{await invokeCommand('copy_result',{text});}
    catch{await navigator.clipboard.writeText(text);}
    setCopiedCliCfg(true);
    window.setTimeout(()=>setCopiedCliCfg(false),2000);
@@ -46,7 +46,7 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
   if(locked)return;
   setAction('scan');setError('');setScan(null);setIds([]);
   try{
-   const next=await invoke<Scan>('claude_residue_scan',{onProgress:activity.start('scan','检查残留')});
+   const next=await invokeCommand<'claude_residue_scan',Scan>('claude_residue_scan',{onProgress:activity.start('scan','检查残留')});
    setScan(next);setIds(next.items.filter(item=>item.risk==='safe'&&item.exact).map(item=>item.id));
    activity.finish(true,next.message);
   }catch(e){setError(String(e));activity.finish(false,String(e));}finally{setAction(null);}
@@ -58,13 +58,13 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
   const onProgress=activity.start('clean','清理所选文件');
   let failure='',cleaned=0;
   try{
-   await invoke('identities_stop',{onProgress:activity.channel()});
-   const result=await invoke<CleanResult>('claude_residue_clean',{ids:chosen,onProgress});
+   await invokeCommand('identities_stop',{onProgress:activity.channel()});
+   const result=await invokeCommand<'claude_residue_clean',CleanResult>('claude_residue_clean',{ids:chosen,onProgress});
    cleaned=result.cleaned;
    if(!result.completed||result.errors.length)failure=result.errors.join('\n')||'清理未完成，请检查剩余文件。';
   }catch(e){failure=String(e);}
   // ----- 无论成功或部分删除都重扫；新结果不沿用旧选择，也不自动再次执行 -----
-  try{setScan(await invoke<Scan>('claude_residue_scan',{onProgress:activity.channel('verify')}));}
+  try{setScan(await invokeCommand<'claude_residue_scan',Scan>('claude_residue_scan',{onProgress:activity.channel('verify')}));}
   catch(e){failure=[failure,String(e)].filter(Boolean).join('\n');}
   try{await onChanged();}catch(e){failure=[failure,String(e)].filter(Boolean).join('\n');}
   setError(failure);activity.finish(!failure,failure||`已清理 ${cleaned} 项。`);setAction(null);
@@ -82,9 +82,9 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
    </div>
    <Button variant="secondary" size="small" disabled={locked} loading={action==='scan'} leftIcon={<Refresh aria-hidden size={15}/>} onClick={()=>void check()}>{t(scan?'重新检查':'检查残留')}</Button>
   </div>
-  {error&&<p role="alert" className="cleanup-feedback error">{t(error)}</p>}
+  {error&&<p role="alert" className="cleanup-feedback error">{tNativeError(error)}</p>}
   {scan&&<>
-   {envOverrideWarnings.length>0&&<div className="claude-residue-env-alert" role="status"><span className="claude-residue-env-badge" aria-hidden="true">!</span><div><strong>{t('residue.envOverrideTitle')}</strong>{envOverrideWarnings.map((warning,i)=><p key={i}>{t(warning)}</p>)}</div></div>}
+   {envOverrideWarnings.length>0&&<div className="claude-residue-env-alert" role="status"><span className="claude-residue-env-badge" aria-hidden="true">!</span><div><strong>{t('residue.envOverrideTitle')}</strong>{envOverrideWarnings.map((warning,i)=><p key={i}>{tNativeError(warning)}</p>)}</div></div>}
    {cliSec&&<div className={`claude-residue-smart-bar ${cliShieldOk&&cliMcpOk?'safe':'warn'}`} data-bar-kind="cli-security" role="status">
     <i className="claude-residue-dot" aria-hidden="true"/>
     <span>
@@ -103,7 +103,7 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
      <Button variant="secondary" size="small" onClick={()=>void copyCliAntiLeakJson()}>{t(copiedCliCfg?'risk.feedback.copied':'risk.action.copyCliSettingsJson')}</Button>
     </div>
    </div>}
-   {scan.warnings.length>0&&<Disclosure className="claude-residue-warnings" triggerClassName="claude-residue-warnings-trigger" summary={t('{v0} 条扫描提示',{v0:scan.warnings.length})}><ul>{scan.warnings.map((warning,i)=><li key={i}>{t(warning)}</li>)}</ul></Disclosure>}
+   {scan.warnings.length>0&&<Disclosure className="claude-residue-warnings" triggerClassName="claude-residue-warnings-trigger" summary={t('{v0} 条扫描提示',{v0:scan.warnings.length})}><ul>{scan.warnings.map((warning,i)=><li key={i}>{tNativeError(warning)}</li>)}</ul></Disclosure>}
    {items.length===0?<div className="claude-residue-empty" role="status">{t(scan.warnings.length?'部分路径未能检查，请查看扫描提示。':'未发现白名单内的可清理文件。')}</div>:<>
     <div className={`claude-residue-smart-bar ${safeOnlySelected?'safe':hasHighRiskSelected?'warn':'idle'}`} data-bar-kind="presets">
      <i className="claude-residue-dot" aria-hidden="true"/>
@@ -121,8 +121,8 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
     </div>
     <div className="claude-residue-toolbar"><Checkbox label={t('全选可清理项')} checked={available.length>0&&available.every(item=>ids.includes(item.id))} indeterminate={ids.length>0&&!available.every(item=>ids.includes(item.id))} disabled={locked||available.length===0} onCheckedChange={checked=>setIds(checked?available.map(item=>item.id):[])}/><span>{t('已选 {v0} 项',{v0:selected.length})}</span></div>
     <ul className="claude-residue-list">{items.map(item=><li key={item.id} className={`claude-residue-row${!item.exact?' unavailable':''}`}>
-     <Checkbox aria-label={`${t(item.title)} · ${item.path}`} checked={ids.includes(item.id)} disabled={locked||!item.exact} onCheckedChange={checked=>setIds(old=>checked?[...old,item.id]:deselectItems(items,old,[item.id]))}/>
-     <div className="claude-residue-file"><div className="claude-residue-file-title"><strong>{t(item.title)}</strong><span className={`claude-residue-risk ${item.risk}`}>{t(item.exact?riskLabels[item.risk]||item.risk:'统计不完整')}</span></div><code>{item.path}</code>{item.keys.length>0&&<span className="claude-residue-fields">{t('仅移除字段')} <code>{item.keys.join(', ')}</code></span>}<span className="claude-residue-impact">{t(item.impact)}</span></div>
+     <Checkbox aria-label={`${tNativeError(item.title)} · ${item.path}`} checked={ids.includes(item.id)} disabled={locked||!item.exact} onCheckedChange={checked=>setIds(old=>checked?[...old,item.id]:deselectItems(items,old,[item.id]))}/>
+     <div className="claude-residue-file"><div className="claude-residue-file-title"><strong>{tNativeError(item.title)}</strong><span className={`claude-residue-risk ${item.risk}`}>{item.exact?tNativeError(riskLabels[item.risk]||item.risk):t('统计不完整')}</span></div><code>{item.path}</code>{item.keys.length>0&&<span className="claude-residue-fields">{t('仅移除字段')} <code>{item.keys.join(', ')}</code></span>}<span className="claude-residue-impact">{tNativeError(item.impact)}</span></div>
      <div className="claude-residue-size">{item.exact?<><strong>{formatBytes(item.bytes)}</strong><span>{t('{v0} 个文件',{v0:item.files})}</span></>:<span>—</span>}</div>
     </li>)}</ul>
     <div className="claude-residue-footer"><Button variant="secondary" size="small" disabled={locked||!selected.length} onClick={()=>{setAccepted(false);setReview(true);}}>{t('清理所选')}</Button></div>
@@ -131,7 +131,7 @@ export function ClaudeResiduePanel({activity,blocked,revision,onBusy,onChanged}:
   <AppDialog alert className="identity-delete-alert" open={review} onOpenChange={open=>{if(!action)setReview(open);}} title={t('清理所选文件')} description={t('将结束 Claude 进程，直接删除所选文件或列出的配置字段，不创建备份。')} footer={<><Button variant="secondary" data-dialog-cancel onClick={()=>setReview(false)}>{t('取消')}</Button><Button variant="secondary" className="identity-delete-button" disabled={!accepted||!!action||!selected.length} onClick={()=>void clean()}>{t('确认清理')}</Button></>}>
    <div className="identity-confirm"><div className="identity-delete-warning"><span aria-hidden="true">!</span><strong>{t('警告：此操作不可撤销，不会创建新备份。')}</strong></div>
     <div className="identity-confirm-keep"><span>{t('删除范围')}</span><strong>{t('{v0} 项 · {v1}',{v0:selected.length,v1:formatBytes(bytes(selected))})}</strong></div>
-    <ul className="claude-residue-review">{selected.map(item=><li key={item.id}><strong>{t(item.title)}</strong><code>{item.path}</code>{item.keys.length>0&&<span>{t('仅移除字段')} <code>{item.keys.join(', ')}</code></span>}</li>)}</ul>
+    <ul className="claude-residue-review">{selected.map(item=><li key={item.id}><strong>{tNativeError(item.title)}</strong><code>{item.path}</code>{item.keys.length>0&&<span>{t('仅移除字段')} <code>{item.keys.join(', ')}</code></span>}</li>)}</ul>
     {selected.some(item=>item.risk==='login')&&<p>{t('所选登录数据会被移除，需要重新登录。')}</p>}
     {selected.some(item=>item.risk==='history'||item.risk==='backup')&&<p>{t('所选历史或备份将永久删除。')}</p>}
     <Checkbox label={t('我知道此操作无法撤销')} checked={accepted} onCheckedChange={setAccepted}/>

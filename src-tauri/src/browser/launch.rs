@@ -263,19 +263,23 @@ pub(super) fn spawn_with_urls_locked(
     config.validate(&machine)?;
     let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification);
     let desired = LaunchRuntimeSnapshot::from_config_with_options(&config, &machine, options);
-    super::kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
-    if running
+    let drifted = running
         && super::quota_connection::launch_config_drifted(
             state.read_launched_config(&settings, &slot).as_ref(),
             &desired,
-        )
-    {
-        config::preflight_browser_launch_policy(&config, &machine, true)?;
+        );
+    super::launcher::BrowserLauncher::preflight(
+        app,
+        Some(&slot),
+        &config,
+        &machine,
+        !running || drifted,
+        options,
+    )?;
+    if drifted {
         profile::quit(&profile)?;
         state.clear_launched_config(&settings, &slot);
         running = false;
-    } else {
-        config::preflight_browser_launch_policy(&config, &machine, !running)?;
     }
     let engine = prepare_engine(app)?;
     register(&engine)?;
@@ -432,6 +436,7 @@ mod tests {
             config: Config::default(),
             received_at: None,
             report: None,
+            shutdown: None,
         });
         let mut child1 = spawn_exiting_helper();
         let _ = child1.wait();
@@ -453,6 +458,7 @@ mod tests {
             config: Config::default(),
             received_at: None,
             report: None,
+            shutdown: None,
         });
         let child2 = spawn_exiting_helper();
         cleanup_unverified_pending(&state, &scope, "slot_a", child2, true);

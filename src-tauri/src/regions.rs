@@ -306,9 +306,8 @@ pub fn matching_country(country: &str, timezone: &str) -> Option<&'static Region
         .find(|r| r.country == country && r.timezone == timezone)
 }
 
-pub const UNSUPPORTED_EXIT_COUNTRIES: &[&str] = &[
-    "CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU",
-];
+pub const UNSUPPORTED_EXIT_COUNTRIES: &[&str] =
+    crate::generated_specs::UNSUPPORTED_EXIT_COUNTRIES;
 
 pub fn is_unsupported_exit_country(country: &str) -> bool {
     let code = country.trim();

@@ -4,39 +4,28 @@
  * [POS]: 身份管理 GUI 壳层；额度工作由原生任务所有，页面挂载只恢复运行中的在线批次，导航不取消工作，身份破坏性操作在批次期间锁定；后台 revision 触发的读取在原生快照内容未变时保留现有状态对象，避免整页重渲染。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {Button, Checkbox, Disclosure, useReducedMotionConfig} from 'cromma-ui';
 import {DropdownMenu} from 'radix-ui';
-import {listen} from '@tauri-apps/api/event';
+import {invokeCommand, listenEvent} from './ipc/client';
 import {
   addOneCalendarMonthYmd,
-  aggregateBatchProgress,
   buildBatchTargets,
   buildStaleOrUnknownBatchTargets,
   configureNativeWakeup,
   epochSecToCalendarYmd,
-  formatBatchProgress,
-  formatMinuteOfDay,
   formatOnlineQuotaStatus,
   formatSubscriptionExpiryBadge,
   ForegroundQuotaScheduler,
-  generateBatchRequestId,
   isConfirmedNewWakeup5h,
   isExpectedCurrentTarget,
   isExpectedSavedTarget,
-  isMatchingBatchTarget,
-  isTerminalBatchState,
   isValidCalendarYmd,
   readNativeWakeupSnapshot,
   resumeNativeWakeup,
   subscribeNativeWakeup,
-  summarizeBatchResult,
   type AutoWakeupConfig,
-  type BatchProgressSummary,
-  type BatchQuotaResult,
   type OnlineQuotaResult,
-  type OnlineQuotaStatus,
-  type QuotaBatchProgress,
   type QuotaBatchTarget,
 } from './identity-online-quota';
 import type {IdentitySubscriptionMetadata} from './identity-model';
@@ -51,9 +40,9 @@ import type {WarmingCard, WarmingFields, WarmingOpenMode} from './warming-model'
 import type {BrowserState} from './browser-model';
 import {useBrowserRuntime} from './use-browser-runtime';
 import {verifyWakeupAnchorAdvancement, type WakeupAnchorVerificationResult} from './wakeup-presentation';
-import {CheckTickCircle, Refresh, ShieldCheck} from 'cromma-ui/pika';
-import {invoke} from '@tauri-apps/api/core';
-import {useI18n} from './i18n';
+import {ShieldCheck} from 'cromma-ui/pika';
+import {useI18n, tNativeError, translate} from './i18n';
+import {useMonitorWindowState} from './shared/hooks/useMonitorWindowState';
 import {IdentityOperationProgress, useCleanupActivity} from './cleaner-activity';
 import {formatBytes} from './cleaner-model';
 import {ClaudeCliPanel} from './claude-cli-panel';
@@ -74,11 +63,8 @@ import {usePageRefresh, type IdentityReviewRequest} from './app-events';
 import {connectionHistory, isValidQuotaTargetSubset} from './identity-connections';
 import {toBrowserSocks5ProxyFromCli, toCliHttpProxy} from './risk-model';
 import {
-  MONITOR_BUS_CHANNEL,
   postMonitorBusMessage,
   writeMonitorRelayStandbyHint,
-  type MonitorBusMessage,
-  type MonitorWindowState,
 } from './floating-monitor-model';
 import {
   canSyncNativeSmartRelay,
@@ -89,15 +75,11 @@ import {
   flushNativeSmartRelaySync,
   formatCompactProxyEndpoint,
   formatRelayCliModelEffortArgs,
-  getRelayLaunchDirs,
   getSmartRelayConfig,
   isAccountInCooldown,
   isSlotBrowserProxyAligned,
   noteRelayAccountRateLimited,
-  noteRelayAccountsRateLimited,
   noteRelayAccountSwitch,
-  recordRelayLaunchDir,
-  removeRelayLaunchDir,
   resolveEffectiveSlotCliProxy,
   shouldPreserveOutgoingOnManualSwitch,
   summarizeRelayPool,
@@ -112,7 +94,6 @@ import {
   canQueryLiveSessions,
   computeExpiryUrgency,
   copyTextWithClipboardFallback,
-  formatBannedDateShort,
   IdentityCard,
   IdentityName,
   IdentityQuota,
@@ -127,6 +108,10 @@ import {
   type QuotaFeedbackEntry,
   type Target,
 } from './identities/IdentityCardPrimitives';
+import {BannedArchiveSection} from './identities/BannedArchiveSection';
+import {IdentityHeaderBar} from './identities/IdentityHeaderBar';
+import {useQuotaBatch} from './identities/useQuotaBatch';
+import {useRelayTerminal} from './identities/useRelayTerminal';
 import {WakeupModal} from './identities/WakeupModal';
 import {SmartRelayModal} from './identities/SmartRelayModal';
 import {QuotaDetailsModal, type QuotaDetailsTarget} from './identities/QuotaDetailsModal';
@@ -194,8 +179,6 @@ export function IdentityPanel({
   const [relayPanelOpen, setRelayPanelOpen] = useState(false);
   const relayPanelOpenRef = useRef(relayPanelOpen);
   relayPanelOpenRef.current = relayPanelOpen;
-  const [launchRelayBusy, setLaunchRelayBusy] = useState(false);
-  const [launchCwdDraft, setLaunchCwdDraft] = useState('');
   const [syncCliBrowserOnSwitch, setSyncCliBrowserOnSwitch] = useState(true);
   const smartRelay = useSmartRelayConfig();
   const cliDefaultProxy = useCliDefaultProxy();
@@ -206,7 +189,6 @@ export function IdentityPanel({
   const [autoWakeSaving, setAutoWakeSaving] = useState(false);
   const autoWakeSavingRef = useRef(false);
   const pendingAutoWakePatchRef = useRef<Partial<AutoWakeupConfig> | null>(null);
-  const adoptedTerminalBatchIdRef = useRef<string | null>(null);
   const [wakingAccountId, setWakingAccountId] = useState<string | null>(null);
   const [wakeupAnchorMap, setWakeupAnchorMap] = useState<Record<string, WakeupAnchorVerificationResult>>(() => persistedWakeupAnchorMap);
   const wakingRef = useRef(false);
@@ -216,37 +198,8 @@ export function IdentityPanel({
   const syncingIdsRef = useRef<Record<string, boolean>>({});
   const hasActiveSync = Object.keys(syncingAccountIds).length > 0;
   const syncedTimerRef = useRef<number | null>(null);
-  const [batchBusy, setBatchBusy] = useState(false);
-  const batchBusyRef = useRef(false);
-  batchBusyRef.current = batchBusy;
-  const [batchCanceling, setBatchCanceling] = useState(false);
-  const [batchSummary, setBatchSummary] = useState<BatchProgressSummary>({
-    inProgress: false,
-    requestId: null,
-    total: 0,
-    completed: 0,
-    successCount: 0,
-    authRequiredCount: 0,
-    errorCount: 0,
-  });
-  const [cardStatusMap, setCardStatusMap] = useState<Record<string, {
-    status: OnlineQuotaStatus;
-    message: string;
-    isError: boolean;
-    observedAtMs?: number;
-    result: OnlineQuotaResult;
-    expectedIdentity: string;
-  }>>({});
-  const currentBatchRequestIdRef = useRef<string | null>(null);
-  const frozenBatchTargetsRef = useRef<QuotaBatchTarget[]>([]);
-  const batchCancelingRef = useRef(false);
-  const lastAdoptedBatchSigRef = useRef<string | null>(null);
   const lastSerializedRelayHintRef = useRef<string | undefined>(undefined);
   const lastHudTelemetrySigRef = useRef<string | undefined>(undefined);
-  const prevTargetSetKeyRef = useRef<string | null>(null);
-  const batchResultsMapRef = useRef<Record<string, OnlineQuotaResult>>({});
-  const batchSummaryRef = useRef(batchSummary);
-  batchSummaryRef.current = batchSummary;
   const readSeqRef = useRef(0);
   const hasResolvedInitialReadRef = useRef(false);
   const reviewRef = useRef<Target | null>(review);
@@ -261,24 +214,18 @@ export function IdentityPanel({
   const bannedSectionRef = useRef<HTMLElement>(null);
   const bannedRailRef = useRef<HTMLDivElement>(null);
   const reduceMotion = useReducedMotionConfig() ?? false;
-  const warmingBlocked = busy || hasActiveSync || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || batchBusy || loading || !state || !!returnCliBrowser;
   const locked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || warmingModalOpen || !!returnCliBrowser;
   const actionLocked = busy || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || warmingModalOpen || !!returnCliBrowser;
   const browserRuntime = useBrowserRuntime(state?.active_browser_slot || state?.warming_cards?.find(card => card.browser_active)?.slot, !!state && !busy);
-  lockedRef.current = locked;
-  busyRef.current = busy;
   const actionLockedRef = useRef(false);
   actionLockedRef.current = actionLocked;
   const mountedRef = useRef(true);
-  const [copiedBgResume, setCopiedBgResume] = useState(false);
-  const bgResumeCopyTimerRef = useRef<number | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       if (syncedTimerRef.current !== null) window.clearTimeout(syncedTimerRef.current);
       if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
-      if (bgResumeCopyTimerRef.current !== null) window.clearTimeout(bgResumeCopyTimerRef.current);
     };
   }, []);
 
@@ -317,10 +264,10 @@ export function IdentityPanel({
   }
   const quotaFeedbackText = quotaFeedback
     ? typeof quotaFeedback === 'string'
-      ? t(quotaFeedback)
+      ? tNativeError(quotaFeedback)
       : 'render' in quotaFeedback
         ? quotaFeedback.render(t)
-        : t(quotaFeedback.key, quotaFeedback.values)
+        : translate(quotaFeedback.key, quotaFeedback.values, locale)
     : '';
   const liveSessionsInFlightRef = useRef<Promise<void> | null>(null);
   const lastLiveSessionsAtRef = useRef(0);
@@ -333,7 +280,7 @@ export function IdentityPanel({
     if (liveSessionsInFlightRef.current) return liveSessionsInFlightRef.current;
     const task = (async () => {
       try {
-        const snap = await invoke<LiveSessionsSnapshot>('identities_live_sessions');
+        const snap = await invokeCommand<'identities_live_sessions', LiveSessionsSnapshot>('identities_live_sessions');
         lastLiveSessionsAtRef.current = Date.now();
         if (!mountedRef.current || busyRef.current || !snap || typeof snap.running !== 'boolean') return;
         const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
@@ -402,30 +349,57 @@ export function IdentityPanel({
     [quotaTargets],
   );
   const unverifiedQuotaTargets = batchTargetInfo.unverifiedCount;
-  useEffect(() => {
-    if (prevTargetSetKeyRef.current !== null && prevTargetSetKeyRef.current !== currentTargetSetKey) {
-      setForegroundAutoRefresh(false);
-      schedulerRef.current?.setEnabled(false, false);
-      schedulerRef.current?.invalidate();
-      const frozenStillValid = frozenBatchTargetsRef.current.length === 0 ||
-        isValidQuotaTargetSubset(frozenBatchTargetsRef.current, quotaTargets);
-      if (batchBusyRef.current && currentBatchRequestIdRef.current && !frozenStillValid) {
-        void cancelBatchForTargetChange(currentBatchRequestIdRef.current);
-        currentBatchRequestIdRef.current = null;
-        frozenBatchTargetsRef.current = [];
-        lastAdoptedBatchSigRef.current = null;
-        batchCancelingRef.current = false;
-        setBatchCanceling(false);
-        batchBusyRef.current = false;
-        setBatchBusy(false);
-        batchSummaryRef.current = {...batchSummaryRef.current, inProgress: false, state: 'cancelled', notRunCount: Math.max(0, batchSummaryRef.current.total - batchSummaryRef.current.completed)};
-        setBatchSummary(batchSummaryRef.current);
-        setQuotaFeedback('quotaOnline.targetSetChanged');
-      }
-      setCardStatusMap({});
-    }
-    prevTargetSetKeyRef.current = currentTargetSetKey;
-  }, [currentTargetSetKey]);
+  const {
+    batchBusy,
+    batchBusyRef,
+    batchCanceling,
+    batchSummary,
+    cardStatusMap,
+    hasRecentOnlineVerification,
+    cancelBatch,
+    refreshAllQuotas,
+  } = useQuotaBatch({
+    stateRef,
+    unbannedStateRef,
+    quotaTargets,
+    currentTargetSetKey,
+    readReady,
+    onlinePanelOpen,
+    mountedRef,
+    busyRef,
+    actionLockedRef,
+    tRef,
+    schedulerRef,
+    setForegroundAutoRefresh,
+    setQuotaFeedback,
+    read,
+    resolveRelayAccountId,
+  });
+  const {
+    launchRelayBusy,
+    launchCwdDraft,
+    setLaunchCwdDraft,
+    copiedBgResume,
+    copyBgResumeCommand,
+    launchRelayTerminal,
+  } = useRelayTerminal({
+    smartRelay,
+    relayPanelOpenRef,
+    mountedRef,
+    tRef,
+    setQuotaFeedback,
+  });
+  const handleMonitorError = useCallback((msg: string) => {
+    if (mountedRef.current) setError(tNativeError(msg));
+  }, []);
+  const {
+    open: monitorOpen,
+    clickThrough: monitorClickThrough,
+    toggle: toggleMonitorWindow,
+  } = useMonitorWindowState({onError: handleMonitorError});
+  const warmingBlocked = busy || hasActiveSync || cliBusy || residueBusy || !!review || snapshot || !!rename || !!banEditor || !!expiryEditor || !!deletion || browserReview !== null || quotaDetails !== null || batchBusy || loading || !state || !!returnCliBrowser;
+  lockedRef.current = locked;
+  busyRef.current = busy;
   const active = state?.records.find(row => row.id === state.active);
   const current = state?.current;
   const activeBanEntry = current?.present && state?.active ? bannedMap[state.active] : undefined;
@@ -460,12 +434,10 @@ export function IdentityPanel({
     const label = item.target.account_id === 'current' ? currentName : row?.name ?? t('quotaOnline.unknownAccount');
     return {...item, label: maskDisplayName(label, email, prefs.privacyMask)};
   });
-  const kept = policyRows.filter(([key]) => policy[key]).map(([, label]) => t(label));
-  const removed = policyRows.filter(([key]) => !policy[key]).map(([, label]) => t(label));
+  const kept = policyRows.filter(([key]) => policy[key]).map(([, label]) => tNativeError(label));
+  const removed = policyRows.filter(([key]) => !policy[key]).map(([, label]) => tNativeError(label));
   const isDefaultPolicy = policyRows.every(([key]) => policy[key] === defaultPolicy[key]);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const [monitorOpen, setMonitorOpen] = useState(false);
-  const [monitorClickThrough, setMonitorClickThrough] = useState(false);
   const staleQuotaTargets = useMemo(() => buildStaleOrUnknownBatchTargets(unbannedState, nowSec), [unbannedState, nowSec]);
   const currentQuota = useMemo(() => evaluateQuota(current, nowSec), [current, nowSec]);
   const recoveryRecord = state?.records.find(row => row.id === state.recovery);
@@ -766,59 +738,13 @@ export function IdentityPanel({
 
   useEffect(() => {
     void read();
-    let unlistenMonitor: (() => void) | undefined;
-    if (
-      typeof window !== 'undefined' &&
-      Boolean(
-        (window as Window & {__TAURI_INTERNALS__?: {metadata?: unknown}}).__TAURI_INTERNALS__?.metadata,
-      )
-    ) {
-      void invoke<MonitorWindowState>('monitor_window_state')
-        .then(s => {
-          if (mountedRef.current && s && typeof s.open === 'boolean') {
-            setMonitorOpen(s.open);
-            setMonitorClickThrough(Boolean(s.clickThrough));
-          }
-        })
-        .catch(() => {});
-      void listen<MonitorWindowState>('monitor-window-state', event => {
-        if (mountedRef.current && event.payload && typeof event.payload.open === 'boolean') {
-          setMonitorOpen(event.payload.open);
-          setMonitorClickThrough(Boolean(event.payload.clickThrough));
-        }
-      })
-        .then(fn => {
-          if (!mountedRef.current) fn();
-          else unlistenMonitor = fn;
-        })
-        .catch(() => {});
-    }
-    let channel: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        channel = new BroadcastChannel(MONITOR_BUS_CHANNEL);
-        channel.onmessage = (event: MessageEvent<MonitorBusMessage>) => {
-          const msg = event.data;
-          if (msg && typeof msg === 'object' && msg.type === 'window-state' && msg.state) {
-            setMonitorOpen(Boolean(msg.state.open));
-            setMonitorClickThrough(Boolean(msg.state.clickThrough));
-          }
-        };
-      } catch {
-        channel = null;
-      }
-    }
-    return () => {
-      if (unlistenMonitor) unlistenMonitor();
-      if (channel) channel.close();
-    };
   }, []);
   usePageRefresh(() => { if (!locked && !loading) void read(false); });
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
-    void listen('quota-metadata-updated', () => {
+    void listenEvent('quota-metadata-updated', () => {
       if (active && mountedRef.current && !busyRef.current) void read(false);
     })
       .then(fn => {
@@ -834,138 +760,6 @@ export function IdentityPanel({
       if (unlisten) unlisten();
     };
   }, []);
-
-  useEffect(() => {
-    let unlistenProgress: (() => void) | undefined;
-    let unlistenFinished: (() => void) | undefined;
-    let active = true;
-    let lastProgressReadAt = 0;
-    let progressReadTimer: number | null = null;
-    const scheduleBatchRead = (immediate = false) => {
-      const flush = () => {
-        if (progressReadTimer !== null) {
-          window.clearTimeout(progressReadTimer);
-          progressReadTimer = null;
-        }
-        lastProgressReadAt = Date.now();
-        if (active && mountedRef.current && !busyRef.current) void read(false);
-      };
-      if (immediate) {
-        flush();
-        return;
-      }
-      const elapsed = Date.now() - lastProgressReadAt;
-      if (elapsed >= 800) {
-        flush();
-      } else if (progressReadTimer === null) {
-        progressReadTimer = window.setTimeout(flush, 800 - elapsed);
-      }
-    };
-    void listen<QuotaBatchProgress>('quota-batch-progress', event => {
-      if (!active || !mountedRef.current) return;
-      const payload = event.payload;
-      if (!payload || payload.request_id !== currentBatchRequestIdRef.current) return;
-      const frozenTarget = frozenBatchTargetsRef.current.find(target => target.account_id === payload.account_id);
-      const expectedFp = payload.account_id === 'current'
-        ? stateRef.current?.current?.quota_identity
-        : stateRef.current?.summaries?.[payload.account_id]?.quota_identity;
-      if (!frozenTarget || frozenTarget.expected_identity !== payload.expected_identity ||
-          !isMatchingBatchTarget(frozenTarget, expectedFp)) return;
-      connectionHistory.merge(frozenBatchTargetsRef.current, [{target: frozenTarget, result: payload.result}],
-        buildBatchTargets(unbannedStateRef.current).targets);
-
-      const {nextSummary, updatedResultsMap} = aggregateBatchProgress(
-        batchSummaryRef.current,
-        batchResultsMapRef.current,
-        payload,
-      );
-      batchResultsMapRef.current = updatedResultsMap;
-      batchSummaryRef.current = nextSummary;
-      setBatchSummary(nextSummary);
-
-      const statusInfo = formatOnlineQuotaStatus(payload.result, Date.now(), tRef.current);
-      if (payload.result.status === 'rate_limited' || payload.result.reason === 'rate_limited') {
-        const relayAccId = resolveRelayAccountId(payload.account_id, payload.expected_identity);
-        noteRelayAccountRateLimited(relayAccId, payload.result.retry_at_ms);
-      }
-      setCardStatusMap(prev => ({
-        ...prev,
-        [payload.account_id]: {
-          status: payload.result.status,
-          message: statusInfo.message,
-          isError: statusInfo.isError,
-          observedAtMs: payload.result.observed_at_ms ?? payload.result.last_observed_at_ms,
-          result: payload.result,
-          expectedIdentity: payload.expected_identity,
-        },
-      }));
-
-      scheduleBatchRead(false);
-    })
-      .then(fn => {
-        if (!active || !mountedRef.current) {
-          fn();
-        } else {
-          unlistenProgress = fn;
-        }
-      })
-      .catch(() => {});
-    void listen<{request_id?: string}>('quota-batch-finished', event => {
-      if (!active || !mountedRef.current) return;
-      if (event.payload?.request_id && event.payload.request_id !== currentBatchRequestIdRef.current) return;
-      scheduleBatchRead(true);
-    })
-      .then(fn => {
-        if (!active || !mountedRef.current) {
-          fn();
-        } else {
-          unlistenFinished = fn;
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-      if (progressReadTimer !== null) window.clearTimeout(progressReadTimer);
-      if (unlistenProgress) unlistenProgress();
-      if (unlistenFinished) unlistenFinished();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!readReady) return;
-    if (onlinePanelOpen && adoptedTerminalBatchIdRef.current !== null && !batchBusyRef.current) return;
-    let live = true;
-    void invoke<BatchQuotaResult | null>('identities_quota_batch_state', {requestId: null})
-      .then(batch => {
-        if (!live || !batch) return;
-        if (!isTerminalBatchState(batch.state)) {
-          adoptedTerminalBatchIdRef.current = null;
-          adoptBatchSnapshot(batch, true);
-        } else if (onlinePanelOpen && adoptedTerminalBatchIdRef.current !== batch.request_id) {
-          adoptedTerminalBatchIdRef.current = batch.request_id;
-          adoptBatchSnapshot(batch, true);
-        }
-      })
-      .catch(() => {});
-    return () => { live = false; };
-  }, [readReady, onlinePanelOpen]);
-
-  useEffect(() => {
-    const requestId = currentBatchRequestIdRef.current;
-    if (!batchBusy || !requestId) return;
-    let live = true;
-    const poll = async () => {
-      try {
-        const snapshot = await invoke<BatchQuotaResult | null>('identities_quota_batch_state', {requestId});
-        if (live && snapshot) adoptBatchSnapshot(snapshot, false);
-      } catch {
-        // The native task remains authoritative; a transient state-read error cannot unlock destructive actions.
-      }
-    };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 1500);
-    return () => { live = false; window.clearInterval(timer); };
-  }, [batchBusy, batchSummary.requestId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -991,7 +785,7 @@ export function IdentityPanel({
       timer = undefined;
       try {
         if (!document.hidden && !busyRef.current && !batchBusyRef.current && !actionLockedRef.current) {
-          const next = await invoke<string>('identities_quota_revision');
+          const next = await invokeCommand<'identities_quota_revision', string>('identities_quota_revision');
           if (!cancelled) {
             const focused = isFixture || document.hasFocus();
             if (revision === undefined && !isFixture && hasResolvedInitialReadRef.current) {
@@ -1122,7 +916,7 @@ export function IdentityPanel({
     const expiredResetSec = beforeQuota?.inferredReset5h ?? beforeSummary?.quota_5h_reset_at ?? null;
     if (!isAuto) setQuotaFeedback('wakeup.waking');
     try {
-      const res = await invoke<OnlineQuotaResult>('identities_wakeup_quota_window', {
+      const res = await invokeCommand<'identities_wakeup_quota_window', OnlineQuotaResult>('identities_wakeup_quota_window', {
         accountId,
         expectedIdentity,
         trigger: isAuto ? 'auto' : 'manual',
@@ -1256,192 +1050,6 @@ export function IdentityPanel({
     return () => onBusy?.(false);
   }, [locked, onBusy]);
 
-  function currentFingerprint(accountId: string): string | null | undefined {
-    return accountId === 'current'
-      ? stateRef.current?.current?.quota_identity
-      : stateRef.current?.summaries?.[accountId]?.quota_identity;
-  }
-
-  function hasRecentOnlineVerification(accountId: string, fingerprint: string | null | undefined): boolean {
-    const record = cardStatusMap[accountId];
-    const verifiedAt = record?.result.verified_at_ms;
-    return !!fingerprint && record?.expectedIdentity.toLowerCase() === fingerprint.toLowerCase() &&
-      typeof verifiedAt === 'number' && Number.isFinite(verifiedAt) && verifiedAt > 0 && verifiedAt <= Date.now();
-  }
-
-  function adoptBatchSnapshot(batch: BatchQuotaResult, restore: boolean): void {
-    if (!batch || !/^[0-9a-f]{32}$/i.test(batch.request_id) || !Array.isArray(batch.targets) || !Array.isArray(batch.results)) return;
-    if (!restore && currentBatchRequestIdRef.current !== batch.request_id) return;
-    const currentTargets = buildBatchTargets(unbannedStateRef.current).targets;
-    const targetSetMatches = isValidQuotaTargetSubset(batch.targets, currentTargets);
-    if (!targetSetMatches) {
-      if (!restore && batch.state !== 'cancelled' && batch.state !== 'deadline_exceeded' && batch.state !== 'completed') {
-        void cancelBatchForTargetChange(batch.request_id);
-      }
-      return;
-    }
-    if (restore || currentBatchRequestIdRef.current === null) {
-      currentBatchRequestIdRef.current = batch.request_id;
-      frozenBatchTargetsRef.current = batch.targets.map(target => ({...target}));
-    }
-    if (currentBatchRequestIdRef.current !== batch.request_id) return;
-
-    const validResults = batch.results.filter(item => {
-      const frozen = frozenBatchTargetsRef.current.find(target => target.account_id === item.account_id);
-      return !!frozen && frozen.expected_identity.toLowerCase() === item.expected_identity.toLowerCase() &&
-        isMatchingBatchTarget(frozen, currentFingerprint(item.account_id));
-    });
-    const activeTask = !isTerminalBatchState(batch.state);
-    const snapSig = `${batch.request_id}:${batch.state}:${batch.completed}:${validResults.length}`;
-    if (!restore && lastAdoptedBatchSigRef.current === snapSig) {
-      batchBusyRef.current = activeTask;
-      setBatchBusy(activeTask);
-      if (!activeTask) {
-        batchCancelingRef.current = false;
-        setBatchCanceling(false);
-      }
-      return;
-    }
-    lastAdoptedBatchSigRef.current = snapSig;
-    connectionHistory.merge(batch.targets, validResults.map(item => ({
-      target: {account_id: item.account_id, expected_identity: item.expected_identity},
-      result: item.result,
-    })), currentTargets);
-    const resultsById = Object.fromEntries(validResults.map(item => [item.account_id, item.result]));
-    batchResultsMapRef.current = resultsById;
-    const rateLimitedBatch: Array<{accountId: string; retryAtMs?: number | null}> = [];
-    for (const item of validResults) {
-      if (item.result.status === 'rate_limited' || item.result.reason === 'rate_limited') {
-        rateLimitedBatch.push({
-          accountId: resolveRelayAccountId(item.account_id, item.expected_identity),
-          retryAtMs: item.result.retry_at_ms,
-        });
-      }
-    }
-    if (rateLimitedBatch.length > 0) {
-      noteRelayAccountsRateLimited(rateLimitedBatch);
-    }
-    setCardStatusMap(previous => {
-      const next = {...previous};
-      for (const item of validResults) {
-        const statusInfo = formatOnlineQuotaStatus(item.result, Date.now(), tRef.current);
-        next[item.account_id] = {
-          status: item.result.status,
-          message: statusInfo.message,
-          isError: statusInfo.isError,
-          observedAtMs: item.result.verified_at_ms ?? item.result.observed_at_ms ?? item.result.last_observed_at_ms,
-          result: item.result,
-          expectedIdentity: item.expected_identity,
-        };
-      }
-      return next;
-    });
-    const nextSummary = summarizeBatchResult({...batch, results: validResults});
-    batchSummaryRef.current = nextSummary;
-    setBatchSummary(nextSummary);
-    batchBusyRef.current = activeTask;
-    setBatchBusy(activeTask);
-    if (!activeTask) {
-      batchCancelingRef.current = false;
-      setBatchCanceling(false);
-    }
-  }
-
-  async function cancelBatchForTargetChange(requestId: string): Promise<void> {
-    try {
-      await invoke<BatchQuotaResult>('identities_cancel_quota_batch', {requestId});
-    } catch {
-      // The native task may already have reached a terminal state; the new target set is still isolated in the UI.
-    }
-  }
-
-  async function cancelBatch(): Promise<void> {
-    const requestId = currentBatchRequestIdRef.current;
-    if (!requestId || batchCancelingRef.current) return;
-    batchCancelingRef.current = true;
-    setBatchCanceling(true);
-    setQuotaFeedback('quotaOnline.cancelling');
-    try {
-      const result = await invoke<BatchQuotaResult>('identities_cancel_quota_batch', {requestId});
-      adoptBatchSnapshot(result, false);
-    } catch (e) {
-      setQuotaFeedback(String(e));
-      batchCancelingRef.current = false;
-      if (mountedRef.current) setBatchCanceling(false);
-    }
-  }
-
-  async function refreshAllQuotas(allowBrowserFallback = true, requestedTargets?: QuotaBatchTarget[]): Promise<void> {
-    if (actionLockedRef.current || busyRef.current) return;
-    if (batchBusyRef.current) return; // Manual and automatic triggers share the active native batch.
-    const inventory = buildBatchTargets(unbannedStateRef.current).targets;
-    const targets = requestedTargets ?? inventory;
-    if (requestedTargets && !isValidQuotaTargetSubset(requestedTargets, inventory)) {
-      setQuotaFeedback('quotaOnline.accountMismatch');
-      return;
-    }
-    if (targets.length === 0) {
-      setQuotaFeedback('quotaOnline.noValidTargets');
-      return;
-    }
-
-    const reqId = generateBatchRequestId();
-    currentBatchRequestIdRef.current = reqId;
-    lastAdoptedBatchSigRef.current = null;
-    frozenBatchTargetsRef.current = targets.map(target => ({...target}));
-    batchResultsMapRef.current = {};
-    batchCancelingRef.current = false;
-    setBatchCanceling(false);
-    batchBusyRef.current = true;
-    setBatchBusy(true);
-
-    const initialSummary: BatchProgressSummary = {
-      inProgress: true,
-      requestId: reqId,
-      state: 'queued',
-      total: targets.length,
-      completed: 0,
-      successCount: 0,
-      authRequiredCount: 0,
-      errorCount: 0,
-    };
-    batchSummaryRef.current = initialSummary;
-    setBatchSummary(initialSummary);
-    setQuotaFeedback('');
-
-    try {
-      const res = await invoke<BatchQuotaResult>('identities_refresh_all_quotas', {
-        targets,
-        requestId: reqId,
-        allowBrowserFallback,
-      });
-
-      if (currentBatchRequestIdRef.current !== reqId) return;
-      adoptBatchSnapshot(res, false);
-      if (mountedRef.current) await read(false);
-      const batchSummarySnapshot = summarizeBatchResult(res);
-      setQuotaFeedback({render: tr => formatBatchProgress(batchSummarySnapshot, tr)});
-    } catch (e) {
-      setQuotaFeedback(String(e));
-    } finally {
-      // Native task state owns the lock. A dropped frontend promise must not unlock an active worker.
-      if (currentBatchRequestIdRef.current === reqId) {
-        try {
-          const latest = await invoke<BatchQuotaResult | null>('identities_quota_batch_state', {requestId: reqId});
-          if (latest) adoptBatchSnapshot(latest, false);
-          else if (batchBusyRef.current) {
-            batchCancelingRef.current = false;
-            setBatchCanceling(false);
-            batchBusyRef.current = false;
-            setBatchBusy(false);
-            batchSummaryRef.current = {...batchSummaryRef.current, inProgress: false, state: 'cancelled'};
-            setBatchSummary(batchSummaryRef.current);
-          }
-        } catch { /* periodic state recovery remains active while the panel is mounted */ }
-      }
-    }
-  }
-
   async function openAccountBrowser(target: QuotaBatchTarget, openMode?: 'usage' | 'claude_ai'): Promise<void> {
     if (actionLockedRef.current || batchBusyRef.current || busyRef.current) return;
     if (!isValidQuotaTargetSubset([target], buildBatchTargets(stateRef.current).targets)) {
@@ -1452,7 +1060,7 @@ export function IdentityPanel({
     setBusy(true);
     setQuotaFeedback('quotaOnline.openingAccountBrowser');
     try {
-      await invoke('browser_open_identity_profile', {
+      await invokeCommand('browser_open_identity_profile', {
         accountId: target.account_id,
         expectedIdentity: target.expected_identity,
         ...(openMode ? {openMode} : {}),
@@ -1492,7 +1100,7 @@ export function IdentityPanel({
           });
         }
         try {
-          await invoke('browser_open_identity_profile', {
+          await invokeCommand('browser_open_identity_profile', {
             accountId: target.account_id,
             expectedIdentity: target.expected_identity,
             openMode: 'usage',
@@ -1554,7 +1162,7 @@ export function IdentityPanel({
     setSyncingAccountIds({...syncingIdsRef.current});
     setQuotaFeedback('identityCard.syncInitiated');
     try {
-      await invoke(
+      await invokeCommand(
         'identities_sync_subscription',
         isCurrentTarget
           ? {expectedIdentity: frozenExpectedIdentity}
@@ -1600,7 +1208,7 @@ export function IdentityPanel({
                   },
                 };
           setQuotaFeedback(fbEntry);
-          if (relayPanelOpenRef.current) onRelayFeedback?.({text: tRef.current(fbEntry.key, fbEntry.values)});
+          if (relayPanelOpenRef.current) onRelayFeedback?.({text: translate(fbEntry.key, fbEntry.values)});
         } else if (verifyReset) {
           const usedVal = Math.round(nextUsed7d ?? prevUsed7d ?? 0);
           setQuotaFeedback({key: 'relay.verifyResetPending', values: {used: usedVal}});
@@ -1617,7 +1225,7 @@ export function IdentityPanel({
     } catch (e) {
       const rawErr = String(e);
       setQuotaFeedback(rawErr);
-      if (verifyReset && relayPanelOpenRef.current) onRelayFeedback?.({text: tRef.current(rawErr), isError: true});
+      if (verifyReset && relayPanelOpenRef.current) onRelayFeedback?.({text: tNativeError(rawErr), isError: true});
     } finally {
       const next = {...syncingIdsRef.current};
       delete next[syncKey];
@@ -1632,7 +1240,7 @@ export function IdentityPanel({
       setLoading(true);
     }
     try {
-      const next = await invoke<IdentityState>('identities_read');
+      const next = await invokeCommand<'identities_read', IdentityState>('identities_read');
       if (!mountedRef.current || seq < readSeqRef.current) {
         return false;
       }
@@ -1686,44 +1294,10 @@ export function IdentityPanel({
       if (mountedRef.current) setManualSyncing(false);
     }
   }
-  async function toggleMonitorWindow() {
-    if (monitorOpen && monitorClickThrough) {
-      setMonitorClickThrough(false);
-      try {
-        const state = await invoke<MonitorWindowState>('monitor_window_set_click_through', {clickThrough: false});
-        if (mountedRef.current && state) {
-          setMonitorOpen(Boolean(state.open));
-          setMonitorClickThrough(Boolean(state.clickThrough));
-          postMonitorBusMessage({type: 'window-state', state});
-        }
-      } catch (e) {
-        if (mountedRef.current) {
-          setMonitorClickThrough(true);
-          setError(t(String(e)));
-        }
-      }
-      return;
-    }
-    const next = !monitorOpen;
-    setMonitorOpen(next);
-    try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_open', {open: next});
-      if (mountedRef.current && state && typeof state.open === 'boolean') {
-        setMonitorOpen(state.open);
-        setMonitorClickThrough(Boolean(state.clickThrough));
-        postMonitorBusMessage({type: 'window-state', state});
-      }
-    } catch (e) {
-      if (mountedRef.current) {
-        setMonitorOpen(!next);
-        setError(t(String(e)));
-      }
-    }
-  }
   async function refreshAfterError() {
     setResidueRevision(value => value + 1);
     try {
-      commitAuthoritativeState(await invoke<IdentityState>('identities_read'));
+      commitAuthoritativeState(await invokeCommand<'identities_read', IdentityState>('identities_read'));
     } catch {
       /* 保留操作错误，不掩盖恢复失败。 */
     }
@@ -1734,7 +1308,7 @@ export function IdentityPanel({
     setBusy(true);
     setError('');
     try {
-      commitAuthoritativeState(await invoke<IdentityState>('identities_browser', {enabled, useExisting}));
+      commitAuthoritativeState(await invokeCommand<'identities_browser', IdentityState>('identities_browser', {enabled, useExisting}));
       setBrowserReview(null);
     } catch (e) {
       setError(String(e));
@@ -1749,7 +1323,7 @@ export function IdentityPanel({
     setError('');
     try {
       setShowCleanroomBar(false);
-      await invoke('browser_launch', {onProgress: activity.start('browser')});
+      await invokeCommand('browser_launch', {onProgress: activity.start('browser')});
       activity.finish(true, '浏览器资料已与身份同步。');
       await read();
     } catch (e) {
@@ -1766,7 +1340,7 @@ export function IdentityPanel({
     setQuotaFeedback('');
     try {
       setShowCleanroomBar(false);
-      await invoke('browser_open_usage', {expectedIdentity, onProgress: activity.start('browser')});
+      await invokeCommand('browser_open_usage', {expectedIdentity, onProgress: activity.start('browser')});
       activity.finish(true, 'quota.opened');
       setQuotaFeedback('quota.opened');
     } catch (reason) {
@@ -1788,7 +1362,7 @@ export function IdentityPanel({
     setError('');
     try {
       setShowCleanroomBar(false);
-      const next = await invoke<BrowserState>('browser_return_to_cli', {expectedIdentity: target.expectedIdentity, ...(openMode ? {openMode} : {}), onProgress: activity.start('browser')});
+      const next = await invokeCommand<'browser_return_to_cli', BrowserState>('browser_return_to_cli', {expectedIdentity: target.expectedIdentity, ...(openMode ? {openMode} : {}), onProgress: activity.start('browser')});
       if (!mountedRef.current) return;
       // Apply the returned slot locally; this action never switches, saves or stops the CLI.
       ++readSeqRef.current;
@@ -1842,7 +1416,7 @@ export function IdentityPanel({
     const onProgress = activity.start('identity', '恢复原身份');
     try {
       await stop();
-      const next = await invoke<IdentityState>('identities_switch', {
+      const next = await invokeCommand<'identities_switch', IdentityState>('identities_switch', {
         targetId: 'empty',
         currentName: '',
         policy: recoveryPolicy,
@@ -1862,7 +1436,7 @@ export function IdentityPanel({
     }
   }
   async function stop() {
-    await invoke('identities_stop', {onProgress: activity.channel()});
+    await invokeCommand('identities_stop', {onProgress: activity.channel()});
   }
   async function saveSnapshot() {
     if (!snapshot || busy) return;
@@ -1874,7 +1448,7 @@ export function IdentityPanel({
     try {
       await flushNativeSmartRelaySync();
       await stop();
-      const next = await invoke<IdentityState>('identities_save', {currentName: name.trim(), policy, onProgress});
+      const next = await invokeCommand<'identities_save', IdentityState>('identities_save', {currentName: name.trim(), policy, onProgress});
       commitAuthoritativeState(next);
       await syncNativeSmartRelayConfigIfLive();
       setResidueRevision(value => value + 1);
@@ -1920,9 +1494,9 @@ export function IdentityPanel({
       const preSwitchCurrent = preSwitchSnap?.current;
       const preSwitchBanned = preSwitchSnap?.banned_accounts ?? {};
       const previousReset5hSec = preSwitchCurrent?.quota_5h_reset_at ?? null;
-      let next = warmingPromotion ? await invoke<IdentityState>('identities_warming_promote', {
+      let next = warmingPromotion ? await invokeCommand<'identities_warming_promote', IdentityState>('identities_warming_promote', {
         id: warmingPromotion.id, currentName: name.trim(), policy, onProgress,
-      }) : await invoke<IdentityState>('identities_switch', {
+      }) : await invokeCommand<'identities_switch', IdentityState>('identities_switch', {
         targetId: typeof target === 'object' ? target.id : 'empty',
         currentName: name.trim(),
         policy,
@@ -1990,7 +1564,7 @@ export function IdentityPanel({
         next.current?.quota_identity
       ) {
         try {
-          const bState = await invoke<BrowserState>('browser_return_to_cli', {
+          const bState = await invokeCommand<'browser_return_to_cli', BrowserState>('browser_return_to_cli', {
             expectedIdentity: next.current.quota_identity,
             onProgress,
           });
@@ -2019,7 +1593,7 @@ export function IdentityPanel({
       setBusy(false);
     }
   }
-  async function warmingAction(command: string, args: Record<string, unknown>, progress = true): Promise<boolean> {
+  async function warmingAction(command: 'identities_warming_update' | 'identities_warming_create' | 'identities_warming_open' | 'identities_warming_delete', args: Record<string, unknown>, progress = true): Promise<boolean> {
     if (busyRef.current || batchBusyRef.current) return false;
     busyRef.current = true;
     browserRuntime.invalidate();
@@ -2027,7 +1601,7 @@ export function IdentityPanel({
     setError('');
     const onProgress = warmingActivity.start('browser');
     try {
-      const next = await invoke<IdentityState>(command, {...args, ...(progress ? {onProgress} : {})});
+      const next = await (invokeCommand as (cmd: typeof command, arg: Record<string, unknown>) => Promise<IdentityState>)(command, {...args, ...(progress ? {onProgress} : {})});
       commitAuthoritativeState(next);
       warmingActivity.finish(true, 'warming.operationDone');
       return true;
@@ -2062,7 +1636,7 @@ export function IdentityPanel({
     try {
       await flushNativeSmartRelaySync();
       if (target === 'current') await stop();
-      const next = await invoke<IdentityState>('identities_delete', {
+      const next = await invokeCommand<'identities_delete', IdentityState>('identities_delete', {
         id: target === 'current' ? 'current' : target.id,
         policy,
         deleteBrowser: target !== 'current' && deleteBrowser,
@@ -2085,7 +1659,7 @@ export function IdentityPanel({
     if (!rename || busy) return;
     setBusy(true);
     try {
-      commitAuthoritativeState(await invoke<IdentityState>('identities_rename', {id: rename.id, value: renameValue}));
+      commitAuthoritativeState(await invokeCommand<'identities_rename', IdentityState>('identities_rename', {id: rename.id, value: renameValue}));
       setRename(null);
       setError('');
     } catch (e) {
@@ -2128,7 +1702,7 @@ export function IdentityPanel({
     setError('');
     try {
       await flushNativeSmartRelaySync();
-      const next = await invoke<IdentityState>('identities_set_banned', {
+      const next = await invokeCommand<'identities_set_banned', IdentityState>('identities_set_banned', {
         id: accountId,
         banned,
         reason: reason ?? null,
@@ -2321,7 +1895,7 @@ export function IdentityPanel({
         !clear && resetsChanged && parsedResetsCount !== null && parsedResetsCount > 0
           ? manualResetsExpiryTrimmed || null
           : undefined;
-      const next = await invoke<IdentityState>('identities_set_subscription_expiry', {
+      const next = await invokeCommand<'identities_set_subscription_expiry', IdentityState>('identities_set_subscription_expiry', {
         accountId: expiryEditor.accountId,
         expectedIdentity: expiryEditor.expectedIdentity,
         expiryYmd: clear ? null : (hasDateInput ? effectiveExpiry || null : null),
@@ -2377,78 +1951,6 @@ export function IdentityPanel({
     setQuotaFeedback(copied ? 'identities.handoffSpecCopied' : 'identities.handoffSpecCopyFailed');
   }
 
-  async function copyBgResumeCommand(cmd: string): Promise<void> {
-    if (bgResumeCopyTimerRef.current !== null) window.clearTimeout(bgResumeCopyTimerRef.current);
-    const ok = await copyTextWithClipboardFallback(cmd);
-    if (!mountedRef.current) return;
-    setCopiedBgResume(ok);
-    bgResumeCopyTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) setCopiedBgResume(false);
-    }, 2000);
-  }
-
-  async function launchRelayTerminal(
-    explicitCwd?: string,
-    onRelayFeedback?: (fb: {text: string; isError?: boolean} | null) => void,
-  ): Promise<void> {
-    if (launchRelayBusy) return;
-    setLaunchRelayBusy(true);
-    if (relayPanelOpenRef.current) onRelayFeedback?.(null);
-    const chosenCwd = (explicitCwd !== undefined ? explicitCwd : launchCwdDraft).trim();
-    const chosenNorm = chosenCwd.replace(/\//g, '\\').toLowerCase();
-    const isMruStaleCandidate = Boolean(
-      chosenCwd &&
-      getRelayLaunchDirs().some(dir => dir.replace(/\//g, '\\').toLowerCase() === chosenNorm),
-    );
-    let retriedWithFallback = false;
-    try {
-      await flushNativeSmartRelaySync();
-      let res: {ok?: boolean; terminal?: string; cwd?: string | null};
-      try {
-        res = await invoke<{ok?: boolean; terminal?: string; cwd?: string | null}>('identities_launch_relay_cli', {
-          cwd: chosenCwd || null,
-          autoContinue: smartRelay.autoContinueOnRelay,
-        });
-      } catch (firstErr) {
-        if (isMruStaleCandidate && normalizeNativeErrorKey(firstErr) === 'relay.error.invalidLaunchCwd') {
-          removeRelayLaunchDir(chosenCwd);
-          if (launchCwdDraft.trim().replace(/\//g, '\\').toLowerCase() === chosenNorm) {
-            setLaunchCwdDraft('');
-          }
-          retriedWithFallback = true;
-          res = await invoke<{ok?: boolean; terminal?: string; cwd?: string | null}>('identities_launch_relay_cli', {
-            cwd: '',
-            autoContinue: smartRelay.autoContinueOnRelay,
-          });
-        } else {
-          throw firstErr;
-        }
-      }
-      const savedDir = (res?.cwd && typeof res.cwd === 'string' ? res.cwd.trim() : '') || (retriedWithFallback ? '' : chosenCwd);
-      if (savedDir && !retriedWithFallback) {
-        recordRelayLaunchDir(savedDir);
-      }
-      if (mountedRef.current) {
-        if (relayPanelOpenRef.current && onRelayFeedback) {
-          onRelayFeedback({text: tRef.current('relay.launchedTerminalOk')});
-        } else {
-          setQuotaFeedback('relay.launchedTerminalOk');
-        }
-      }
-    } catch (err) {
-      const errKey = normalizeNativeErrorKey(err);
-      if (mountedRef.current) {
-        if (relayPanelOpenRef.current && onRelayFeedback) {
-          onRelayFeedback({text: tRef.current(errKey), isError: true});
-        } else {
-          setQuotaFeedback(errKey);
-        }
-      }
-    } finally {
-      if (mountedRef.current) setLaunchRelayBusy(false);
-    }
-  }
-
   const options = (
     <div className="identity-policy-body">
       <div className="identity-policy-banner">
@@ -2462,7 +1964,7 @@ export function IdentityPanel({
       <div className="identity-policy-grid">
         {policyRows.map(([key, label]) => (
           <div className="identity-policy-row" key={key}>
-            <Checkbox label={t(label)} checked={policy[key]} disabled={locked} onCheckedChange={checked => setPolicy(old => ({...old, [key]: checked}))} />
+            <Checkbox label={tNativeError(label)} checked={policy[key]} disabled={locked} onCheckedChange={checked => setPolicy(old => ({...old, [key]: checked}))} />
           </div>
         ))}
       </div>
@@ -2471,133 +1973,30 @@ export function IdentityPanel({
 
   return (
     <section className="identity-page">
-      <header className="cleanup-title">
-        <h1>{t('身份管理')}</h1>
-        <div className="identity-header-actions">
-          <div className="identity-header-group identity-header-primary">
-            <div className={`wakeup-header-pill${autoWakeConfig.enabled ? ' is-enabled' : ''}`}>
-              <Button
-                variant="secondary"
-                size="small"
-                className={`monitor-toggle-btn wakeup-toggle-btn${autoWakeConfig.enabled ? ' is-enabled' : ''}`}
-                title={t('wakeup.toggleHint')}
-                disabled={autoWakeSaving || nativeWakeup.status === 'loading' || nativeWakeup.status === 'storage_error'}
-                onClick={() => void updateAutoWakeConfig({enabled: !autoWakeConfig.enabled})}
-              >
-                <span className={`monitor-toggle-dot${autoWakeConfig.enabled ? ' is-open' : ''}`} aria-hidden="true" />
-                {t(autoWakeConfig.enabled ? 'wakeup.toggleOn' : 'wakeup.toggleOff')}
-              </Button>
-              <button
-                type="button"
-                className="wakeup-config-trigger"
-                title={t('wakeup.configureWindow')}
-                aria-label={t('wakeup.configureWindow')}
-                onClick={() => setOnlinePanelOpen(true)}
-              >
-                {autoWakeConfig.useTimeWindow
-                  ? `${formatMinuteOfDay(autoWakeConfig.startMinute)}-${formatMinuteOfDay(autoWakeConfig.endMinute)}`
-                  : t('wakeup.presetAllDay')}
-              </button>
-            </div>
-            <div className={`relay-header-pill${smartRelay.enabled ? ' is-enabled' : ''}`} data-smart-relay-pill>
-              <Button
-                variant="secondary"
-                size="small"
-                className={`monitor-toggle-btn relay-toggle-btn${smartRelay.enabled ? ' is-enabled' : ''}`}
-                title={t('relay.toggleHint')}
-                disabled={blocked}
-                onClick={() => updateSmartRelayConfig({enabled: !smartRelay.enabled})}
-              >
-                <span className={`monitor-toggle-dot${smartRelay.enabled ? ' is-open' : ''}`} aria-hidden="true" />
-                {t(smartRelay.enabled ? 'relay.toggleOn' : 'relay.toggleOff')}
-              </Button>
-              <button
-                type="button"
-                className="relay-config-trigger"
-                data-smart-relay-trigger
-                title={t('relay.configureButton')}
-                aria-label={t('relay.configureButton')}
-                onClick={() => setRelayPanelOpen(true)}
-              >
-                {t(`relay.strategy.${smartRelay.strategy}`)}
-              </button>
-            </div>
-          </div>
-          <div className="identity-header-group identity-header-secondary">
-            <Button
-              variant="secondary"
-              size="small"
-              className={`monitor-toggle-btn${monitorOpen && monitorClickThrough ? ' is-click-through' : ''}`}
-              title={monitorOpen && monitorClickThrough ? t('monitor.toggleGhostHint') : t('monitor.toggleHint')}
-              onClick={() => void toggleMonitorWindow()}
-            >
-              <span
-                className={`monitor-toggle-dot${monitorOpen ? (monitorClickThrough ? ' is-click-through' : ' is-open') : ''}`}
-                aria-hidden="true"
-              />
-              {monitorOpen && monitorClickThrough
-                ? t('monitor.toggleButtonGhost')
-                : t(monitorOpen ? 'monitor.toggleButtonOpen' : 'monitor.toggleButton')}
-            </Button>
-            <Button
-              variant="secondary"
-              size="small"
-              data-quota-sync
-              aria-label={t('identityCard.localQuotaSync')}
-              disabled={actionLocked || loading || manualSyncing}
-              loading={loading || manualSyncing}
-              leftIcon={
-                syncedFeedback && !loading && !manualSyncing ? (
-                  <CheckTickCircle aria-hidden="true" size={15} />
-                ) : (
-                  <Refresh aria-hidden size={16} className={loading || manualSyncing ? 'spin' : ''} />
-                )
-              }
-              title={t('identityCard.localQuotaSync')}
-              onClick={() => void manualSyncLocalQuota()}
-            >
-              {syncedFeedback && !loading && !manualSyncing ? t('identityCard.localQuotaSynced') : t('identityCard.localQuotaSync')}
-            </Button>
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild>
-                <button
-                  type="button"
-                  className="identity-menu-trigger identity-header-menu-trigger"
-                  aria-label={t('identityCard.quotaMoreActions')}
-                  title={t('identityCard.quotaMoreActions')}
-                >
-                  ⋯
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content className="identity-menu-content" sideOffset={5} align="end">
-                  <DropdownMenu.Item className="identity-menu-item" onSelect={() => setRelayPanelOpen(true)}>
-                    {t('relay.dialogTitle')}
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item className="identity-menu-item" onSelect={() => setOnlinePanelOpen(true)}>
-                    {t('identityCard.onlineQuery')}
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    className="identity-menu-item"
-                    disabled={actionLocked || batchBusy || loading || !state?.browser.enabled || quotaTargets.length === 0}
-                    onSelect={() => void openAllAccountUsagePages()}
-                  >
-                    {t('browser.openAllAccountUsage')}
-                  </DropdownMenu.Item>
-                  {identityReorder.hasCustomOrder && (
-                    <>
-                      <DropdownMenu.Separator className="identity-menu-separator" />
-                      <DropdownMenu.Item className="identity-menu-item" onSelect={() => identityReorder.resetCardOrder()}>
-                        {t('identityCard.resetCardOrder')}
-                      </DropdownMenu.Item>
-                    </>
-                  )}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          </div>
-        </div>
-      </header>
+      <IdentityHeaderBar
+        autoWakeConfig={autoWakeConfig}
+        autoWakeSaving={autoWakeSaving}
+        nativeWakeupStatus={nativeWakeup.status}
+        onUpdateAutoWakeConfig={updateAutoWakeConfig}
+        onOpenOnlinePanel={() => setOnlinePanelOpen(true)}
+        smartRelay={smartRelay}
+        blocked={blocked}
+        onOpenRelayPanel={() => setRelayPanelOpen(true)}
+        monitorOpen={monitorOpen}
+        monitorClickThrough={monitorClickThrough}
+        onToggleMonitorWindow={toggleMonitorWindow}
+        actionLocked={actionLocked}
+        loading={loading}
+        manualSyncing={manualSyncing}
+        syncedFeedback={syncedFeedback}
+        onManualSyncLocalQuota={manualSyncLocalQuota}
+        batchBusy={batchBusy}
+        browserEnabled={Boolean(state?.browser.enabled)}
+        quotaTargetsCount={quotaTargets.length}
+        onOpenAllAccountUsagePages={openAllAccountUsagePages}
+        hasCustomOrder={identityReorder.hasCustomOrder}
+        onResetCardOrder={() => identityReorder.resetCardOrder()}
+      />
 
       {batchBusy && <div className="identity-batch-task identity-batch-task-compact" role="status" aria-live="polite">
         <span>{t('quotaOnline.taskRunning', {completed: batchSummary.completed, total: batchSummary.total})}</span>
@@ -2698,7 +2097,7 @@ export function IdentityPanel({
 
       {error && (
         <p role="alert" className="cleanup-feedback error">
-          {t(error)}
+          {tNativeError(error)}
         </p>
       )}
       {state?.recovery && (
@@ -3196,247 +2595,33 @@ export function IdentityPanel({
         onExpiry={card => openExpiryEditor(card.id, card.name, {...card, plan: card.stage === 'pro_ready' ? 'PRO' : 'FREE'})}
         renderName={card => <IdentityName name={card.name} email={card.email} plan={card.stage === 'pro_ready' ? 'PRO' : 'FREE'} expiry={formatSubscriptionExpiryBadge(card)} nowSec={nowSec} onEditExpiry={warmingBlocked ? undefined : () => openExpiryEditor(card.id, card.name, {...card, plan: card.stage === 'pro_ready' ? 'PRO' : 'FREE'})} privacyMask={prefs.privacyMask} saved t={t} />}
       />
-      {bannedRecords.length > 0 && (
-        <section
-          ref={bannedSectionRef}
-          className={`identity-banned-archive${bannedSectionOpen ? ' is-open' : ''}`}
-          data-banned-identities-section
-          data-open={bannedSectionOpen ? 'true' : 'false'}
-          aria-label={t('identities.ban.sectionTitle', {count: bannedRecords.length})}
-        >
-          <button
-            type="button"
-            className="identity-banned-trigger"
-            data-banned-section-toggle
-            aria-expanded={bannedSectionOpen}
-            onClick={() => setBannedSectionOpen(v => !v)}
-          >
-            <span className="identity-banned-trigger-main">
-              <span className="identity-banned-chevron" aria-hidden="true">
-                {bannedSectionOpen ? '▾' : '▸'}
-              </span>
-              <strong>{t('identities.ban.sectionTitle', {count: bannedRecords.length})}</strong>
-              <span className="identity-banned-subtitle">{t('identities.ban.sectionSubtitle')}</span>
-            </span>
-            <span className="identity-policy-mode identity-banned-count-pill" data-banned-card-count={bannedRecords.length}>
-              {bannedRecords.length}
-            </span>
-          </button>
-          {bannedSectionOpen && (
-            <div
-              className="identity-card-rail identity-banned-rail"
-              ref={bannedRailRef}
-              tabIndex={0}
-              role="region"
-              aria-label={t('identities.ban.sectionTitle', {count: bannedRecords.length})}
-            >
-              {bannedRecords.map(row => {
-                const summary = state?.summaries?.[row.id];
-                const banEntry = bannedMap[row.id];
-                const isFocusHighlighted = focusedCardId === row.id;
-                const isBrowserBound = Boolean(
-                  state?.browser.bound_ids.includes(row.id) || state?.slot_browser_proxies?.[row.id],
-                );
-                const canOpenAppealBrowser = Boolean(
-                  state?.browser.enabled && isBrowserBound && summary?.quota_identity,
-                );
-                const boundProxyRaw =
-                  smartRelay.slotProxies[row.id] ||
-                  state?.slot_browser_proxies?.[row.id]?.proxy ||
-                  summary?.proxy ||
-                  '';
-                const shownProxy = boundProxyRaw
-                  ? prefs.privacyMask
-                    ? t('identities.ban.proxyMasked')
-                    : formatCompactProxyEndpoint(boundProxyRaw) || boundProxyRaw
-                  : t('identities.ban.proxyDefault');
-                const proxyTitle = boundProxyRaw && !prefs.privacyMask ? boundProxyRaw : undefined;
-                const reasonLabel = t(
-                  banEntry?.reason === 'auth_failure'
-                    ? 'identities.ban.reasonAuth'
-                    : 'identities.ban.reasonManual',
-                );
-                const bannedDateText = formatBannedDateShort(banEntry?.banned_at, locale);
-                const rawNote = banEntry?.note?.trim() || '';
-                const noteText = rawNote
-                  ? prefs.privacyMask
-                    ? t('warming.hiddenNote')
-                    : rawNote
-                  : t('identities.ban.noNote');
-                const noteTitle = rawNote && !prefs.privacyMask ? rawNote : undefined;
-                return (
-                  <IdentityCard
-                    key={row.id}
-                    className={`identity-card identity-card-banned${isFocusHighlighted ? ' is-focus-highlight' : ''}`}
-                    label={`${maskDisplayName(row.name, summary?.email, prefs.privacyMask)} · ${t('identities.ban.badge')}`}
-                  >
-                    <div
-                      className="identity-banned-card-inner"
-                      data-reorder-card-id={row.id}
-                      data-banned-card-id={row.id}
-                    >
-                      <div className="identity-card-head">
-                        <div className="identity-avatar" aria-hidden="true">
-                          {Array.from(row.name)[0]?.toUpperCase()}
-                        </div>
-                        <span className="identity-live-badge is-banned" data-banned-badge>
-                          {t('identities.ban.badge')}
-                        </span>
-                        <DropdownMenu.Root>
-                          <DropdownMenu.Trigger asChild>
-                            <button
-                              type="button"
-                              className="identity-menu-trigger"
-                              aria-label={t('identityCard.moreActions')}
-                              disabled={busy}
-                            >
-                              ⋯
-                            </button>
-                          </DropdownMenu.Trigger>
-                          <DropdownMenu.Portal>
-                            <DropdownMenu.Content className="identity-menu-content" sideOffset={5} align="end">
-                              {isBrowserBound && (
-                                <DropdownMenu.Item
-                                  className="identity-menu-item"
-                                  data-banned-menu-appeal={row.id}
-                                  disabled={busy || batchBusy || loading || !canOpenAppealBrowser || !!state?.recovery}
-                                  onSelect={() => {
-                                    if (summary?.quota_identity) {
-                                      void openAccountBrowser(
-                                        {account_id: row.id, expected_identity: summary.quota_identity},
-                                        'claude_ai',
-                                      );
-                                    }
-                                  }}
-                                >
-                                  {t('identities.ban.openAppealBrowserMenu')}
-                                </DropdownMenu.Item>
-                              )}
-                              <DropdownMenu.Item
-                                className="identity-menu-item"
-                                data-banned-menu-edit-note={row.id}
-                                disabled={blocked}
-                                onSelect={() => openBanEditor(row.id, row.name, summary?.email ?? null, 'edit_note')}
-                              >
-                                {t('identities.ban.editNoteMenu')}
-                              </DropdownMenu.Item>
-                              <DropdownMenu.Item
-                                className="identity-menu-item"
-                                data-banned-menu-restore={row.id}
-                                disabled={blocked}
-                                onSelect={() => void setAccountBanned(row.id, false, null, null, 'restore')}
-                              >
-                                {t('identities.ban.restoreMenu')}
-                              </DropdownMenu.Item>
-                              <DropdownMenu.Item
-                                className="identity-menu-item"
-                                data-banned-menu-details={row.id}
-                                disabled={busy || loading}
-                                onSelect={() => {
-                                  quotaOpenerRef.current =
-                                    document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                                  setSuppressQuotaRestoreFocus(false);
-                                  setQuotaDetails({
-                                    id: row.id,
-                                    name: row.name,
-                                    expectedIdentity: summary?.quota_identity || null,
-                                  });
-                                  setQuotaFeedback('');
-                                }}
-                              >
-                                {t('identities.ban.quotaDetailsMenu')}
-                              </DropdownMenu.Item>
-                              <DropdownMenu.Separator className="identity-menu-separator" />
-                              <DropdownMenu.Item
-                                className="identity-menu-item danger"
-                                data-banned-menu-delete={row.id}
-                                disabled={blocked}
-                                onSelect={() => confirmDelete(row)}
-                              >
-                                {t('identities.ban.deletePermanentlyMenu')}
-                              </DropdownMenu.Item>
-                            </DropdownMenu.Content>
-                          </DropdownMenu.Portal>
-                        </DropdownMenu.Root>
-                      </div>
-                      <IdentityName
-                        name={row.name}
-                        email={summary?.email}
-                        accountName={summary?.display_name}
-                        plan={summary?.plan}
-                        privacyMask={prefs.privacyMask}
-                        saved
-                        t={t}
-                      />
-                      <div className="identity-account identity-email-line saved">
-                        {summary?.email ? (
-                          <span className="identity-email" title={maskEmailAddress(summary.email, prefs.privacyMask)}>
-                            {maskEmailAddress(summary.email, prefs.privacyMask)}
-                          </span>
-                        ) : (
-                          <span className="identity-account-unknown">{t('identityCard.emailUnavailable')}</span>
-                        )}
-                      </div>
-                      <div className="identity-quota-stack identity-banned-stack">
-                        <div className="identity-quota-window identity-banned-info-window">
-                          <div className="identity-quota-copy">
-                            <strong>{reasonLabel}</strong>
-                            <span className="identity-quota-value">{bannedDateText}</span>
-                          </div>
-                          <span className="identity-banned-note" title={noteTitle}>
-                            {noteText}
-                          </span>
-                        </div>
-                        <div className="identity-quota-window identity-banned-route-window">
-                          <div className="identity-quota-copy">
-                            <strong>{t('identities.ban.proxyLabel')}</strong>
-                            <span className="identity-quota-value" title={proxyTitle}>
-                              {shownProxy}
-                            </span>
-                          </div>
-                          <span className="identity-banned-isolation">
-                            {t(isBrowserBound ? 'identities.ban.appealProfileReady' : 'identities.ban.cliSwitchBlocked')}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="identity-card-footer">
-                        {canOpenAppealBrowser ? (
-                          <Button
-                            variant="secondary"
-                            size="small"
-                            data-banned-appeal-browser={row.id}
-                            disabled={busy || batchBusy || loading || !!state?.recovery}
-                            onClick={() => {
-                              if (summary?.quota_identity) {
-                                void openAccountBrowser(
-                                  {account_id: row.id, expected_identity: summary.quota_identity},
-                                  'claude_ai',
-                                );
-                              }
-                            }}
-                          >
-                            {t('identities.ban.appealBrowserBtn')}
-                          </Button>
-                        ) : (
-                          <Button
-                            variant="secondary"
-                            size="small"
-                            data-banned-restore={row.id}
-                            disabled={blocked}
-                            onClick={() => void setAccountBanned(row.id, false, null, null, 'restore')}
-                          >
-                            {t('identities.ban.restoreShortBtn')}
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </IdentityCard>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
+      <BannedArchiveSection
+        bannedSectionRef={bannedSectionRef}
+        bannedRailRef={bannedRailRef}
+        bannedRecords={bannedRecords}
+        bannedMap={bannedMap}
+        state={state}
+        slotProxies={smartRelay.slotProxies}
+        focusedCardId={focusedCardId}
+        privacyMask={prefs.privacyMask}
+        open={bannedSectionOpen}
+        onToggleOpen={() => setBannedSectionOpen(v => !v)}
+        busy={busy}
+        blocked={blocked}
+        batchBusy={batchBusy}
+        loading={loading}
+        onOpenAppealBrowser={target => openAccountBrowser(target, 'claude_ai')}
+        onEditNote={(id, name, email) => openBanEditor(id, name, email, 'edit_note')}
+        onRestore={async id => { await setAccountBanned(id, false, null, null, 'restore'); }}
+        onOpenQuotaDetails={target => {
+          quotaOpenerRef.current =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          setSuppressQuotaRestoreFocus(false);
+          setQuotaDetails(target);
+          setQuotaFeedback('');
+        }}
+        onConfirmDelete={confirmDelete}
+      />
       <Disclosure
         className="identity-policy"
         triggerClassName="identity-policy-trigger"
@@ -3447,7 +2632,7 @@ export function IdentityPanel({
       </Disclosure>
       {state?.browser_warning && (
         <div className="identity-recovery" role="alert">
-          <span>{t(state.browser_warning)}</span>
+          <span>{tNativeError(state.browser_warning)}</span>
           <Button size="small" variant="secondary" disabled={blocked} onClick={() => void retryBrowser()}>
             {t('打开浏览器')}
           </Button>

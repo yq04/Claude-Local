@@ -1,4 +1,4 @@
-// [INPUT]: 有大小限制的配置原文及用户选择的清理类型。
+// [INPUT]: 有大小限制的配置原文、用户选择的清理类型与单一真源 `generated_specs::CLEANROOM_*`。
 // [OUTPUT]: 脱敏键名预览与账号凭据/归属缓存的窄替换文本；保护设备标识、诊断与 UI/实验状态；文件凭据保留 MCP/插件秘密。
 // [POS]: 清理的配置变换边界；不执行 shell，不返回密钥或代理地址。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -12,15 +12,7 @@ pub(super) enum EditKind {
     Npm,
     Git,
 }
-pub(super) const CREDENTIAL_KEYS: &[&str] = &[
-    "claudeAiOauth",
-    "trustedDeviceToken",
-    "organizationUuid",
-    "enterpriseGateway",
-    "designOauth",
-    "trustedDeviceEnrolledAfterRefusalAtMs",
-    "cloudSessionsOauth",
-];
+pub(super) const CREDENTIAL_KEYS: &[&str] = crate::generated_specs::CLEANROOM_CREDENTIAL_KEYS;
 fn sensitive_key(key: &str) -> bool {
     matches!(
         key.to_ascii_uppercase().as_str(),
@@ -32,73 +24,9 @@ fn sensitive_key(key: &str) -> bool {
             | "CLAUDE_CODE_OAUTH_TOKEN"
     ) || key.starts_with("ANTHROPIC_")
 }
-pub(super) const ACCOUNT_KEYS: &[&str] = &[
-    "oauthAccount",
-    "primaryApiKey",
-    "customApiKeyResponses",
-    "cachedFeatureFlags",
-    "cachedFeatureFlagsAt",
-    "cachedGrowthBookFeatures",
-    "cachedGrowthBookFeaturesAt",
-    "cachedGrowthBookFeaturesTimestamp",
-    "cachedStatsigGates",
-    "cachedDynamicConfigs",
-    "cachedArtifactRoster",
-    "cachedUsageUtilization",
-    "githubWebConnectionStatusCache",
-    "passesEligibilityCache",
-    "passesLastSeenByOrg",
-    "passesLastSeenRemaining",
-    "privacyCheckupCache",
-    "privacyCheckupShown",
-    "s1mAccessCache",
-    "additionalModelOptionsCache",
-    "additionalModelOptionsAnsweredAt",
-    "additionalModelCostsCache",
-    "artifactRosterDenied",
-    "modelAccessCache",
-    "orgModelDefaultCache",
-    "lastSeenOrgDefaultUpdatedAt",
-    "autoCompactWindowsCache",
-    "autoCompactOffer",
-    "lowerAutoWindowAskedOf",
-    "lowerAutoWindowAnsweredBy",
-    "lowerAutoWindowTriedOn",
-    "stopHoldSecondsByAccount",
-    "groveConfigCache",
-    "groveChoiceSeenAt",
-    "autoDefaultNoticeOnAccount",
-    "savedModelSuccessorShown",
-    "apiCreditLinkStatusCache",
-    "metricsStatusCache",
-    "metricsStatusCacheByPrincipal",
-    "unusedLimitResetStatusCache",
-    "managedSettingsNoticeSeenOrg",
-    "claudeCodeFirstTokenDate",
-    "fable51OrgPickMoveDone",
-    "fable51OrgPickMoveWaitingSince",
-    "fable52OrgPickMoveDone",
-    "fable52OrgPickMoveWaitingSince",
-    "hasAvailableSubscription",
-    "subscriptionNoticeCount",
-    "opusProMigrationComplete",
-    "sonnet1m45MigrationComplete",
-    "startupPrefetchedAt",
-    "cachedExtraUsageDisabledReason",
-    "clientDataCache",
-    "clientDataCacheSlots",
-    "claudeAiMcpEverConnected",
-    "penguinModeOrgEnabled",
-    "connectorOAuthCache",
-    "summonSidKey",
-];
-pub(super) const DESKTOP_CONFIG_KEYS: &[&str] = &[
-    "lastKnownAccountUuid",
-    "oauth:tokenCache",
-    "oauth:tokenCacheV2",
-    "dxt:allowlist:*",
-    "remote_uploads_migration_done_v1_*",
-];
+pub(super) const ACCOUNT_KEYS: &[&str] = crate::generated_specs::CLEANROOM_ACCOUNT_KEYS;
+pub(super) const DESKTOP_CONFIG_KEYS: &[&str] =
+    crate::generated_specs::CLEANROOM_DESKTOP_CONFIG_KEYS;
 pub(super) fn transform(text: &str, kind: EditKind) -> Result<(String, Vec<String>), String> {
     let mut names = Vec::new();
     if matches!(

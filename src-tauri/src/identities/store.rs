@@ -1,5 +1,5 @@
-// [INPUT]: SQLite 目录、用户策略、白名单源、已验收归档代次、认证加密与平台凭据桥。
-// [OUTPUT]: 有界主密钥读取、封禁归档账号 CLI 切入硬拦截与删卡孤儿清理、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、先暂存后切换、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、按可选工作区/会话范围捕获交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db` / `resolve_active_cli_http_proxy_in`）、统一 `sync_active_settings_proxy`（覆盖 `save_current`/同号快路径/`policy.settings==false`/`recover`/`recover_clean` 并剥离顶层点分代理键与写入完整 RFC1918/`.local` `NO_PROXY`）、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、删卡联动清理 `smart_relay_v1.json` 残留、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚（可经 `strictSlotIsolation:false` 退回告警）、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
+// [INPUT]: SQLite 目录、用户策略、白名单源、已验收归档代次、认证加密与平台凭据桥；切号五阶段委托 `switch_tx::SwitchTx<S>`，删卡级联委托 `unit_of_work::VaultUnitOfWork`。
+// [OUTPUT]: 有界主密钥读取、封禁归档账号 CLI 切入硬拦截、删卡统一经 `VaultUnitOfWork::cascade_delete_record` 零孤儿清理、`Store::switch_with_handoff_scope` 委托 `SwitchTx` Typestate 保证先落盘 `proxy_baseline` 再变更工作区、切号前纯后台守护进程优雅挂起（自动落盘 `adopt.json` 并保活脱离 Shell）、`empty`/`delete("current")` 隔离设备 ID 预置与 `save_current` 碰撞保护、按可选工作区/会话范围捕获交接检查点、`settings.local.json` 优先与 `proxy_baseline` 全局默认只读投影（`effective_global_proxy` / `effective_global_proxy_with_db` / `resolve_active_cli_http_proxy_in`）、统一 `sync_active_settings_proxy`、养号转正自动承接绑定浏览器代理并写入 `slot_proxies`、当前活跃正式账号 `apply_active_slot_proxy` 安全对齐、切号/退登/恢复期接入 `sanitize_desktop_residue_for_switch` 清理桌面残留、提交前 `verify_switch_isolation` 默认严格隔离校验阻断回滚、子代理隔离槽位忙锁/租约拒绝与轮换凭据单调回灌、单/双重故障干净恢复与真实阶段进度。
 // [POS]: 身份的文件事务；SQLite 与文件系统由恢复日志与切换前目录快照协调，优先自动自愈回滚，极端中断保底零丢数据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -9,16 +9,16 @@ use super::{
     private, Policy,
 };
 
-const PROXY_BASELINE_STATE_KEY: &str = "proxy_baseline";
+pub(super) const PROXY_BASELINE_STATE_KEY: &str = "proxy_baseline";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct ProxyBaselineSnapshot {
+pub(super) struct ProxyBaselineSnapshot {
     #[serde(default)]
-    settings_env: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(super) settings_env: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
-    settings_local_env: Option<serde_json::Map<String, serde_json::Value>>,
-    applied_slot_id: String,
-    applied_proxy: String,
+    pub(super) settings_local_env: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(super) applied_slot_id: String,
+    pub(super) applied_proxy: String,
 }
 
 impl ProxyBaselineSnapshot {
@@ -31,7 +31,7 @@ impl ProxyBaselineSnapshot {
             .filter(|m| !m.is_empty())
             .or_else(|| self.settings_env.clone().filter(|m| !m.is_empty()))
     }
-    fn effective_global_http_proxy(&self) -> Option<String> {
+    pub(super) fn effective_global_http_proxy(&self) -> Option<String> {
         self.settings_local_env
             .as_ref()
             .and_then(extract_http_proxy_from_env_map)
@@ -107,8 +107,7 @@ pub(crate) fn read_proxy_baseline_http_from_vault(vault: &Path) -> Option<Option
     Some(snap.effective_global_http_proxy())
 }
 
-pub(crate) const FULL_SAFE_NO_PROXY: &str =
-    "localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+pub(crate) const FULL_SAFE_NO_PROXY: &str = crate::generated_specs::FULL_SAFE_NO_PROXY;
 
 fn is_dotted_proxy_or_no_proxy_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
@@ -122,38 +121,8 @@ fn is_dotted_proxy_or_no_proxy_key(key: &str) -> bool {
     )
 }
 
-pub(crate) const PROTECTED_NO_PROXY_DOMAINS: &[&str] = &[
-    "claude.ai",
-    "anthropic.com",
-    "claude.com",
-    "claudeusercontent.com",
-    "claudemcpclient.com",
-    "claudemcpcontent.com",
-    "claudepages.dev",
-    "claude.site",
-    "claude.app",
-    "claude.dev",
-    "claude.new",
-    "claudestudio.com",
-    "claudeacademy.com",
-    "chatbotclaude.com",
-    "claude-media.com",
-    "servd-anthropic-website.b-cdn.net",
-    "anthropic-com.ghost.io",
-    "anthropic.auth0.com",
-    "anthropic.com.cdn.cloudflare.net",
-    "claude.ai.cdn.cloudflare.net",
-    "claude.com.cdn.cloudflare.net",
-    "ant.dev",
-    "antspace.dev",
-    "anthropic.dev",
-    "anthropic.team",
-    "clau.de",
-    "datadoghq.com",
-    "segment.com",
-    "anthropic-api.com",
-    "a-cdn.claude.ai",
-];
+pub(crate) const PROTECTED_NO_PROXY_DOMAINS: &[&str] =
+    crate::generated_specs::PROTECTED_NO_PROXY_DOMAINS;
 
 /// Parses a single lowercased `NO_PROXY` token into `(clean_host, has_port)`,
 /// supporting `[::1]`, `[::1]:port`, bare IPv6 `::1`, `host:port`, and leading `.` / `*.`.
@@ -401,7 +370,7 @@ impl Store {
         self.process_check.set(std::time::Instant::now());
         identity::ensure_stopped_in(self.vault.parent())
     }
-    fn slot_live_pids(&self, slot_dir: &Path) -> Vec<i32> {
+    pub(super) fn slot_live_pids(&self, slot_dir: &Path) -> Vec<i32> {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut procs = identity::running_processes();
         #[cfg(test)]
@@ -647,11 +616,16 @@ impl Store {
         let _ = self.collect_generations();
         Ok(true)
     }
-    fn persist_stage_summary(&self, id: &str, stage: &Stage, fallback_proxy: Option<String>) {
+    pub(super) fn persist_stage_summary(
+        &self,
+        id: &str,
+        stage: &Stage,
+        fallback_proxy: Option<String>,
+    ) {
         let sum = super::profile::summarize_stage_with_ledger(stage, &self.vault);
         self.persist_live_summary(id, sum, fallback_proxy);
     }
-    fn persist_live_summary(
+    pub(super) fn persist_live_summary(
         &self,
         id: &str,
         mut sum: super::profile::Summary,
@@ -667,7 +641,7 @@ impl Store {
         }
         let _ = self.db.set_summary(id, &sum);
     }
-    fn stopped_for_rollback(&self) -> Result<(), String> {
+    pub(super) fn stopped_for_rollback(&self) -> Result<(), String> {
         for attempt in 0..4 {
             match self.stopped() {
                 Ok(()) => return Ok(()),
@@ -692,7 +666,7 @@ impl Store {
         }
         native::identity_snapshot()
     }
-    fn keys(
+    pub(super) fn keys(
         &self,
         items: &[serde_json::Value],
         restore: bool,
@@ -786,7 +760,7 @@ impl Store {
     ) -> Result<(), String> {
         self.clear_inner(sources, reporter, phase, true)
     }
-    fn clear_for_rollback(
+    pub(super) fn clear_for_rollback(
         &self,
         sources: &[(usize, Source)],
         reporter: &Reporter,
@@ -945,7 +919,7 @@ impl Store {
         );
         Ok(())
     }
-    fn read_live_settings_proxy_env(
+    pub(super) fn read_live_settings_proxy_env(
         settings_path: &Path,
     ) -> Option<serde_json::Map<String, serde_json::Value>> {
         const ACTIVE_PROXY_KEYS: &[&str] = &[
@@ -1010,11 +984,11 @@ impl Store {
         Self::read_live_settings_proxy_env(&self.home.join(".claude/settings.local.json"))
             .or_else(|| Self::read_live_settings_proxy_env(&self.home.join(".claude/settings.json")))
     }
-    fn read_proxy_baseline(&self) -> Option<ProxyBaselineSnapshot> {
+    pub(super) fn read_proxy_baseline(&self) -> Option<ProxyBaselineSnapshot> {
         let raw = self.db.get(PROXY_BASELINE_STATE_KEY).ok().flatten()?;
         parse_proxy_baseline_raw(&raw)
     }
-    fn read_bound_browser_http_proxy(&self, identity_id: &str) -> Option<String> {
+    pub(super) fn read_bound_browser_http_proxy(&self, identity_id: &str) -> Option<String> {
         let app_dir = self.vault.parent()?;
         let slot = self.db.browser_for(identity_id).ok().flatten()?;
         let raw = crate::browser::read_slot_proxy(&app_dir.join("browser"), &slot)?;
@@ -1037,7 +1011,7 @@ impl Store {
         relay_cfg.slot_proxies.insert(id.to_string(), http_proxy);
         let _ = super::orchestrator::config::save_config(app_dir, &relay_cfg);
     }
-    fn save_proxy_baseline(
+    pub(super) fn save_proxy_baseline(
         &self,
         snapshot: Option<&ProxyBaselineSnapshot>,
     ) -> Result<(), String> {
@@ -1049,7 +1023,7 @@ impl Store {
             None => self.db.set_state(PROXY_BASELINE_STATE_KEY, ""),
         }
     }
-    fn restore_settings_proxy_env_baseline(
+    pub(super) fn restore_settings_proxy_env_baseline(
         &self,
         settings_path: &Path,
         baseline_env: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -1111,7 +1085,7 @@ impl Store {
             .map_err(problem)?;
         Ok(())
     }
-    fn restore_missing_settings_proxy_env(
+    pub(super) fn restore_missing_settings_proxy_env(
         &self,
         settings_path: &Path,
         preserved: &serde_json::Map<String, serde_json::Value>,
@@ -1162,7 +1136,7 @@ impl Store {
         }
         Ok(())
     }
-    fn align_settings_proxy_env(
+    pub(super) fn align_settings_proxy_env(
         &self,
         settings_path: &Path,
         proxy_url: &str,
@@ -1260,7 +1234,7 @@ impl Store {
         }
         Ok(())
     }
-    fn settings_has_proxy_env_keys(settings_path: &Path) -> bool {
+    pub(super) fn settings_has_proxy_env_keys(settings_path: &Path) -> bool {
         const PROXY_KEYS: &[&str] = &[
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -1298,7 +1272,7 @@ impl Store {
             })
         }) || obj.keys().any(|k| is_dotted_proxy_or_no_proxy_key(k))
     }
-    fn settings_proxy_aligned(settings_path: &Path, expected_proxy: &str) -> bool {
+    pub(super) fn settings_proxy_aligned(settings_path: &Path, expected_proxy: &str) -> bool {
         const ALIGN_KEYS: &[&str] = &[
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -1389,7 +1363,7 @@ impl Store {
             .unwrap_or("");
         has_full_safe_no_proxy(np_upper) && has_full_safe_no_proxy(np_lower)
     }
-    fn prospective_empty_device_id(&self) -> Result<(String, Option<String>), String> {
+    pub(super) fn prospective_empty_device_id(&self) -> Result<(String, Option<String>), String> {
         if let Some(promo_id) = self
             .db
             .get("browser.promotion")?
@@ -1429,7 +1403,7 @@ impl Store {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     }
-    fn stamp_isolated_device_identity(&self, record_id: &str) -> Result<(), String> {
+    pub(super) fn stamp_isolated_device_identity(&self, record_id: &str) -> Result<(), String> {
         if !super::valid_id(record_id) {
             return Ok(());
         }
@@ -1481,7 +1455,7 @@ impl Store {
         }
         Ok(())
     }
-    fn read_strict_slot_isolation(app_dir: &Path) -> bool {
+    pub(super) fn read_strict_slot_isolation(app_dir: &Path) -> bool {
         let path = app_dir.join("smart_relay_v1.json");
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return true;
@@ -1500,7 +1474,7 @@ impl Store {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true)
     }
-    fn verify_switch_isolation(
+    pub(super) fn verify_switch_isolation(
         &self,
         target: &str,
         _policy: &Policy,
@@ -1598,7 +1572,7 @@ impl Store {
         }
         Ok(None)
     }
-    fn restore(
+    pub(super) fn restore(
         &self,
         stage: &Stage,
         sources: &[(usize, Source)],
@@ -1848,7 +1822,16 @@ impl Store {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn delete(&mut self, id: &str, policy: &Policy, reporter: &Reporter) -> Result<(), String> {
+        self.delete_with_cascade(id, policy, reporter).map(|_| ())
+    }
+    pub(super) fn delete_with_cascade(
+        &mut self,
+        id: &str,
+        policy: &Policy,
+        reporter: &Reporter,
+    ) -> Result<Option<String>, String> {
         if self.db.get("recovery")?.is_some() {
             return Err("请先恢复未完成的身份切换。".into());
         }
@@ -1945,12 +1928,15 @@ impl Store {
             }
             crate::cleaner::file_io::rename_retry(&path, &trash).map_err(problem)?;
             private::sync_parent(&trash);
-            let was_active_card = self.db.get("active")?.as_deref() == Some(id);
-            if let Err(e) = self.db.forget(id) {
-                let _ = crate::cleaner::file_io::rename_retry(&trash, &path);
-                return Err(e);
-            }
-            if was_active_card {
+            let uow = super::unit_of_work::VaultUnitOfWork::new(self.vault.parent(), &self.vault);
+            let cascade = match uow.cascade_delete_record(&mut self.db, id) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let _ = crate::cleaner::file_io::rename_retry(&trash, &path);
+                    return Err(e);
+                }
+            };
+            if cascade.was_active_card {
                 if let Some(ref prev_base) = self.read_proxy_baseline() {
                     if prev_base.applied_slot_id == id {
                         let settings_path = self.home.join(".claude/settings.json");
@@ -1974,20 +1960,15 @@ impl Store {
                     }
                 }
             }
-            if let Some(ref slot_dir) = idle_slot_dir {
-                let _ = super::orchestrator::remove_idle_slot_dir(slot_dir);
-            }
-            if let Some(app_dir) = self.vault.parent() {
-                super::orchestrator::config::remove_account_entries(app_dir, id);
-            }
-            super::banned::remove_record_entry(&self.vault, id);
             // 数据库提交后，这个仅由自身命名的加密文件可安全回收；失败留待下次回收。
             crate::cleaner::file_io::remove_file_retry(&trash)
                 .map_err(|_| "身份已从目录移除，但暂存文件回收失败；请重新打开面板。")?;
             private::sync_parent(&trash);
+            reporter.log("verify", "ok", "所选本地身份已直接删除。", 1, Some(1));
+            return Ok(cascade.orphaned_quota_identity);
         }
         reporter.log("verify", "ok", "所选本地身份已直接删除。", 1, Some(1));
-        Ok(())
+        Ok(None)
     }
     pub fn save_current(
         &mut self,
@@ -2073,558 +2054,7 @@ impl Store {
         reporter: &Reporter,
         scope: super::handoff::HandoffScope<'_>,
     ) -> Result<(), String> {
-        self.last_handoff = None;
-        if self.db.get("recovery")?.is_some() {
-            return Err("请先恢复未完成的身份切换。".into());
-        }
-        if target != "empty" && super::banned::load_ids_strict(&self.vault)?.contains(target) {
-            return Err(
-                "该账号已移入封禁归档区；如需切入 CLI，请先在封禁归档区将其恢复为正常账号。"
-                    .into(),
-            );
-        }
-        #[cfg(not(test))]
-        let _ = crate::cleaner::park_if_only_background_in(self.vault.parent());
-        #[cfg(test)]
-        if identity::root().ok().as_ref() == Some(&self.home) {
-            let _ = crate::cleaner::park_if_only_background_in(self.vault.parent());
-        }
-        if target != "empty" {
-            let target_rec = self.record(target)?;
-            if let Some(app_dir) = self.vault.parent() {
-                let slot_dir = app_dir.join("cli-slots").join(target);
-                if slot_dir.exists() {
-                    if !self.slot_live_pids(&slot_dir).is_empty()
-                        || super::orchestrator::slot_lease_fresh_by_mtime(&slot_dir)
-                    {
-                        return Err("relay.error.targetSlotBusy".into());
-                    }
-                    if !slot_dir.join(".slot-drifted").exists() {
-                        match self.sync_slot_credentials(target, &slot_dir) {
-                            Ok(_) => {
-                                super::orchestrator::scrub_idle_slot_artifacts(&slot_dir);
-                                if let Some(acct_key) = target_rec.account_key.as_deref() {
-                                    let _ = super::usage::collect_slot_usage(
-                                        &self.vault,
-                                        &slot_dir,
-                                        acct_key,
-                                    );
-                                }
-                            }
-                            Err(err) if err == "relay.error.slotCredentialDrift" => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-            }
-        }
-        reporter.log("validate", "running", "正在核对当前身份。", 0, None);
-        let live_key = super::catalog::live_key(&self.home, &self.key)?;
-        reporter.log("validate", "ok", "当前本地身份已核对。", 1, Some(1));
-        if target != "empty" && live_key.is_some() && self.record(target)?.account_key == live_key {
-            // 当前账号仍是最新状态；避免用自己的旧快照覆盖当前刷新过的登录。
-            self.stamp_isolated_device_identity(target)?;
-            let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
-            reporter.log("commit", "running", "正在保存当前身份选择。", 0, Some(1));
-            self.db.complete(target)?;
-            self.sync_active_settings_proxy(Some(target))?;
-            self.db.compact()?;
-            super::usage::commit_switch_boundary(&self.vault, &self.home, live_key.as_deref());
-            let _ = self.collect_generations();
-            reporter.log("commit", "ok", "当前身份选择已保存。", 1, Some(1));
-            reporter.log("verify", "ok", "当前身份已经是所选身份。", 1, Some(1));
-            return Ok(());
-        }
-        let incoming = if target == "empty" {
-            None
-        } else {
-            reporter.log(
-                "verify_archive",
-                "running",
-                "正在验收目标身份归档。",
-                0,
-                None,
-            );
-            let stage = self.load(&self.record(target)?)?;
-            reporter.log(
-                "verify_archive",
-                "ok",
-                "目标身份归档已完整验收。",
-                1,
-                Some(1),
-            );
-            Some(stage)
-        };
-        // The outgoing account may be an unsaved Pro account while promotion has
-        // reserved a warming ID. Never assign that reservation to the outgoing archive.
-        self.suppress_browser_draft = self.suppress_browser_draft
-            || (self.db.get("browser.promotion")?.is_some()
-                && self.db.get("active")?.as_deref() != Some("empty"));
-        let outgoing_result = self.save_verified(name, policy, reporter);
-        self.suppress_browser_draft = false;
-        let outgoing = outgoing_result?;
-        let record = outgoing.record;
-        let outgoing_manifest = outgoing.manifest;
-        let pre_snap = self.db.snapshot_before_switch(&record.id, target)?;
-        if let Err(error) = self.db.pending(&record, target) {
-            self.remove_unreferenced_archive_now(&record.archive);
-            let _ = self.collect_generations();
-            return Err(error);
-        }
-        let current = Self::selected_manifest(&outgoing_manifest, policy);
-        let next = incoming
-            .as_ref()
-            .map(|s| Self::selected(s, policy))
-            .unwrap_or_default();
-        let settings_path = self.home.join(".claude/settings.json");
-        let settings_local_path = self.home.join(".claude/settings.local.json");
-        let outgoing_ledger = super::profile::read_ledger_root(&self.vault);
-        let outgoing_live = super::profile::read_live_with_ledger(
-            &self.home,
-            &self.vault,
-            outgoing_ledger.as_ref(),
-        );
-        let outgoing_live_proxy = outgoing_live.proxy.clone();
-        let outgoing_summary = super::profile::Summary::from_current(&outgoing_live);
-        let active_proxy_baseline = self.read_proxy_baseline();
-        let promotion_id = if target == "empty" {
-            self.db
-                .get("browser.promotion")
-                .ok()
-                .flatten()
-                .filter(|id| super::valid_id(id))
-        } else {
-            None
-        };
-        let pre_switch_live_settings_env = Self::read_live_settings_proxy_env(&settings_path);
-        let pre_switch_live_settings_local_env =
-            Self::read_live_settings_proxy_env(&settings_local_path);
-        let baseline_settings_env = if let Some(ref base) = active_proxy_baseline {
-            base.settings_env.clone()
-        } else {
-            pre_switch_live_settings_env.clone()
-        };
-        let baseline_settings_local_env = if let Some(ref base) = active_proxy_baseline {
-            base.settings_local_env.clone()
-        } else {
-            pre_switch_live_settings_local_env.clone()
-        };
-        let baseline_global_proxy = baseline_settings_local_env
-            .clone()
-            .filter(|m| !m.is_empty())
-            .or_else(|| baseline_settings_env.clone().filter(|m| !m.is_empty()));
-        let baseline_global_http = baseline_global_proxy
-            .as_ref()
-            .and_then(extract_http_proxy_from_env_map);
-        let incoming_slot_proxy = if target != "empty" {
-            self.vault.parent().and_then(|app_dir| {
-                let relay_cfg = super::orchestrator::config::load_config(app_dir);
-                relay_cfg
-                    .slot_proxies
-                    .get(target)
-                    .and_then(|raw| super::orchestrator::config::normalize_proxy_to_http(raw))
-            })
-        } else if let Some(ref promo_id) = promotion_id {
-            self.read_bound_browser_http_proxy(promo_id)
-                .filter(|promo_http| {
-                    !policy.settings
-                        || super::orchestrator::config::exit_key(Some(promo_http.as_str()))
-                            != super::orchestrator::config::exit_key(
-                                baseline_global_http.as_deref(),
-                            )
-                })
-        } else {
-            None
-        };
-        let pre_switch_proxy = if target != "empty" {
-            baseline_global_proxy.clone()
-        } else {
-            None
-        };
-        let next_proxy_baseline = incoming_slot_proxy
-            .as_ref()
-            .map(|proxy| ProxyBaselineSnapshot {
-                settings_env: baseline_settings_env.clone(),
-                settings_local_env: baseline_settings_local_env.clone(),
-                applied_slot_id: promotion_id
-                    .clone()
-                    .unwrap_or_else(|| target.to_string()),
-                applied_proxy: proxy.clone(),
-            });
-        let mut mutated = false;
-        let mut proxy_env_mutated = false;
-        let mut handoff_draft: Option<super::handoff::HandoffDraft> = None;
-        let mut committed_handoff: Option<(PathBuf, PathBuf)> = None;
-        let result: Result<(), String> = (|| {
-            self.stopped()?;
-            // Capture outgoing requests against the verified live HMAC identity before
-            // cleanup can rewrite shared project-session attribution markers.
-            super::usage::collect_before_switch(&self.vault, &self.home, live_key.as_deref());
-            let mut extra_exact: Vec<String> = Vec::new();
-            if let Some(ref email) = outgoing_live.email {
-                extra_exact.push(email.clone());
-            }
-            if let Some(ref org) = outgoing_live.organization {
-                extra_exact.push(org.clone());
-            }
-            if let Some(ref qid) = outgoing_live.quota_identity {
-                extra_exact.push(qid.clone());
-            }
-            if let Some(ref lk) = live_key {
-                extra_exact.push(lk.clone());
-            }
-            let mut extra_aliases: Vec<String> = vec![name.to_string()];
-            if let Some(ref n) = outgoing_live.display_name {
-                extra_aliases.push(n.clone());
-            }
-            if let Some(ref org) = outgoing_live.organization {
-                extra_aliases.push(org.clone());
-            }
-            if let Ok(recs) = self.db.records() {
-                for r in recs {
-                    extra_aliases.push(r.name);
-                }
-            }
-            handoff_draft = super::handoff::capture_handoff_draft(
-                &self.home,
-                &extra_exact,
-                &extra_aliases,
-                scope,
-            );
-            for (source, stamp) in outgoing_manifest
-                .sources
-                .iter()
-                .zip(&outgoing_manifest.fingerprints)
-            {
-                if matches!(source.category.as_str(), "account" | "settings")
-                    && identity::fingerprint(&source.path)? != *stamp
-                {
-                    return Err("身份数据发生变化；未切换身份。".into());
-                }
-            }
-            #[cfg(test)]
-            if self.fail_before_clear {
-                return Err("fixture pre-clear abort".into());
-            }
-            mutated = true;
-            let mut clear_list = current.clone();
-            for item in &next {
-                if item.1.keys.is_empty() && !clear_list.iter().any(|(_, c)| c.path == item.1.path)
-                {
-                    clear_list.push(item.clone());
-                }
-            }
-            self.clear(&clear_list, reporter, "clear")?;
-            identity::clear_stale_locks(&self.home);
-            #[cfg(test)]
-            if self.fail_after_clear {
-                return Err("fixture rollback".into());
-            }
-            if cfg!(target_os = "macos") || !outgoing_manifest.credentials.is_empty() {
-                reporter.log(
-                    "credentials",
-                    "running",
-                    "正在清除当前本地登录凭据。",
-                    0,
-                    None,
-                );
-                self.keys(&outgoing_manifest.credentials, false, policy)?;
-                reporter.log("credentials", "ok", "当前本地登录凭据已清除。", 1, Some(1));
-            } else {
-                self.keys(&outgoing_manifest.credentials, false, policy)?;
-            }
-            if let Some(stage) = incoming.as_ref() {
-                self.restore(stage, &next, policy, reporter, "restore", false)?;
-            }
-            reporter.log(
-                "cleanroom",
-                "running",
-                "正在执行净室隔离与出口对齐。",
-                0,
-                None,
-            );
-            let mut cleanroom_warning = false;
-            // Persist proxy baseline BEFORE mutating live settings(.local).json so a mid-switch
-            // crash can never mistake the incoming slot proxy for the global baseline on recovery.
-            let next_proxy_baseline_encoded = match next_proxy_baseline.as_ref() {
-                Some(snap) => Some(serde_json::to_string(snap).map_err(problem)?),
-                None => None,
-            };
-            if let Some(ref encoded) = next_proxy_baseline_encoded {
-                self.db.set_state(PROXY_BASELINE_STATE_KEY, encoded)?;
-            }
-            if let Some(ref preserved) = pre_switch_proxy {
-                if self
-                    .restore_missing_settings_proxy_env(&settings_path, preserved)
-                    .is_err()
-                {
-                    cleanroom_warning = true;
-                }
-            }
-            if let Some(ref norm_proxy) = incoming_slot_proxy {
-                proxy_env_mutated = true;
-                if self
-                    .align_settings_proxy_env(&settings_path, norm_proxy)
-                    .is_err()
-                {
-                    cleanroom_warning = true;
-                }
-                if Self::settings_has_proxy_env_keys(&settings_local_path)
-                    && self
-                        .align_settings_proxy_env(&settings_local_path, norm_proxy)
-                        .is_err()
-                {
-                    cleanroom_warning = true;
-                }
-            } else if let Some(ref prev_base) = active_proxy_baseline {
-                if Self::settings_proxy_aligned(&settings_local_path, &prev_base.applied_proxy) {
-                    proxy_env_mutated = true;
-                    if self
-                        .restore_settings_proxy_env_baseline(
-                            &settings_local_path,
-                            prev_base.settings_local_env.as_ref(),
-                        )
-                        .is_err()
-                    {
-                        cleanroom_warning = true;
-                    }
-                }
-                if Self::settings_proxy_aligned(&settings_path, &prev_base.applied_proxy) {
-                    proxy_env_mutated = true;
-                    if self
-                        .restore_settings_proxy_env_baseline(
-                            &settings_path,
-                            prev_base.settings_env.as_ref(),
-                        )
-                        .is_err()
-                    {
-                        cleanroom_warning = true;
-                    }
-                }
-            }
-            if identity::maintain_account_caches_report(&self.home).is_err() {
-                cleanroom_warning = true;
-            }
-            if identity::sanitize_desktop_residue_for_switch(&self.home).is_err() {
-                cleanroom_warning = true;
-            }
-            let pending_empty_device_id = if target != "empty" {
-                self.stamp_isolated_device_identity(target)?;
-                None
-            } else {
-                let (next_id, pending_id) = self.prospective_empty_device_id()?;
-                self.stamp_isolated_device_identity(&next_id)?;
-                pending_id
-            };
-            let pre_commit_warning = self.verify_switch_isolation(
-                target,
-                policy,
-                &settings_path,
-                incoming_slot_proxy.as_deref(),
-            )?;
-            let strict_isolation = self
-                .vault
-                .parent()
-                .is_none_or(Self::read_strict_slot_isolation);
-            if let Some(err_msg) = pre_commit_warning {
-                if strict_isolation {
-                    return Err(err_msg.into());
-                }
-                cleanroom_warning = true;
-            }
-            if cleanroom_warning {
-                reporter.log(
-                    "cleanroom",
-                    "warning",
-                    "代理出口对齐未完全成功，请检查设置。",
-                    1,
-                    Some(1),
-                );
-            } else {
-                reporter.log(
-                    "cleanroom",
-                    "ok",
-                    "已完成净室隔离与出口对齐。",
-                    1,
-                    Some(1),
-                );
-            }
-            reporter.log(
-                "commit",
-                "running",
-                "正在提交身份与浏览器选择。",
-                0,
-                Some(1),
-            );
-            let next_account = if target == "empty" {
-                None
-            } else {
-                self.record(target)?.account_key
-            };
-            let baseline_state_val = next_proxy_baseline_encoded.as_deref().unwrap_or("");
-            self.db.complete_with_pending_and_state(
-                target,
-                pending_empty_device_id.as_deref(),
-                &[(PROXY_BASELINE_STATE_KEY, Some(baseline_state_val))],
-            )?;
-            if let (Some(app_dir), Some(draft)) = (self.vault.parent(), handoff_draft.as_ref()) {
-                if let Ok(paths) = super::handoff::commit_handoff_draft(app_dir, draft) {
-                    committed_handoff = Some(paths);
-                }
-            }
-            if target == "empty" {
-                super::usage::commit_empty_login_boundary(&self.vault, &self.home);
-            } else {
-                super::usage::commit_switch_boundary(
-                    &self.vault,
-                    &self.home,
-                    next_account.as_deref(),
-                );
-            }
-            if !record.empty {
-                self.persist_live_summary(&record.id, outgoing_summary, outgoing_live_proxy);
-            }
-            if let Some(stage) = incoming.as_ref() {
-                self.persist_stage_summary(
-                    target,
-                    stage,
-                    super::profile::read(&self.home).proxy,
-                );
-            }
-            reporter.log("commit", "ok", "身份与浏览器选择已提交。", 1, Some(1));
-            Ok(())
-        })();
-        if let Err(error) = result {
-            if !mutated {
-                reporter.log(
-                    "rollback",
-                    "running",
-                    "身份未修改，正在撤销切换记录。",
-                    0,
-                    Some(1),
-                );
-                self.db.abort_pending(&pre_snap, &record.id, target)?;
-                self.remove_unreferenced_archive_now(&record.archive);
-                let _ = self.collect_generations();
-                reporter.log("rollback", "ok", "原身份选择已保留。", 1, Some(1));
-                return Err(error);
-            }
-            reporter.log("rollback", "running", "切换失败，正在恢复原身份。", 0, None);
-            #[cfg(windows)]
-            if identity::root().ok().as_ref() == Some(&self.home) {
-                crate::cleaner::wait_claude_workspace_handles_released(&self.home, 400);
-            }
-            if self.stopped_for_rollback().is_ok() {
-                let rollback = (|| -> Result<(), String> {
-                    let outgoing = self.load(&record)?;
-                    self.clear_for_rollback(&next, reporter)?;
-                    self.clear_for_rollback(&current, reporter)?;
-                    identity::clear_stale_locks(&self.home);
-                    let live = self.snapshot_keys()?;
-                    self.keys(&live, false, &outgoing.manifest.policy)?;
-                    self.restore(
-                        &outgoing,
-                        &current,
-                        &outgoing.manifest.policy,
-                        reporter,
-                        "rollback",
-                        true,
-                    )?;
-                    let _ = identity::maintain_account_caches(&self.home);
-                    let _ = identity::sanitize_desktop_residue_for_switch(&self.home);
-                    if proxy_env_mutated {
-                        let _ = self.restore_settings_proxy_env_baseline(
-                            &settings_path,
-                            pre_switch_live_settings_env.as_ref(),
-                        );
-                        if Self::settings_has_proxy_env_keys(&settings_local_path)
-                            || pre_switch_live_settings_local_env.is_some()
-                        {
-                            let _ = self.restore_settings_proxy_env_baseline(
-                                &settings_local_path,
-                                pre_switch_live_settings_local_env.as_ref(),
-                            );
-                        }
-                    }
-                    let _ = self.save_proxy_baseline(active_proxy_baseline.as_ref());
-                    if !record.empty {
-                        self.stamp_isolated_device_identity(&record.id)?;
-                    }
-                    if super::catalog::live_key(&self.home, &self.key)? != live_key {
-                        return Err("身份归档读写或验证失败；请保留暂存文件并重试。".into());
-                    }
-                    if pre_snap.prior_record.is_none() {
-                        self.db.abort_pending(&pre_snap, &record.id, target)?;
-                        self.remove_unreferenced_archive_now(&record.archive);
-                    } else {
-                        self.db.complete(&record.id)?;
-                        let _ = self.db.compact();
-                        if let Some(ref prior) = pre_snap.prior_record {
-                            if prior.archive != record.archive {
-                                self.remove_unreferenced_archive_now(&prior.archive);
-                            }
-                        }
-                        if record.empty {
-                            self.remove_unreferenced_archive_now(&record.archive);
-                        }
-                    }
-                    let _ = self.collect_generations();
-                    Ok(())
-                })();
-                if rollback.is_ok() {
-                    reporter.log("rollback", "ok", "已恢复切换前的身份。", 1, Some(1));
-                    return Err(format!("{error} 已恢复切换前的身份。"));
-                }
-            }
-            reporter.log(
-                "rollback",
-                "error",
-                "自动恢复未完成，原身份已暂存。",
-                0,
-                None,
-            );
-            return Err(format!("{error} 原身份已暂存，请使用恢复操作。"));
-        }
-        self.last_handoff = committed_handoff;
-        self.db.compact()?;
-        if let Some(ref prior) = pre_snap.prior_record {
-            if prior.archive != record.archive {
-                self.remove_unreferenced_archive_now(&prior.archive);
-            }
-        }
-        if record.empty {
-            self.remove_unreferenced_archive_now(&record.archive);
-        }
-        if !record.empty {
-            self.finish_warming_promotion(&record.id)?;
-        }
-        // 目录已提交后才回收旧代次；回收失败保留加密文件，不把成功切换报为失败。
-        let _ = self.collect_generations();
-        reporter.log(
-            "verify",
-            "running",
-            "正在核验切换后的身份与隔离配置。",
-            0,
-            None,
-        );
-        let verify_warning = self.verify_switch_isolation(
-            target,
-            policy,
-            &settings_path,
-            incoming_slot_proxy.as_deref(),
-        )?;
-        if let Some(warn_msg) = verify_warning {
-            reporter.log("verify", "warning", warn_msg, 1, Some(1));
-        } else {
-            reporter.log(
-                "verify",
-                "ok",
-                "切换后身份、凭据与隔离设备标识核验通过。",
-                1,
-                Some(1),
-            );
-        }
-        Ok(())
+        super::switch_tx::SwitchTx::execute(self, target, name, policy, reporter, scope)
     }
     pub(super) fn sync_active_settings_proxy(
         &mut self,
@@ -2758,7 +2188,7 @@ impl Store {
         let _rec = self.record(&active_id)?;
         self.sync_active_settings_proxy(Some(&active_id))
     }
-    fn finish_warming_promotion(&mut self, id: &str) -> Result<(), String> {
+    pub(super) fn finish_warming_promotion(&mut self, id: &str) -> Result<(), String> {
         let was_warming = self
             .db
             .get("browser.promotion")

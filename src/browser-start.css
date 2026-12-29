@@ -3,6 +3,8 @@
  * [POS]: 仅由 `src/browser-start.tsx` 导入，不进入主桌面应用包，不改动 `src/style.css` L1250-1298 或现有 `.verification-banner` 高度契约。
  * [PROTOCOL]: 变更时更新此头部，然后检查 `src/CLAUDE.md`
  */
+
+@layer features {
 .verification-blocking-alert {
   margin: 0;
   padding: 16px 20px;
@@ -276,4 +278,5 @@
   .verification-cross-context {
     padding: 12px 16px;
   }
+}
 }

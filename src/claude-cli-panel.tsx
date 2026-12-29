@@ -6,8 +6,8 @@
  */
 import {useEffect, useRef, useState} from 'react';
 import {Button} from 'cromma-ui';
-import {invoke} from '@tauri-apps/api/core';
-import {useI18n} from './i18n';
+import {invokeCommand} from './ipc/client';
+import {useI18n, tNativeError} from './i18n';
 import {usePageRefresh} from './app-events';
 import {CleanupActivity, useCleanupActivity} from './cleaner-activity';
 import {
@@ -70,7 +70,7 @@ export function ClaudeCliPanel({
   async function read() {
     setLoading(true);
     try {
-      setStatus(await invoke<Status>('claude_cli_read'));
+      setStatus(await invokeCommand<'claude_cli_read', Status>('claude_cli_read'));
       setReadError('');
     } catch (e) {
       setReadError(String(e));
@@ -81,7 +81,7 @@ export function ClaudeCliPanel({
 
   async function copyClipboardText(text: string): Promise<boolean> {
     try {
-      await invoke('copy_result', {text});
+      await invokeCommand('copy_result', {text});
       return true;
     } catch {
       try {
@@ -116,7 +116,7 @@ export function ClaudeCliPanel({
     if (selected === 'check') {
       try {
         setUpdate(null);
-        const result = await invoke<UpdateStatus>('claude_cli_check');
+        const result = await invokeCommand<'claude_cli_check', UpdateStatus>('claude_cli_check');
         setStatus(result.current);
         setUpdate(result);
       } catch (e) {
@@ -130,7 +130,7 @@ export function ClaudeCliPanel({
     const onProgress = activity.start('cli');
     try {
       setUpdate(null);
-      const result = await invoke<Status>('claude_cli_manage', {action: 'update', onProgress});
+      const result = await invokeCommand<'claude_cli_manage', Status>('claude_cli_manage', {action: 'update', onProgress});
       setStatus(result);
       activity.finish(true, 'cli.updated');
     } catch (e) {
@@ -150,7 +150,7 @@ export function ClaudeCliPanel({
     try {
       const recentCwd = getRelayLaunchDirs()[0] || null;
       const relayCfg = getSmartRelayConfig();
-      const res = await invoke<{cwd?: string | null}>('identities_launch_relay_cli', {
+      const res = await invokeCommand<'identities_launch_relay_cli', {cwd?: string | null}>('identities_launch_relay_cli', {
         cwd: recentCwd,
         autoContinue: relayCfg.autoContinueOnRelay,
       });
@@ -234,7 +234,7 @@ export function ClaudeCliPanel({
       ) : null}
       {relayNotice && (
         <p className="cleanup-feedback cli-update-feedback" role="status">
-          <span>{t(relayNotice)}</span>
+          <span>{tNativeError(relayNotice)}</span>
           <Button variant="ghost" size="small" type="button" onClick={() => setRelayNotice('')}>{t('关闭记录')}</Button>
         </p>
       )}
@@ -246,10 +246,10 @@ export function ClaudeCliPanel({
       )}
       {error && (
         <p role="alert" className="cleanup-feedback error">
-          {t(error)}
+          {tNativeError(error)}
         </p>
       )}
-      {readError && <p role="alert" className="cleanup-feedback error">{t(readError)}</p>}
+      {readError && <p role="alert" className="cleanup-feedback error">{tNativeError(readError)}</p>}
       <CleanupActivity activity={activity.state} />
     </section>
   );

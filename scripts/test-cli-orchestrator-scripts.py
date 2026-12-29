@@ -6016,7 +6016,7 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
 
                 # H06 regression: Relay 30-domain + parent-domain (`cloudflare.net`, `.b-cdn.net`) + IPv6 `::1` NO_PROXY parity across PS 5.1 & PS 7
                 relay_src = RELAY_PS1.read_text(encoding="utf-8-sig")
-                np_start = relay_src.index("$script:RelayFullNoProxy =")
+                np_start = relay_src.index("# === BEGIN GENERATED SPEC:full_safe_no_proxy ===")
                 np_end = relay_src.index("function Read-MergedUserSettingsForProxy")
                 np_check = "\n".join([
                     relay_src[np_start:np_end],
@@ -6094,7 +6094,7 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
         rust_src = (repo_root / "src-tauri" / "src" / "identities" / "store.rs").read_text(encoding="utf-8")
         ts_src = (repo_root / "src" / "risk-clash-template.ts").read_text(encoding="utf-8")
 
-        ps_block = re.search(r"\$script:RelayProtectedNoProxyDomains\s*=\s*@\((.*?)\)", ps_src, re.S)
+        ps_block = re.search(r"\$script:ProtectedNoProxyDomains\s*=\s*@\((.*?)\)", ps_src, re.S)
         self.assertIsNotNone(ps_block)
         ps_domains = re.findall(r"'([^']+)'", ps_block.group(1))
 
@@ -6103,16 +6103,27 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
             rust_src,
             re.S,
         )
+        if rust_block is None and "crate::generated_specs::PROTECTED_NO_PROXY_DOMAINS" in rust_src:
+            gen_rs_src = (repo_root / "src-tauri" / "src" / "generated_specs.rs").read_text(encoding="utf-8")
+            rust_block = re.search(
+                r"pub\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+                gen_rs_src,
+                re.S,
+            )
         self.assertIsNotNone(rust_block)
         rust_domains = re.findall(r'"([^"]+)"', rust_block.group(1))
 
         ts_core_block = re.search(r"export\s+const\s+ANTHROPIC_CORE_DOMAINS\s*=\s*\[(.*?)\]\s*as\s+const;", ts_src, re.S)
         ts_np_block = re.search(r"export\s+const\s+PROTECTED_NO_PROXY_DOMAINS\s*=\s*\[(.*?)\]\s*as\s+const;", ts_src, re.S)
-        self.assertIsNotNone(ts_core_block)
-        self.assertIsNotNone(ts_np_block)
-        ts_core = re.findall(r"'([^']+)'", ts_core_block.group(1))
-        ts_extra = re.findall(r"'([^']+)'", ts_np_block.group(1))
-        ts_domains = (ts_core if "...ANTHROPIC_CORE_DOMAINS" in ts_np_block.group(1) else []) + ts_extra
+        if ts_core_block is not None and ts_np_block is not None:
+            ts_core = re.findall(r"'([^']+)'", ts_core_block.group(1))
+            ts_extra = re.findall(r"'([^']+)'", ts_np_block.group(1))
+            ts_domains = (ts_core if "...ANTHROPIC_CORE_DOMAINS" in ts_np_block.group(1) else []) + ts_extra
+        else:
+            gen_ts_src = (repo_root / "src" / "generated" / "specs.ts").read_text(encoding="utf-8")
+            gen_block = re.search(r"export\s+const\s+SPEC_PROTECTED_NO_PROXY_DOMAINS\s*=\s*\[(.*?)\]\s*as\s+const;", gen_ts_src, re.S)
+            self.assertIsNotNone(gen_block)
+            ts_domains = re.findall(r'"([^"]+)"', gen_block.group(1))
 
         self.assertEqual(len(ps_domains), 30)
         self.assertEqual(len(rust_domains), 30)
@@ -6623,10 +6634,13 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
         repo_root = SCRIPTS_DIR.parent
         slots_rs = (repo_root / "src-tauri" / "src" / "identities" / "orchestrator" / "slots.rs").read_text(encoding="utf-8")
         m_slots = re.search(r"const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER:\s*&\[&str\]\s*=\s*&\[(.*?)\];", slots_rs, re.S)
+        if m_slots is None and "crate::generated_specs::BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER" in slots_rs:
+            gen_rs_src = (repo_root / "src-tauri" / "src" / "generated_specs.rs").read_text(encoding="utf-8")
+            m_slots = re.search(r"pub\s+const\s+BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER:\s*&\[&str\]\s*=\s*&\[(.*?)\];", gen_rs_src, re.S)
         self.assertIsNotNone(m_slots)
         expected_benign = set(re.findall(r'"([A-Z0-9_]+)"', m_slots.group(1)))
         self.assertEqual(len(expected_benign), 22)
-        m_sub = re.search(r"\$benignSlotClaudeEnvUpper\s*=\s*@\((.*?)\)", subagent_text, re.S)
+        m_sub = re.search(r"\$script:BenignSlotClaudeCodeEnvKeysUpper\s*=\s*@\((.*?)\)", subagent_text, re.S)
         self.assertIsNotNone(m_sub)
         actual_benign = set(re.findall(r"'([A-Z0-9_]+)'", m_sub.group(1)))
         self.assertEqual(actual_benign, expected_benign)
@@ -6750,8 +6764,10 @@ Write-Output ("PERF_OK_MS=" + $elapsedMs)
                 extract_block(relay_text, "$script:RelayNonResponseRecordTypes"),
                 extract_block(relay_text, "$script:RelayPartialSkipTypePattern"),
                 extract_block(relay_text, "$script:RelayPartialErrorMarkerPattern"),
-                extract_block(relay_text, "$script:RelayProtectedNoProxyDomains"),
-                extract_block(relay_text, "$script:RelayProtectedIpv4Ranges"),
+                extract_block(relay_text, "$script:ProtectedNoProxyDomains"),
+                "$script:RelayProtectedNoProxyDomains = $script:ProtectedNoProxyDomains",
+                extract_block(relay_text, "$script:AnthropicOfficialIpv4Cidrs"),
+                "$script:RelayProtectedIpv4Ranges = @(foreach ($c in $script:AnthropicOfficialIpv4Cidrs) { $p = $c -split '/'; ,@([string]$p[0], [int]$p[1]) })",
                 extract_block(relay_text, "$script:ForkUuidPropNames"),
                 extract_block(relay_text, "$script:ForkDropPropNames"),
                 extract_fn(relay_text, "Get-SafeProp"),

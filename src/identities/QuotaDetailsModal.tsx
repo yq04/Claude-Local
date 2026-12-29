@@ -5,14 +5,14 @@
  * [PROTOCOL]: Update this header, `src/identities/CLAUDE.md`, and `src/CLAUDE.md` when changing QuotaDetails modal props or DOM structure.
  */
 import {useEffect, useState} from 'react';
-import {getVersion} from '@tauri-apps/api/app';
-import {invoke} from '@tauri-apps/api/core';
+import {getAppVersion, invokeCommand} from '../ipc/client';
 import {Button, Disclosure} from 'cromma-ui';
 import type {ActivityController} from '../cleaner-activity';
 import {formatBytes} from '../cleaner-model';
 import {AppDialog} from '../dialog';
 import {serializeIdentityDiagnostic} from '../identity-diagnostics';
 import {formatObservationAge, quotaObservationAge} from '../identity-list';
+import {OBSERVATION_AGE_KEYS} from '../shared/i18n-maps';
 import type {IdentityState, IdentitySubscriptionMetadata} from '../identity-model';
 import {formatSubscriptionAndResets, formatYmdAsShortMd, type QuotaBatchTarget} from '../identity-online-quota';
 import {evaluateQuota, formatCompactEta, formatResetClock} from '../identity-quota';
@@ -106,7 +106,7 @@ export function QuotaDetailsModal({
 
   useEffect(() => {
     let live = true;
-    void getVersion()
+    void getAppVersion()
       .then(value => {
         if (live) setDiagnosticVersion(value);
       })
@@ -123,7 +123,7 @@ export function QuotaDetailsModal({
     let live = true;
     setQuotaSetup(null);
     setQuotaSetupError(false);
-    void invoke<QuotaSetupStatus>('quota_setup_status').then(
+    void invokeCommand<'quota_setup_status', QuotaSetupStatus>('quota_setup_status').then(
       value => {
         if (live && value && typeof value.state === 'string') setQuotaSetup(value);
         else if (live) setQuotaSetupError(true);
@@ -255,7 +255,7 @@ export function QuotaDetailsModal({
           );
           return {
             kind,
-            age: age ? t('identitySearch.age.' + age.unit, {v0: age.value}) : '',
+            age: age ? t(OBSERVATION_AGE_KEYS[age.unit], {v0: age.value}) : '',
             verified: source === 'server_anchor',
           };
         };
@@ -364,7 +364,7 @@ export function QuotaDetailsModal({
               ? detailsSummary.kyc_check_kind.trim().toLowerCase()
               : '';
           const kycAge = formatObservationAge(quotaObservationAge(detailsSummary?.kyc_observed_at_ms, nowSec * 1000));
-          const observedAge = kycAge ? t('identitySearch.age.' + kycAge.unit, {v0: kycAge.value}) : '';
+          const observedAge = kycAge ? t(OBSERVATION_AGE_KEYS[kycAge.unit], {v0: kycAge.value}) : '';
           if (status === 'not_required') {
             return {status, tone: 'neutral' as const, labelKey: 'quota.kycStatus.notRequired', checkKind, observedAge};
           }
@@ -582,7 +582,7 @@ export function QuotaDetailsModal({
                         onClick={() => {
                           if (detailsAreCurrent && quotaDetails.expectedIdentity) {
                             setShowCleanroomBar(false);
-                            void invoke('browser_open_usage', {
+                            void invokeCommand('browser_open_usage', {
                               expectedIdentity: quotaDetails.expectedIdentity,
                               onProgress: activity.start('browser'),
                             }).then(

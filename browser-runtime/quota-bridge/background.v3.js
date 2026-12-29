@@ -1,10 +1,12 @@
 // [INPUT]: Explicit local pairing ticket, sender.frameId === 0 tab messages, bounded Claude account/org candidates, and projected metadata (subscription, usage, optional kyc_status).
-// [OUTPUT]: Versioned MV3 bridge service worker (v2 / protocolVersion: 2) with nonce/tab-bound pairing (`tab:{id}` in `chrome.storage.session`, consumed atomically on delivery/expiry so Cloudflare challenge reloads and `/settings/usage` -> `/new#settings/usage` SPA rewrites keep syncing) and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
-// [POS]: Fixed versioned MV3 bridge service worker (`background.v2.js`); fingerprint stays in session storage and never reaches claude.ai.
+// [OUTPUT]: Versioned MV3 bridge service worker (v3 / protocolVersion: 2) with session-persisted + synchronously reserved consumed-nonce replay guards (surviving SW sleep/restart and closing pre-await double-delivery races), nonce/tab-bound pairing (`tab:{id}` in `chrome.storage.session`), `/login*` fast-fail claim support, and bounded-retry callback (80ms/200ms on network throw, no retry on HTTP 4xx/5xx) after fingerprint matching, or an allowlisted failure with no account payload.
+// [POS]: Fixed versioned MV3 bridge service worker (`background.v3.js`); fingerprint stays in session storage and never reaches claude.ai.
 "use strict";
 
 const PROTOCOL_VERSION = 2;
 const consumed = new Set();
+const inFlightDelivery = new Set();
+const CONSUMED_PREFIX = "consumed:";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FAILURES = new Set(["identity_unavailable", "identity_changed", "usage_unavailable",
   "web_auth_required", "web_access_denied", "request_timeout", "invalid_response"]);
@@ -13,6 +15,15 @@ function isUsageSyncUrl(tab) {
   if (tab.origin !== "https://claude.ai") return false;
   if (tab.pathname === "/settings/usage") return true;
   return tab.pathname === "/new" && tab.hash.startsWith("#settings/usage");
+}
+
+function isLoginRedirectUrl(tab) {
+  return tab.origin === "https://claude.ai" &&
+    (tab.pathname === "/login" || tab.pathname.startsWith("/login/"));
+}
+
+function consumedKeyFor(nonce) {
+  return `${CONSUMED_PREFIX}${nonce}`;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -47,7 +58,8 @@ async function pair(message, sender) {
       !Number.isInteger(Number(tab.port)) || Number(tab.port) < 1 || Number(tab.port) > 65535 ||
       !/^\/[a-f0-9]{48}\/browser\.html$/.test(tab.pathname) ||
       fragment.get("quota-sync") !== nonce || fragment.get("quota_identity") !== quotaIdentity ||
-      !/^[a-f0-9]{48}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(quotaIdentity) || consumed.has(nonce)) return { paired: false };
+      !/^[a-f0-9]{48}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(quotaIdentity) ||
+      consumed.has(nonce) || inFlightDelivery.has(nonce)) return { paired: false };
   const callbackUrl = new URL(tab.pathname.replace(/\/browser\.html$/, "/quota-sync"), tab.origin);
   const expiresAt = Date.now() + 90_000;
   const value = {
@@ -56,8 +68,12 @@ async function pair(message, sender) {
     expectedHash: quotaIdentity,
     expiresAt
   };
-  const existing = await chrome.storage.session.get(nonce);
-  if (existing[nonce]) return { paired: false };
+  const consumedKey = consumedKeyFor(nonce);
+  const existing = await chrome.storage.session.get([nonce, consumedKey]);
+  if (existing[nonce] || existing[consumedKey]) {
+    if (existing[consumedKey]) consumed.add(nonce);
+    return { paired: false };
+  }
   const tabKey = `tab:${sender.tab.id}`;
   await chrome.storage.session.set({
     [nonce]: value,
@@ -71,7 +87,7 @@ async function claimTabTask(_message, sender) {
     return { nonce: null };
   }
   const tab = new URL(sender.tab.url);
-  if (!isUsageSyncUrl(tab)) {
+  if (!isUsageSyncUrl(tab) && !isLoginRedirectUrl(tab)) {
     return { nonce: null };
   }
   const tabKey = `tab:${sender.tab.id}`;
@@ -79,11 +95,18 @@ async function claimTabTask(_message, sender) {
   const ticket = tabStored[tabKey];
   const nonce = ticket?.nonce;
   if (typeof nonce !== "string" || !/^[a-f0-9]{48}$/.test(nonce) ||
-      !ticket.expiresAt || ticket.expiresAt <= Date.now() || consumed.has(nonce)) {
+      !ticket.expiresAt || ticket.expiresAt <= Date.now() ||
+      consumed.has(nonce) || inFlightDelivery.has(nonce)) {
     if (ticket) await chrome.storage.session.remove(tabKey);
     return { nonce: null };
   }
-  const stored = await chrome.storage.session.get(nonce);
+  const consumedKey = consumedKeyFor(nonce);
+  const stored = await chrome.storage.session.get([nonce, consumedKey]);
+  if (stored[consumedKey]) {
+    consumed.add(nonce);
+    await chrome.storage.session.remove(tabKey);
+    return { nonce: null };
+  }
   const paired = stored[nonce];
   if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) {
     await chrome.storage.session.remove(tabKey);
@@ -97,8 +120,15 @@ async function matchCandidates(message, sender) {
   const tab = new URL(sender.tab.url);
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
       tab.origin !== "https://claude.ai" ||
-      !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce)) return { matched: null };
-  const stored = await chrome.storage.session.get(nonce);
+      !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce) || inFlightDelivery.has(nonce)) {
+    return { matched: null };
+  }
+  const consumedKey = consumedKeyFor(nonce);
+  const stored = await chrome.storage.session.get([nonce, consumedKey]);
+  if (stored[consumedKey]) {
+    consumed.add(nonce);
+    return { matched: null };
+  }
   const paired = stored[nonce];
   if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) return { matched: null };
   const accountUuids = [...new Set((Array.isArray(message.accountUuids) ? message.accountUuids : [])
@@ -137,45 +167,62 @@ async function deliver(message, sender) {
   const tab = new URL(sender.tab.url);
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
       tab.origin !== "https://claude.ai" ||
-      !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce)) return { ok: false };
-  const stored = await chrome.storage.session.get(nonce);
-  const paired = stored[nonce];
-  if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) return { ok: false };
-  const callback = new URL(paired.callbackUrl);
-  if (callback.protocol !== "http:" || callback.hostname !== "127.0.0.1" ||
-      !/^\/[a-f0-9]{48}\/quota-sync$/.test(callback.pathname) ||
-      !Number.isInteger(Number(callback.port)) ||
-      Number(callback.port) < 1 || Number(callback.port) > 65535) return { ok: false };
-  consumed.add(nonce);
-  await chrome.storage.session.remove([nonce, `tab:${sender.tab.id}`]);
-  const snapshot = message.snapshot;
-  if (!snapshot || snapshot.nonce !== nonce) return { ok: false };
-  const failure = FAILURES.has(snapshot.failure);
-  if (snapshot.failure !== undefined && !failure) return { ok: false };
-  if (!failure && (!paired.selected || snapshot.account_uuid !== paired.selected.account_uuid ||
-      snapshot.organization_uuid !== paired.selected.organization_uuid)) return { ok: false };
-  const safeSnapshot = failure ? { nonce, failure: snapshot.failure } : projectSnapshot(snapshot, paired.selected);
-  const RETRY_DELAYS_MS = [80, 200];
-  const requestInit = {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(safeSnapshot),
-    cache: "no-store",
-    credentials: "omit",
-    redirect: "error"
-  };
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-    try {
-      const response = await fetch(callback.href, requestInit);
-      return { ok: response.ok };
-    } catch (_err) {
-      if (attempt >= RETRY_DELAYS_MS.length) {
-        return { ok: false };
-      }
-      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
-    }
+      !/^[a-f0-9]{48}$/.test(nonce) || consumed.has(nonce) || inFlightDelivery.has(nonce)) {
+    return { ok: false };
   }
-  return { ok: false };
+  // Synchronously reserve this nonce before the first `await` to eliminate any concurrent
+  // double-delivery window across overlapping messages.
+  inFlightDelivery.add(nonce);
+  try {
+    const consumedKey = consumedKeyFor(nonce);
+    const stored = await chrome.storage.session.get([nonce, consumedKey]);
+    if (stored[consumedKey]) {
+      consumed.add(nonce);
+      return { ok: false };
+    }
+    const paired = stored[nonce];
+    if (!paired || paired.tabId !== sender.tab.id || paired.expiresAt <= Date.now()) return { ok: false };
+    const callback = new URL(paired.callbackUrl);
+    if (callback.protocol !== "http:" || callback.hostname !== "127.0.0.1" ||
+        !/^\/[a-f0-9]{48}\/quota-sync$/.test(callback.pathname) ||
+        !Number.isInteger(Number(callback.port)) ||
+        Number(callback.port) < 1 || Number(callback.port) > 65535) return { ok: false };
+    consumed.add(nonce);
+    // Persist consumed marker in `chrome.storage.session` so MV3 SW sleep/restart cannot
+    // forget a consumed nonce and allow replay.
+    await chrome.storage.session.set({ [consumedKey]: Date.now() });
+    await chrome.storage.session.remove([nonce, `tab:${sender.tab.id}`]);
+    const snapshot = message.snapshot;
+    if (!snapshot || snapshot.nonce !== nonce) return { ok: false };
+    const failure = FAILURES.has(snapshot.failure);
+    if (snapshot.failure !== undefined && !failure) return { ok: false };
+    if (!failure && (!paired.selected || snapshot.account_uuid !== paired.selected.account_uuid ||
+        snapshot.organization_uuid !== paired.selected.organization_uuid)) return { ok: false };
+    const safeSnapshot = failure ? { nonce, failure: snapshot.failure } : projectSnapshot(snapshot, paired.selected);
+    const RETRY_DELAYS_MS = [80, 200];
+    const requestInit = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(safeSnapshot),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error"
+    };
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        const response = await fetch(callback.href, requestInit);
+        return { ok: response.ok };
+      } catch (_err) {
+        if (attempt >= RETRY_DELAYS_MS.length) {
+          return { ok: false };
+        }
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
+      }
+    }
+    return { ok: false };
+  } finally {
+    inFlightDelivery.delete(nonce);
+  }
 }
 
 function projectSnapshot(snapshot, selected) {

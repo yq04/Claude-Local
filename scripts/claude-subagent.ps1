@@ -686,6 +686,80 @@ if ([string]::IsNullOrWhiteSpace($promptText)) {
     exit 1
 }
 
+# === BEGIN GENERATED SPEC:full_safe_no_proxy ===
+$script:FullSafeNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+# === END GENERATED SPEC:full_safe_no_proxy ===
+
+# === BEGIN GENERATED SPEC:protected_no_proxy_domains ===
+$script:ProtectedNoProxyDomains = @(
+    'claude.ai'
+    'a-cdn.claude.ai'
+    'claude.com'
+    'anthropic.com'
+    'anthropic-api.com'
+    'segment.com'
+    'clau.de'
+    'ant.dev'
+    'antspace.dev'
+    'anthropic.dev'
+    'anthropic.team'
+    'claude.app'
+    'claude.dev'
+    'claude.new'
+    'claude.site'
+    'claudeusercontent.com'
+    'claudemcpclient.com'
+    'claudemcpcontent.com'
+    'claudepages.dev'
+    'claudestudio.com'
+    'claudeacademy.com'
+    'chatbotclaude.com'
+    'claude-media.com'
+    'servd-anthropic-website.b-cdn.net'
+    'anthropic-com.ghost.io'
+    'anthropic.auth0.com'
+    'anthropic.com.cdn.cloudflare.net'
+    'claude.ai.cdn.cloudflare.net'
+    'claude.com.cdn.cloudflare.net'
+    'datadoghq.com'
+)
+# === END GENERATED SPEC:protected_no_proxy_domains ===
+
+# === BEGIN GENERATED SPEC:anthropic_official_ipv4_cidrs ===
+$script:AnthropicOfficialIpv4Cidrs = @(
+    '160.79.104.0/21'
+    '153.61.208.0/20'
+    '153.61.224.0/22'
+)
+# === END GENERATED SPEC:anthropic_official_ipv4_cidrs ===
+
+# === BEGIN GENERATED SPEC:benign_slot_claude_code_env_keys ===
+$script:BenignSlotClaudeCodeEnvKeysUpper = @(
+    'CLAUDE_CODE_USE_POWERSHELL_TOOL'
+    'CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS'
+    'CLAUDE_CODE_GIT_BASH_PATH'
+    'CLAUDE_CODE_SHELL'
+    'CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT'
+    'CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT'
+    'CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT'
+    'CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY'
+    'CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK'
+    'CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD'
+    'CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP'
+    'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'
+    'CLAUDE_CODE_DISABLE_TERMINAL_TITLE'
+    'CLAUDE_CODE_DISABLE_AUTO_MEMORY'
+    'CLAUDE_CODE_HIDE_ACCOUNT_INFO'
+    'CLAUDE_CODE_DISABLE_CRON'
+    'ENABLE_CLAUDEAI_MCP_SERVERS'
+    'DISABLE_FEEDBACK_COMMAND'
+    'CLAUDE_CODE_EFFORT_LEVEL'
+    'CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE'
+    'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+    'CLAUDE_CODE_SUBAGENT_MODEL'
+)
+# === END GENERATED SPEC:benign_slot_claude_code_env_keys ===
+
 function Test-SubagentProtectedIpToken {
     param([string]$Token)
     if (-not $Token) { return $false }
@@ -702,14 +776,11 @@ function Test-SubagentProtectedIpToken {
     $blockSize = [uint64][Math]::Pow(2, 32 - $bits)
     $tokStart = $ipVal - ($ipVal % $blockSize)
     $tokEnd = $tokStart + $blockSize - 1
-    foreach ($range in @(
-        @('160.79.104.0', 21),
-        @('153.61.208.0', 20),
-        @('153.61.224.0', 22)
-    )) {
+    foreach ($cidr in $script:AnthropicOfficialIpv4Cidrs) {
+        $parts = $cidr -split '/'
         [uint64]$rangeStart = 0
-        foreach ($octText in ([string]$range[0] -split '\.')) { $rangeStart = ($rangeStart * 256) + [uint64]$octText }
-        $rangeEnd = $rangeStart + [uint64][Math]::Pow(2, 32 - [int]$range[1]) - 1
+        foreach ($octText in ([string]$parts[0] -split '\.')) { $rangeStart = ($rangeStart * 256) + [uint64]$octText }
+        $rangeEnd = $rangeStart + [uint64][Math]::Pow(2, 32 - [int]$parts[1]) - 1
         if (($tokStart -le $rangeEnd) -and ($tokEnd -ge $rangeStart)) { return $true }
     }
     return $false
@@ -717,18 +788,7 @@ function Test-SubagentProtectedIpToken {
 
 function Merge-SubagentSafeNoProxy {
     param([string]$BaseNoProxy, [string[]]$ExistingValues)
-    $protectedDomains = @(
-        'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
-        'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
-        'claude.site', 'claude.app', 'claude.dev', 'claude.new',
-        'claudestudio.com', 'claudeacademy.com', 'chatbotclaude.com',
-        'claude-media.com', 'servd-anthropic-website.b-cdn.net',
-        'anthropic-com.ghost.io', 'anthropic.auth0.com',
-        'anthropic.com.cdn.cloudflare.net', 'claude.ai.cdn.cloudflare.net',
-        'claude.com.cdn.cloudflare.net', 'ant.dev', 'antspace.dev',
-        'anthropic.dev', 'anthropic.team', 'clau.de', 'datadoghq.com',
-        'segment.com', 'anthropic-api.com', 'a-cdn.claude.ai'
-    )
+    $protectedDomains = $script:ProtectedNoProxyDomains
     $tokens = New-Object System.Collections.Generic.List[string]
     foreach ($baseTok in ($BaseNoProxy -split ',')) {
         $bt = $baseTok.Trim()
@@ -1410,7 +1470,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         }
 
         $normalizedSlotProxy = Normalize-HttpProxyUri $effectiveSlotProxy
-        $subagentBaseNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+        $subagentBaseNoProxy = $script:FullSafeNoProxy
         $subagentFullNoProxy = Merge-SubagentSafeNoProxy -BaseNoProxy $subagentBaseNoProxy -ExistingValues @($env:NO_PROXY, $env:no_proxy)
         $subagentTempSettingsDir = ''
         $subagentSettingsPath = ''
@@ -1492,30 +1552,7 @@ for ($failoverIdx = 0; $failoverIdx -le $effectiveMaxFailovers; $failoverIdx++) 
         $psi.StandardErrorEncoding = $utf8NoBom
 
         $proxyEnvKeys = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'GRPC_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'grpc_proxy')
-        $benignSlotClaudeEnvUpper = @(
-            'CLAUDE_CODE_USE_POWERSHELL_TOOL',
-            'CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS',
-            'CLAUDE_CODE_GIT_BASH_PATH',
-            'CLAUDE_CODE_SHELL',
-            'CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT',
-            'CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT',
-            'CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT',
-            'CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY',
-            'CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK',
-            'CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD',
-            'CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP',
-            'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
-            'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
-            'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
-            'CLAUDE_CODE_HIDE_ACCOUNT_INFO',
-            'CLAUDE_CODE_DISABLE_CRON',
-            'ENABLE_CLAUDEAI_MCP_SERVERS',
-            'DISABLE_FEEDBACK_COMMAND',
-            'CLAUDE_CODE_EFFORT_LEVEL',
-            'CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE',
-            'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
-            'CLAUDE_CODE_SUBAGENT_MODEL'
-        )
+        $benignSlotClaudeEnvUpper = $script:BenignSlotClaudeCodeEnvKeysUpper
         foreach ($scrubKey in $scrubEnvKeys) {
             $psi.Environment.Remove($scrubKey) | Out-Null
         }

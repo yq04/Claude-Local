@@ -505,8 +505,8 @@ def estimate_turn_cost_usd(model: str, usage: dict) -> float:
     else:
         cw_1h, cw_5m = 0.0, 0.0
     cw_tot = float(usage.get("cache_creation_input_tokens") or 0)
-    if cw_1h + cw_5m == 0 and cw_tot > 0:
-        cw_5m = cw_tot
+    if cw_tot > cw_1h + cw_5m:
+        cw_5m += cw_tot - (cw_1h + cw_5m)
 
     total_in = in_tok + cr_tok + cw_1h + cw_5m
     if "haiku-5-5" in m or "haiku-5.5" in m:
@@ -1590,6 +1590,7 @@ def _save_ledger_and_sync_sqlite(app_dir: str, vault_dir: str, accounts_out: lis
 
 
 # Rust-owned WebMetadata keys that a None from Python must never clear.
+# === BEGIN GENERATED SPEC:summary_keep_keys ===
 _SUMMARY_KEEP_KEYS = (
     "proxy",
     "subscription_expires_at",
@@ -1602,6 +1603,7 @@ _SUMMARY_KEEP_KEYS = (
     "billing_observed_at_ms",
     "manual_resets_observed_at_ms",
 )
+# === END GENERATED SPEC:summary_keep_keys ===
 
 
 def _merge_identity_summary(prev: dict, new_sum: dict) -> dict:
@@ -1807,7 +1809,9 @@ _MANUAL_EXPIRY_EOD_GRACE_SEC = 20 * 3600 - 1
 _MAX_MANUAL_RESETS = 100
 _MAX_U32 = 0xFFFFFFFF
 _MAX_VALID_EPOCH_SEC = 253402300799
-_MAX_WEB_META_BYTES = 2 * 1024 * 1024
+# === BEGIN GENERATED SPEC:max_web_meta_bytes ===
+_MAX_WEB_META_BYTES = 2097152
+# === END GENERATED SPEC:max_web_meta_bytes ===
 _MAX_MANUAL_SUB_BYTES = 256 * 1024
 _CANONICAL_MANUAL_PLANS = {
     p.lower(): p

@@ -1,5 +1,5 @@
 // [INPUT]: 私有 identity-vault/banned_identities.json、32 位十六进制身份 ID、封禁状态布尔值、可选原因（<=64 字符）与备注（<=160 字符），以及 Cleaner 与 SmartRelay 跨进程互斥门。
-// [OUTPUT]: 独立于 SQLite user_version=3 与 .baga 归档的封禁归档侧车持久化（BannedAccountEntry / BannedIdentitiesFile）、Win32 私有 ACL 原子写入、孤儿记录清理，以及与 SmartRelay（excluded_account_ids / preferred_account_id / no_return_account_id / cooldown_until_sec）和自动续杯目标集的联动同步。
+// [OUTPUT]: 独立于 SQLite user_version=3 与 .baga 归档的封禁归档侧车持久化（BannedAccountEntry / BannedIdentitiesFile）、Win32 私有 ACL 原子写入、孤儿记录清理，以及委托 `VaultUnitOfWork::cascade_set_banned` 实现的 SmartRelay 失败回滚同步与自动续杯目标集联动。
 // [POS]: 封禁/归档账号状态真源；隔离 CLI 误切与自动调度池，同时完整保留独立伴生浏览器申诉入口与历史 Token/费用/日志归因。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
@@ -263,62 +263,8 @@ pub fn remove_record_entry(vault: &Path, record_id: &str) {
     }
 }
 
-/// Core mutation executed while holding Cleaner gate and `.orchestrate.lock`.
-/// Returns the target record's `quota_identity` (if known) so the caller can also
-/// notify an in-memory `WakeupOwner` when running inside Tauri.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn set_banned_locked(
-    app_data_dir: &Path,
-    vault: &Path,
-    home: Option<&Path>,
-    id: &str,
-    banned: bool,
-    reason: Option<&str>,
-    note: Option<&str>,
-    now_sec: u64,
-) -> Result<Option<String>, String> {
-    if !super::valid_id(id) {
-        return Err("身份编号无效。".into());
-    }
-    let db = super::database::Database::open(vault)?;
-    if db.get("recovery")?.is_some() {
-        return Err("请先恢复未完成的身份切换。".into());
-    }
-    let records: Vec<_> = db.records()?.into_iter().filter(|r| !r.empty).collect();
-    if !records.iter().any(|r| r.id == id) {
-        return Err("身份不存在。".into());
-    }
-    let valid_record_ids: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
-    let summaries = db.summaries().unwrap_or_default();
-    let mut quota_identity = summaries
-        .get(id)
-        .and_then(|s| s.quota_identity.clone())
-        .filter(|qi| super::valid_fingerprint(qi));
-    if quota_identity.is_none() {
-        if let Some(root) = home {
-            if super::catalog::current_id(vault, root, &db)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(id)
-            {
-                quota_identity = super::profile::read(root)
-                    .quota_identity
-                    .filter(|qi| super::valid_fingerprint(qi));
-            }
-        }
-    }
-
-    let mut store = read_store_checked(vault)?;
-    store.by_id.retain(|k, _| valid_record_ids.contains(k.as_str()));
-    apply_set_banned(&mut store, id, banned, reason, note, now_sec);
-    write_store(vault, &store)?;
-
-    sync_smart_relay_for_ban(app_data_dir, id, banned)?;
-    Ok(quota_identity)
-}
-
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_banned_in_for_test(
     app_data_dir: &Path,
     vault: &Path,
@@ -329,14 +275,16 @@ pub(crate) fn set_banned_in_for_test(
     note: Option<&str>,
     now_sec: u64,
 ) -> Result<Option<String>, String> {
-    let qi = set_banned_locked(app_data_dir, vault, home, id, banned, reason, note, now_sec)?;
-    if banned {
-        super::wakeup::remove_banned_target_on_disk(app_data_dir, qi.as_deref());
-    }
-    Ok(qi)
+    super::unit_of_work::VaultUnitOfWork::new(Some(app_data_dir), vault).cascade_set_banned(
+        home, id, banned, reason, note, now_sec,
+    )
 }
 
-fn sync_smart_relay_for_ban(app_data_dir: &Path, id: &str, banned: bool) -> Result<(), String> {
+pub(super) fn sync_smart_relay_for_ban(
+    app_data_dir: &Path,
+    id: &str,
+    banned: bool,
+) -> Result<(), String> {
     let relay_path = app_data_dir.join(super::orchestrator::config::SMART_RELAY_FILE);
     let relay_exists = relay_path.exists();
     let mut cfg = super::orchestrator::load_config(app_data_dir);

@@ -1,5 +1,5 @@
 // [INPUT]: app_data_dir/smart_relay_v1.json、~/.claude/settings(.local).json 代理配置与 .orchestrate.lock 跨进程锁文件。
-// [OUTPUT]: SmartRelayConfig 序列化/反序列化（默认 spentThresholdPct=98 支持 80/85/90/95/98/100、默认 maxSameExitConcurrency=1 且兼容 1..=5、含跨切号持久化的 defaultCliModel / defaultCliEffort / relayHandoffMode，兼容旧版 sunkOrder/rotationTick 零编译告警）、严格/宽容配置归一化（统一禁止/剥离 slot_proxies 中的 "current" 临时键）、已删身份残留清理（remove_account_entries）、HTTP 代理严格校验与转换、子代理环境净化键表及跨进程文件锁守卫。
+// [OUTPUT]: SmartRelayConfig 序列化/反序列化（默认 spentThresholdPct=98 支持 80/85/90/95/98/100、默认 maxSameExitConcurrency=1 且兼容 1..=5、含跨切号持久化的 defaultCliModel / defaultCliEffort / relayHandoffMode，兼容旧版 sunkOrder/rotationTick 零编译告警）、严格/宽容配置归一化（统一禁止/剥离 slot_proxies 中的 "current" 临时键）、已删身份残留清理（remove_account_entries）、HTTP 代理严格校验与转换、子代理环境净化键表及接入 `LockRankGuard(OrchestrateLock)` 的 `!Send` 跨进程文件锁守卫。
 // [POS]: orchestrator 配置、常量与跨进程互斥基础设施层；纯本地私有文件读写，不发起网络请求。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::super::private;
@@ -19,10 +19,11 @@ use std::{io, path::PathBuf};
 use std::os::windows::fs::OpenOptionsExt;
 
 pub(crate) const SMART_RELAY_FILE: &str = "smart_relay_v1.json";
-pub(crate) const SMART_RELAY_MAX_BYTES: usize = 128 * 1024;
+pub(crate) const SMART_RELAY_MAX_BYTES: usize = crate::generated_specs::SMART_RELAY_MAX_BYTES;
 pub(super) const ORCHESTRATE_LOCK_FILE: &str = ".orchestrate.lock";
 pub(super) const ORCHESTRATE_LOCK_TIMEOUT_MS: u64 = 15_000;
-pub(super) const ORCHESTRATE_STDIN_MAX_BYTES: usize = 128 * 1024;
+pub(super) const ORCHESTRATE_STDIN_MAX_BYTES: usize =
+    crate::generated_specs::ORCHESTRATE_STDIN_MAX_BYTES;
 pub(super) const CLI_SLOTS_DIR: &str = "cli-slots";
 pub(super) const SLOT_LEASE_FILE: &str = ".slot-lease.json";
 pub(super) const SLOT_MANIFEST_FILE: &str = ".slot-manifest.json";
@@ -32,11 +33,11 @@ pub(super) const ACTIVE_LEASE_STARTUP_WINDOW_SEC: u64 = 60;
 pub(super) const GRANT_EXPIRING_SOON_SEC: u64 = 72 * 3600;
 pub(super) const DEFAULT_COOLDOWN_SEC: u64 = 900;
 pub(super) const NO_RETURN_COOLDOWN_SEC: u64 = 300;
-pub(super) const MAX_SLOT_JSON_BYTES: u64 = 16 * 1024 * 1024;
-pub(super) const MAX_SESSION_JSON_BYTES: u64 = 64 * 1024;
-pub(super) const MAX_COPY_DEPTH: usize = 8;
-pub(super) const MAX_COPY_FILES: usize = 2048;
-pub(super) const MAX_COPY_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_SLOT_JSON_BYTES: u64 = crate::generated_specs::MAX_SLOT_JSON_BYTES;
+pub(super) const MAX_SESSION_JSON_BYTES: u64 = crate::generated_specs::MAX_SESSION_JSON_BYTES;
+pub(super) const MAX_COPY_DEPTH: usize = crate::generated_specs::MAX_COPY_DEPTH;
+pub(super) const MAX_COPY_FILES: usize = crate::generated_specs::MAX_COPY_FILES;
+pub(super) const MAX_COPY_BYTES: u64 = crate::generated_specs::MAX_COPY_BYTES;
 
 pub(super) const VALID_STRATEGIES: &[&str] = &[
     "smart",
@@ -51,74 +52,25 @@ pub(super) const VALID_AFFINITY_MODES: &[&str] = &["auto", "session", "manual"];
 pub(super) const VALID_SPENT_THRESHOLDS: &[u8] = &[80, 85, 90, 95, 98, 100];
 pub(super) const VALID_RETURN_THRESHOLDS: &[u8] = &[80, 85, 90];
 pub(super) const VALID_RELAY_HANDOFF_MODES: &[&str] = &["clean_handoff", "fork_resume"];
-pub(super) const VALID_DEFAULT_CLI_MODELS: &[&str] = &[
-    "",
-    "claude-opus-5-6",
-    "claude-opus-5-5",
-    "claude-fable-5-2",
-    "claude-sonnet-5-6",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-    "opus",
-    "fable",
-    "sonnet",
-    "haiku",
-    "opusplan",
-    "best",
-    "opus[1m]",
-    "sonnet[1m]",
-    "fable[1m]",
-];
+pub(super) const VALID_DEFAULT_CLI_MODELS: &[&str] =
+    crate::generated_specs::VALID_DEFAULT_CLI_MODELS;
 
 pub(super) fn canonicalize_default_cli_model(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "opus" | "opus[1m]" | "best" | "claude-opus-5-5" | "opus-5-5" | "opus-5.5"
-        | "opus-5-6" | "opus-5.6" => "claude-opus-5-6".to_string(),
-        "fable" | "fable[1m]" | "fable-5-2" | "fable-5.2" => "claude-fable-5-2".to_string(),
-        "sonnet" | "sonnet[1m]" | "claude-sonnet-5-5" | "sonnet-5-5" | "sonnet-5.5"
-        | "sonnet-5-6" | "sonnet-5.6" => "claude-sonnet-5-6".to_string(),
-        "haiku" | "haiku-5-5" | "haiku-5.5" => "claude-haiku-5-5".to_string(),
-        _ => trimmed,
+    if let Some((_, canonical)) = crate::generated_specs::MODEL_ALIAS_MAP
+        .iter()
+        .find(|(alias, _)| *alias == trimmed)
+    {
+        return (*canonical).to_string();
     }
+    trimmed
 }
-pub(super) const VALID_DEFAULT_CLI_EFFORTS: &[&str] = &[
-    "",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-];
+pub(super) const VALID_DEFAULT_CLI_EFFORTS: &[&str] =
+    crate::generated_specs::VALID_DEFAULT_CLI_EFFORTS;
 
-pub(super) const PROXY_ENV_KEYS_URL: &[&str] = &[
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "GRPC_PROXY",
-    "grpc_proxy",
-];
+pub(super) const PROXY_ENV_KEYS_URL: &[&str] = crate::generated_specs::PROXY_ENV_URL_KEYS;
 
-pub(super) const STRIP_SLOT_ENV_KEYS: &[&str] = &[
-    "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_GATEWAY",
-    "CLAUDE_CODE_SIMPLE",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-];
+pub(super) const STRIP_SLOT_ENV_KEYS: &[&str] = crate::generated_specs::STRIP_SLOT_ENV_KEYS;
 
 pub(super) fn default_schema_one() -> u8 {
     1
@@ -690,6 +642,8 @@ pub(crate) struct OrchestrateLockGuard {
     _file: Option<File>,
     #[cfg(not(target_os = "windows"))]
     lock_path: PathBuf,
+    // Declared last so the OS file handle / lock file releases before LockRank pops.
+    _rank: crate::lock_rank::LockRankGuard,
 }
 
 impl Drop for OrchestrateLockGuard {
@@ -702,6 +656,7 @@ impl Drop for OrchestrateLockGuard {
 }
 
 pub(crate) fn acquire_orchestrate_lock(app_data_dir: &Path) -> Result<OrchestrateLockGuard, String> {
+    let rank = crate::lock_rank::acquire(crate::lock_rank::LockLayer::OrchestrateLock);
     private::directory(app_data_dir)?;
     let lock_path = app_data_dir.join(ORCHESTRATE_LOCK_FILE);
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
@@ -721,7 +676,12 @@ pub(crate) fn acquire_orchestrate_lock(app_data_dir: &Path) -> Result<Orchestrat
             .share_mode(0)
             .open(&lock_path)
         {
-            Ok(file) => return Ok(OrchestrateLockGuard { _file: Some(file) }),
+            Ok(file) => {
+                return Ok(OrchestrateLockGuard {
+                    _file: Some(file),
+                    _rank: rank,
+                });
+            }
             Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
                 if Instant::now() >= deadline {
                     return Err("relay.error.lockTimeout".into());
@@ -743,6 +703,7 @@ pub(crate) fn acquire_orchestrate_lock(app_data_dir: &Path) -> Result<Orchestrat
                 return Ok(OrchestrateLockGuard {
                     _file: Some(file),
                     lock_path,
+                    _rank: rank,
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {

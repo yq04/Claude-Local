@@ -28,22 +28,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const STRIP_SLOT_SETTINGS_KEYS_LOWER: &[&str] = &[
-    "apikeyhelper",
-    "api_key_helper",
-    "otelheadershelper",
-    "otel_headers_helper",
-    "awsauthrefresh",
-    "aws_auth_refresh",
-    "awscredentialexport",
-    "aws_credential_export",
-    "gcpauthrefresh",
-    "gcp_auth_refresh",
-    "customheaders",
-    "custom_headers",
-    "statusline",
-    "status_line",
-];
+const STRIP_SLOT_SETTINGS_KEYS_LOWER: &[&str] =
+    crate::generated_specs::STRIP_SLOT_SETTINGS_KEYS_LOWER;
 
 #[cfg(windows)]
 const WIN_EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
@@ -845,30 +831,8 @@ fn strip_dangerous_slot_keys(map: &mut Map<String, Value>) {
     }
 }
 
-const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER: &[&str] = &[
-    "CLAUDE_CODE_USE_POWERSHELL_TOOL",
-    "CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS",
-    "CLAUDE_CODE_GIT_BASH_PATH",
-    "CLAUDE_CODE_SHELL",
-    "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
-    "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
-    "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
-    "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY",
-    "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK",
-    "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD",
-    "CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP",
-    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
-    "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
-    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
-    "CLAUDE_CODE_HIDE_ACCOUNT_INFO",
-    "CLAUDE_CODE_DISABLE_CRON",
-    "ENABLE_CLAUDEAI_MCP_SERVERS",
-    "DISABLE_FEEDBACK_COMMAND",
-    "CLAUDE_CODE_EFFORT_LEVEL",
-    "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-];
+const BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER: &[&str] =
+    crate::generated_specs::BENIGN_SLOT_CLAUDE_CODE_ENV_KEYS_UPPER;
 
 fn is_sensitive_slot_env_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -1208,29 +1172,19 @@ fn build_slot_settings(home: &Path, resolved_proxy: Option<&str>) -> Value {
                 || is_valid_benign_slot_claude_code_env_value(k, v))
     });
 
-    env.insert("DISABLE_TELEMETRY".into(), Value::String("1".into()));
-    env.insert("DISABLE_ERROR_REPORTING".into(), Value::String("1".into()));
-    env.insert("DO_NOT_TRACK".into(), Value::String("1".into()));
-    if !env
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_CRON"))
-    {
-        env.insert("CLAUDE_CODE_DISABLE_CRON".into(), Value::String("1".into()));
+    for &(k, v) in crate::generated_specs::SHIELD_DEFAULT_ENV {
+        if matches!(
+            k,
+            "DISABLE_TELEMETRY" | "DISABLE_ERROR_REPORTING" | "DO_NOT_TRACK"
+        ) || !env.keys().any(|existing| existing.eq_ignore_ascii_case(k))
+        {
+            env.insert(k.into(), Value::String(v.into()));
+        }
     }
-    if !env
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"))
-    {
-        env.insert(
-            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".into(),
-            Value::String("1".into()),
-        );
-    }
-    if !env
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("DISABLE_FEEDBACK_COMMAND"))
-    {
-        env.insert("DISABLE_FEEDBACK_COMMAND".into(), Value::String("1".into()));
+    for &(k, v) in crate::generated_specs::SLOT_EXTRA_DEFAULT_ENV {
+        if !env.keys().any(|existing| existing.eq_ignore_ascii_case(k)) {
+            env.insert(k.into(), Value::String(v.into()));
+        }
     }
     if let Some(proxy_url) = resolved_proxy {
         for k in PROXY_ENV_KEYS_URL {

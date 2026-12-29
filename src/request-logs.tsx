@@ -5,58 +5,36 @@
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
 import {type FormEvent, useEffect, useMemo, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from './ipc/client';
 import {DropdownMenu} from 'radix-ui';
-import {Button, Disclosure, Select, Tabs} from 'cromma-ui';
+import {Button, Disclosure} from 'cromma-ui';
 import {Refresh} from 'cromma-ui/pika';
-import {useI18n} from './i18n';
+import {useI18n, type I18nKeyNoParams} from './i18n';
 import {usePageRefresh} from './app-events';
-import {AppDialog} from './dialog';
-import {maskDisplayName, maskEmailAddress, usePreferences} from './settings-model';
-import {normalizePlanSlug} from './smart-relay-model';
-import {
-  detectModelFamily,
-  estimateTotalsCostUsd,
-  formatUsageNumber,
-  formatUsdCost,
-  tokenComposition,
-  type UsagePeriod,
-  type UsageTotals,
-} from './usage-model';
+import {maskDisplayName, usePreferences} from './settings-model';
+import {formatUsageNumber, formatUsdCost, type UsagePeriod} from './usage-model';
 import {
   buildPaginationRange,
   buildRequestLogsJson,
   buildRequestLogsTsv,
-  classifyTpsTier,
   compactModelLabel,
   formatDurationMs,
-  formatLogTimeFull,
-  formatLogTimeShort,
   formatPreciseUsd,
   formatTimezoneBadge,
   formatTps,
   readLogsTimezonePref,
-  resolveSpeedCostMultiplier,
   shortHash,
-  writeLogsTimezonePref,
   type RequestLogEntry,
   type RequestLogSortField,
   type RequestLogSourceFilter,
   type RequestLogsSnapshot,
   type RequestLogTimezonePref,
 } from './request-logs-model';
+import {LogsFilterBar} from './logs/LogsFilterBar';
+import {LogsTable} from './logs/LogsTable';
+import {RequestInspectorDialog} from './logs/RequestInspectorDialog';
 
-const PERIODS: readonly [UsagePeriod, string][] = [
-  ['today', 'usage.today'],
-  ['yesterday', 'usage.yesterday'],
-  ['week', 'usage.week'],
-  ['month', 'usage.month'],
-  ['all', 'usage.allTime'],
-];
-
-const PAGE_SIZES = [25, 50, 100] as const;
-
-const WARNING_KEYS: Record<string, string> = {
+const WARNING_KEYS: Record<string, I18nKeyNoParams> = {
   partial_scan: 'usage.warning.partial',
   invalid_records: 'usage.warning.invalid',
   weak_ids: 'usage.warning.weak',
@@ -99,18 +77,6 @@ function KpiGlyph({kind}: {kind: 'requests' | 'cost' | 'tps' | 'latency'}) {
       </svg>
     </span>
   );
-}
-
-function entryToTotals(entry: RequestLogEntry): UsageTotals {
-  return {
-    input_tokens: entry.input_tokens,
-    output_tokens: entry.output_tokens,
-    cache_creation_tokens: entry.cache_creation_tokens,
-    cache_read_tokens: entry.cache_read_tokens,
-    total_tokens: entry.total_tokens,
-    reasoning_tokens: entry.reasoning_tokens ?? null,
-    requests: 1,
-  };
 }
 
 export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId: string) => void} = {}) {
@@ -210,7 +176,7 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
       reading = true;
       setStatus({key: queryKey, busy: true, error: ''});
       try {
-        const value = await invoke<RequestLogsSnapshot>('usage_request_logs_read', {
+        const value = await invokeCommand<'usage_request_logs_read', RequestLogsSnapshot>('usage_request_logs_read', {
           period,
           accountId: accountId === 'all' ? null : accountId,
           model: model === 'all' ? null : model,
@@ -344,48 +310,6 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
     setPage(1);
   };
 
-  const sortHeader = (field: RequestLogSortField, label: string, align: 'left' | 'center' | 'right' = 'right') => {
-    const active = sortBy === field;
-    const descending = sortDir === 'desc';
-    const alignClass =
-      align === 'left'
-        ? 'logs-col-align-left'
-        : align === 'right'
-          ? 'logs-col-align-right'
-          : undefined;
-    return (
-      <th
-        scope="col"
-        className={alignClass}
-        aria-sort={active ? (descending ? 'descending' : 'ascending') : 'none'}
-      >
-        <button
-          type="button"
-          className={`usage-sort-button${active ? ' is-active' : ''}`}
-          title={t('usage.sortColumn', {column: label})}
-          onClick={() => selectSort(field)}
-        >
-          {label}
-          <svg
-            className="usage-sort-icon"
-            width="12"
-            height="14"
-            viewBox="0 0 12 14"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m3 5 3-3 3 3" opacity={active && !descending ? 1 : 0.3} />
-            <path d="m3 9 3 3 3-3" opacity={active && descending ? 1 : 0.3} />
-          </svg>
-        </button>
-      </th>
-    );
-  };
-
   const flashExportStatus = (msg: string) => {
     setExportStatus(msg);
     if (exportTimerRef.current) window.clearTimeout(exportTimerRef.current);
@@ -394,7 +318,7 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
 
   const copyText = async (contents: string): Promise<boolean> => {
     try {
-      await invoke('copy_result', {text: contents});
+      await invokeCommand('copy_result', {text: contents});
       return true;
     } catch {
       if (!navigator.clipboard?.writeText) return false;
@@ -549,50 +473,6 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
     goToPage(parsed, true);
   };
 
-  const sourceLabel = (entry: RequestLogEntry) => {
-    if (entry.source_kind === 'slot' && entry.sidechain) {
-      return `${t('logs.sourceSlot')} · ${t('logs.sourceSubagent')}`;
-    }
-    if (entry.source_kind === 'slot') return t('logs.sourceSlot');
-    if (entry.sidechain) return t('logs.sourceSubagent');
-    return t('logs.sourceMain');
-  };
-
-  const stopReasonLabel = (raw: string) => {
-    if (!raw) return '—';
-    const key = `logs.stopReason.${raw}`;
-    const translated = t(key);
-    return translated === key ? raw : translated;
-  };
-
-  const selectedCostBreakdown = selectedEntry
-    ? (() => {
-        const base = estimateTotalsCostUsd(entryToTotals(selectedEntry), selectedEntry.model);
-        const mult = resolveSpeedCostMultiplier(selectedEntry.model, selectedEntry.speed);
-        return {
-          ...base,
-          inputCostUsd: base.inputCostUsd * mult,
-          outputCostUsd: base.outputCostUsd * mult,
-          cacheWriteCostUsd: base.cacheWriteCostUsd * mult,
-          cacheReadCostUsd: base.cacheReadCostUsd * mult,
-          costUsd: base.costUsd * mult,
-          cacheSavingsUsd: base.cacheSavingsUsd * mult,
-        };
-      })()
-    : null;
-  const selectedParts = selectedEntry ? tokenComposition(entryToTotals(selectedEntry)) : [];
-  const selectedTotalThroughput =
-    selectedEntry && selectedEntry.duration_ms && selectedEntry.duration_ms >= 100
-      ? (selectedEntry.total_tokens / (selectedEntry.duration_ms / 1000))
-      : null;
-  const selectedEndTzBadge = selectedEntry ? formatTimezoneBadge(activeTz, selectedEntry.ts_ms) : activeTzBadge;
-  const selectedStartMs =
-    selectedEntry && selectedEntry.duration_ms != null
-      ? Math.max(0, selectedEntry.ts_ms - selectedEntry.duration_ms)
-      : null;
-  const selectedStartTzBadge =
-    selectedStartMs != null ? formatTimezoneBadge(activeTz, selectedStartMs) : null;
-
   return (
     <section className="system-page logs-page">
       <header className="cleanup-title logs-header">
@@ -651,170 +531,63 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
           </p>
         )}
 
-        <div className="settings-card logs-filter-card">
-          <div className="logs-filter-row">
-            <Tabs
-              aria-label={t('usage.periodFilter')}
-              className="usage-periods"
-              value={period}
-              onValueChange={v => {
-                setPeriod(v as UsagePeriod);
-                setPage(1);
-              }}
-              tabs={PERIODS.map(([value, key]) => ({value, label: t(key)}))}
-            />
-
-            <div className="logs-filter-controls">
-              <div className="logs-select-wrap">
-                <Select
-                  size="small"
-                  value={accountId}
-                  onValueChange={v => {
-                    setAccountId(v);
-                    setPage(1);
-                  }}
-                  aria-label={t('usage.accountFilter')}
-                  items={accountOptions}
-                />
-              </div>
-              <div className="logs-select-wrap">
-                <Select
-                  size="small"
-                  value={model}
-                  onValueChange={v => {
-                    setModel(v);
-                    setPage(1);
-                  }}
-                  aria-label={t('logs.modelFilter')}
-                  items={modelOptions}
-                />
-              </div>
-              <div className="logs-select-wrap">
-                <Select
-                  size="small"
-                  value={sourceFilter}
-                  onValueChange={v => {
-                    setSourceFilter(v as RequestLogSourceFilter);
-                    setPage(1);
-                  }}
-                  aria-label={t('logs.sourceFilter')}
-                  items={sourceOptions}
-                />
-              </div>
-              <div className="logs-select-wrap">
-                <Select
-                  size="small"
-                  value={effort}
-                  onValueChange={v => {
-                    setEffort(v);
-                    setPage(1);
-                  }}
-                  aria-label={t('logs.effortFilter')}
-                  items={effortOptions}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="logs-search-row">
-            <div className="logs-search-box">
-              <span className="logs-search-icon" aria-hidden="true">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="11" cy="11" r="7.5" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
-              </span>
-              <input
-                type="text"
-                className="logs-search-input"
-                value={searchDraft}
-                onChange={e => setSearchDraft(e.target.value)}
-                placeholder={t('logs.searchPlaceholder')}
-                aria-label={t('logs.searchPlaceholder')}
-                maxLength={64}
-              />
-              {searchDraft && (
-                <button
-                  type="button"
-                  className="logs-search-clear"
-                  aria-label={t('logs.clearSearch')}
-                  onClick={() => {
-                    setSearchDraft('');
-                    setSearch('');
-                    setPage(1);
-                  }}
-                >
-                  ×
-                </button>
-              )}
-            </div>
-
-            {sessionKey && (
-              <span className="logs-session-chip" data-logs-session-filter>
-                <span>{t('logs.sessionFilterActive', {hash: shortHash(sessionKey)})}</span>
-                <button
-                  type="button"
-                  aria-label={t('logs.clearSessionFilter')}
-                  onClick={() => {
-                    setSessionKey('');
-                    setPage(1);
-                  }}
-                >
-                  ×
-                </button>
-              </span>
-            )}
-
-            {unattributedCount > 0 && (
-              <button
-                type="button"
-                className={`logs-unattr-chip${accountId === 'unattributed' ? ' is-active' : ''}`}
-                data-logs-unattr-chip
-                title={t('logs.unattributedNote')}
-                onClick={() => {
-                  setAccountId(prev => (prev === 'unattributed' ? 'all' : 'unattributed'));
-                  setPage(1);
-                }}
-              >
-                <span className="logs-unattr-dot" aria-hidden="true" />
-                <span>{t('logs.unattributedChip', {count: num(unattributedCount)})}</span>
-              </button>
-            )}
-
-            <div className="logs-search-meta">
-              <div className="logs-select-wrap logs-tz-select" title={t('logs.tzHint')}>
-                <Select
-                  size="small"
-                  value={tzPref}
-                  onValueChange={v => {
-                    const next = v as RequestLogTimezonePref;
-                    setTzPref(next);
-                    writeLogsTimezonePref(next);
-                    setPage(1);
-                  }}
-                  aria-label={t('logs.tzFilter')}
-                  items={tzOptions}
-                />
-              </div>
-              {hasActiveFilters && (
-                <Button size="small" variant="secondary" onClick={resetFilters}>
-                  {t('usage.resetFilters')}
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {accountId === 'unattributed' && (
-          <div className="logs-info-banner" role="note" data-logs-unattr-note>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9.5" />
-              <path d="M12 10v6" />
-              <circle cx="12" cy="7.2" r="0.6" fill="currentColor" />
-            </svg>
-            <span>{t('logs.unattributedNote')}</span>
-          </div>
-        )}
+        <LogsFilterBar
+          period={period}
+          onPeriodChange={next => {
+            setPeriod(next);
+            setPage(1);
+          }}
+          accountId={accountId}
+          onAccountIdChange={next => {
+            setAccountId(next);
+            setPage(1);
+          }}
+          model={model}
+          onModelChange={next => {
+            setModel(next);
+            setPage(1);
+          }}
+          sourceFilter={sourceFilter}
+          onSourceFilterChange={next => {
+            setSourceFilter(next);
+            setPage(1);
+          }}
+          effort={effort}
+          onEffortChange={next => {
+            setEffort(next);
+            setPage(1);
+          }}
+          searchDraft={searchDraft}
+          onSearchDraftChange={setSearchDraft}
+          onClearSearch={() => {
+            setSearchDraft('');
+            setSearch('');
+            setPage(1);
+          }}
+          sessionKey={sessionKey}
+          onClearSessionKey={() => {
+            setSessionKey('');
+            setPage(1);
+          }}
+          unattributedCount={unattributedCount}
+          onToggleUnattributed={() => {
+            setAccountId(prev => (prev === 'unattributed' ? 'all' : 'unattributed'));
+            setPage(1);
+          }}
+          tzPref={tzPref}
+          onTzPrefChange={next => {
+            setTzPref(next);
+            setPage(1);
+          }}
+          hasActiveFilters={hasActiveFilters}
+          onResetFilters={resetFilters}
+          accountOptions={accountOptions}
+          modelOptions={modelOptions}
+          sourceOptions={sourceOptions}
+          effortOptions={effortOptions}
+          tzOptions={tzOptions}
+          formatNumber={num}
+        />
 
         {error && (
           <p className="banner-error usage-error" role="alert">
@@ -909,392 +682,49 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
               </div>
             </div>
 
-            <section
-              className={`settings-card logs-table-card${isTransitioning ? ' is-loading' : ''}`}
-              aria-busy={busy}
-              ref={tableCardRef}
-            >
-              <div className="logs-table-bar">
-                <div className="logs-table-bar-left">
-                  <span className="logs-range-text" role="status">
-                    {totalCount > 0
-                      ? t('logs.rangeInfo', {
-                          from: num(rangeFrom),
-                          to: num(rangeTo),
-                          count: num(totalCount),
-                        })
-                      : t('logs.empty')}
-                  </span>
-                  <span className="logs-tz-badge" title={`${activeTz || 'Local'} · ${t('logs.tzHint')}`}>
-                    {activeTzBadge}
-                  </span>
-                  <button
-                    type="button"
-                    className={`logs-order-toggle${sortBy === 'time' ? ' is-active' : ''}`}
-                    data-logs-order-toggle
-                    onClick={() => {
-                      if (sortBy === 'time') {
-                        setSortDir(dir => (dir === 'desc' ? 'asc' : 'desc'));
-                      } else {
-                        setSortBy('time');
-                        setSortDir('desc');
-                      }
-                      setPage(1);
-                    }}
-                  >
-                    {sortBy === 'time' && sortDir === 'asc' ? `↑ ${t('logs.sortOldest')}` : `↓ ${t('logs.sortNewest')}`}
-                  </button>
-                </div>
-
-                {totalPages > 1 && (
-                  <div className="logs-quick-pager" data-logs-top-pager>
-                    <button
-                      type="button"
-                      className="logs-page-btn"
-                      disabled={currentPage <= 1}
-                      aria-label={t('logs.firstPage')}
-                      title={t('logs.firstPage')}
-                      onClick={() => goToPage(1)}
-                    >
-                      «
-                    </button>
-                    <button
-                      type="button"
-                      className="logs-page-btn"
-                      disabled={currentPage <= 1}
-                      aria-label={t('usage.previousPage')}
-                      title={t('usage.previousPage')}
-                      onClick={() => goToPage(currentPage - 1)}
-                    >
-                      ‹
-                    </button>
-                    <span className="logs-quick-pager-pos">
-                      {num(currentPage)} / {num(totalPages)}
-                    </span>
-                    <button
-                      type="button"
-                      className="logs-page-btn"
-                      disabled={currentPage >= totalPages}
-                      aria-label={t('usage.nextPage')}
-                      title={t('usage.nextPage')}
-                      onClick={() => goToPage(currentPage + 1)}
-                    >
-                      ›
-                    </button>
-                    <button
-                      type="button"
-                      className="logs-page-btn"
-                      disabled={currentPage >= totalPages}
-                      aria-label={t('logs.lastPage')}
-                      title={t('logs.lastPage')}
-                      onClick={() => goToPage(totalPages)}
-                    >
-                      »
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="logs-table-wrap" role="region" aria-label={t('logs.tableLabel')} tabIndex={0}>
-                <table className="logs-table" aria-label={t('logs.tableLabel')}>
-                  <colgroup>
-                    <col className="logs-col-time" />
-                    <col className="logs-col-account" />
-                    <col className="logs-col-model" />
-                    <col className="logs-col-tokens" />
-                    <col className="logs-col-cache" />
-                    <col className="logs-col-duration" />
-                    <col className="logs-col-tps" />
-                    <col className="logs-col-cost" />
-                  </colgroup>
-                  <thead>
-                    <tr>
-                      {sortHeader('time', t('usage.time'), 'left')}
-                      <th scope="col" className="logs-col-align-left">{t('usage.account')}</th>
-                      <th scope="col" className="logs-col-align-left">{t('logs.colModel')}</th>
-                      {sortHeader('tokens', t('logs.colTokens'), 'right')}
-                      {sortHeader('cache_hit', t('logs.colCache'), 'right')}
-                      {sortHeader('duration', t('logs.colDuration'), 'right')}
-                      {sortHeader('tps', t('logs.colTps'), 'right')}
-                      {sortHeader('cost', t('logs.colCost'), 'right')}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {items.map(entry => {
-                      const family = detectModelFamily(entry.model);
-                      const tpsTier = classifyTpsTier(entry.tps);
-                      const isLegacyTiming = entry.ts_precise === false;
-                      const displayModel =
-                        entry.model === 'unknown' ? t('usage.unknownModel') : compactModelLabel(entry.model);
-                      const displayAccount = entry.account_name
-                        ? maskDisplayName(entry.account_name, entry.account_email ?? null, prefs.privacyMask)
-                        : null;
-                      const isAccountBanned = Boolean(
-                        entry.account_banned || (entry.account_id && bannedAccountIds.has(entry.account_id)),
-                      );
-                      const rowTzBadge = formatTimezoneBadge(activeTz, entry.ts_ms);
-                      const fullTimeTooltip = `${formatLogTimeFull(entry.ts_ms, locale === 'en' ? 'en' : 'zh', activeTz, !isLegacyTiming)} ${rowTzBadge}${isLegacyTiming ? ` · ${t('logs.legacyTimingHint')}` : ''}`;
-                      return (
-                        <tr
-                          key={entry.event_key}
-                          tabIndex={0}
-                          onClick={() => setSelectedEntry(entry)}
-                          onKeyDown={e => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setSelectedEntry(entry);
-                            }
-                          }}
-                        >
-                          <td className="logs-col-align-left">
-                            <div className="logs-time-cell">
-                              <span
-                                className="logs-time-main"
-                                title={fullTimeTooltip}
-                              >
-                                {formatLogTimeShort(entry.ts_ms, locale === 'en' ? 'en' : 'zh', activeTz, referenceYear)}
-                              </span>
-                              <span className="logs-time-sub">
-                                <span>{shortHash(entry.event_key, 6)}</span>
-                                {entry.source_kind === 'slot' && (
-                                  <span className="logs-source-badge" data-source="slot">{t('logs.sourceSlotShort')}</span>
-                                )}
-                                {entry.sidechain && (
-                                  <span className="logs-source-badge" data-source="subagent">{t('logs.sourceSubagentShort')}</span>
-                                )}
-                                {isLegacyTiming && (
-                                  <span className="logs-source-badge" data-source="archived" title={t('logs.legacyTimingHint')}>
-                                    {t('logs.legacyTimingBadge')}
-                                  </span>
-                                )}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="logs-col-align-left">
-                            <div className="logs-account-cell">
-                              {displayAccount ? (
-                                <span className="logs-account-row">
-                                  <span
-                                    className="logs-account-name"
-                                    title={prefs.privacyMask ? undefined : entry.account_name ?? undefined}
-                                  >
-                                    {displayAccount}
-                                  </span>
-                                  {entry.account_plan && (
-                                    <span
-                                      className="identity-plan-pill"
-                                      data-plan-tier={normalizePlanSlug(entry.account_plan)}
-                                    >
-                                      {entry.account_plan}
-                                    </span>
-                                  )}
-                                  {isAccountBanned && (
-                                    <span className="usage-banned-pill" data-logs-account-banned>
-                                      {t('identities.ban.badge')}
-                                    </span>
-                                  )}
-                                </span>
-                              ) : (
-                                <span className="logs-account-unattr" title={t('logs.unattributedNote')}>
-                                  {t('logs.unattributed')}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="logs-col-align-left">
-                            <div className="logs-model-cell">
-                              <span className="logs-model-primary">
-                                {family.label && (
-                                  <em className="usage-model-family" data-family={family.key}>
-                                    {family.label}
-                                  </em>
-                                )}
-                                <span className="logs-model-name" title={entry.model}>
-                                  {displayModel}
-                                </span>
-                              </span>
-                              {(entry.effort || entry.speed || entry.tool_count > 0) && (
-                                <span className="logs-model-tags">
-                                  {entry.effort && (
-                                    <span className="usage-effort-badge" data-effort={entry.effort}>
-                                      {entry.effort}
-                                    </span>
-                                  )}
-                                  {entry.speed && entry.speed !== 'standard' && (
-                                    <span className="logs-mini-pill" data-speed={entry.speed}>
-                                      {entry.speed}
-                                    </span>
-                                  )}
-                                  {entry.tool_count > 0 && (
-                                    <span className="logs-mini-pill" data-tools="true">
-                                      {t('logs.toolsBadge', {count: entry.tool_count})}
-                                    </span>
-                                  )}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td
-                            className="logs-col-align-right"
-                            title={`${num(entry.total_tokens)} · ${t('usage.input')} ${num(entry.input_tokens)} · ${t('usage.output')} ${num(entry.output_tokens)} · ${t('usage.cacheWrite')} ${num(entry.cache_creation_tokens)} · ${t('usage.cacheRead')} ${num(entry.cache_read_tokens)}`}
-                          >
-                            <div className="logs-tokens-cell">
-                              <span className="logs-tokens-total">{num(entry.total_tokens, true)}</span>
-                              <span className="logs-tokens-io">
-                                {t('usage.output')} {num(entry.output_tokens, true)}
-                              </span>
-                            </div>
-                          </td>
-                          <td
-                            className="logs-col-align-right"
-                            title={`${t('usage.cacheWrite')}: ${num(entry.cache_creation_tokens, true)} · ${t('usage.cacheRead')}: ${num(entry.cache_read_tokens, true)}`}
-                          >
-                            {percent(entry.cache_hit_rate)}
-                          </td>
-                          <td
-                            className="logs-col-align-right"
-                            title={entry.duration_ms == null && isLegacyTiming ? t('logs.legacyTimingHint') : undefined}
-                          >
-                            {entry.duration_ms != null ? (
-                              <span>{formatDurationMs(entry.duration_ms)}</span>
-                            ) : (
-                              <span className="logs-muted-dash">—</span>
-                            )}
-                          </td>
-                          <td className="logs-col-align-right">
-                            {entry.tps != null ? (
-                              <span className="logs-tps-pill" data-tier={tpsTier}>
-                                {formatTps(entry.tps, false)}
-                              </span>
-                            ) : (
-                              <span className="logs-muted-dash">—</span>
-                            )}
-                          </td>
-                          <td className="logs-cost-cell logs-col-align-right" title={formatPreciseUsd(entry.estimated_cost_usd)}>
-                            {formatPreciseUsd(entry.estimated_cost_usd)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                {!items.length && (
-                  <p className="usage-model-empty" role="status">
-                    {t('logs.empty')}
-                  </p>
-                )}
-              </div>
-
-              {totalCount > 0 && (
-                <div className="logs-pagination" data-logs-pagination>
-                  <span className="logs-pagination-info" role="status">
-                    {t('logs.pageInfo', {
-                      count: num(totalCount),
-                      page: num(currentPage),
-                      pages: num(totalPages),
-                    })}
-                  </span>
-                  <div className="logs-pagination-controls">
-                    <div className="logs-page-size">
-                      <span>{t('logs.perPage')}</span>
-                      <Select
-                        size="small"
-                        value={String(pageSize)}
-                        onValueChange={v => {
-                          setPageSize(Number(v));
-                          setPage(1);
-                          setJumpDraft('');
-                          tableCardRef.current?.scrollIntoView({block: 'start'});
-                        }}
-                        aria-label={t('logs.perPage')}
-                        items={PAGE_SIZES.map(n => ({value: String(n), label: String(n)}))}
-                      />
-                    </div>
-
-                    <div className="logs-pager-buttons" role="navigation" aria-label={t('logs.tableLabel')}>
-                      <button
-                        type="button"
-                        className="logs-page-btn"
-                        disabled={currentPage <= 1}
-                        title={t('logs.firstPage')}
-                        aria-label={t('logs.firstPage')}
-                        onClick={() => goToPage(1, true)}
-                      >
-                        «
-                      </button>
-                      <button
-                        type="button"
-                        className="logs-page-btn"
-                        disabled={currentPage <= 1}
-                        onClick={() => goToPage(currentPage - 1, true)}
-                      >
-                        {t('usage.previousPage')}
-                      </button>
-                      {pageTokens.map((token, idx) =>
-                        token === 'ellipsis' ? (
-                          <span key={`e-${idx}`} className="logs-page-ellipsis" aria-hidden="true">
-                            …
-                          </span>
-                        ) : (
-                          <button
-                            key={token}
-                            type="button"
-                            className={`logs-page-btn${token === currentPage ? ' is-current' : ''}`}
-                            aria-current={token === currentPage ? 'page' : undefined}
-                            onClick={() => goToPage(token, true)}
-                          >
-                            {token}
-                          </button>
-                        ),
-                      )}
-                      <button
-                        type="button"
-                        className="logs-page-btn"
-                        disabled={currentPage >= totalPages}
-                        onClick={() => goToPage(currentPage + 1, true)}
-                      >
-                        {t('usage.nextPage')}
-                      </button>
-                      <button
-                        type="button"
-                        className="logs-page-btn"
-                        disabled={currentPage >= totalPages}
-                        title={t('logs.lastPage')}
-                        aria-label={t('logs.lastPage')}
-                        onClick={() => goToPage(totalPages, true)}
-                      >
-                        »
-                      </button>
-                    </div>
-
-                    {totalPages > 1 && (
-                      <form className="logs-page-jump" onSubmit={submitJumpPage}>
-                        <label htmlFor="logs-jump-input">{t('logs.jumpToPage')}</label>
-                        <input
-                          id="logs-jump-input"
-                          type="number"
-                          min={1}
-                          max={totalPages}
-                          inputMode="numeric"
-                          className="logs-page-jump-input"
-                          placeholder={String(currentPage)}
-                          aria-label={t('logs.jumpPageLabel')}
-                          value={jumpDraft}
-                          onChange={e => setJumpDraft(e.target.value)}
-                        />
-                        <button
-                          type="submit"
-                          className="logs-page-btn"
-                          disabled={!jumpDraft.trim()}
-                        >
-                          {t('logs.jumpConfirm')}
-                        </button>
-                      </form>
-                    )}
-                  </div>
-                </div>
-              )}
-            </section>
+            <LogsTable
+              tableCardRef={tableCardRef}
+              busy={busy}
+              isTransitioning={isTransitioning}
+              items={items}
+              totalCount={totalCount}
+              rangeFrom={rangeFrom}
+              rangeTo={rangeTo}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              pageSize={pageSize}
+              pageTokens={pageTokens}
+              jumpDraft={jumpDraft}
+              onJumpDraftChange={setJumpDraft}
+              onSubmitJumpPage={submitJumpPage}
+              onGoToPage={goToPage}
+              onPageSizeChange={size => {
+                setPageSize(size);
+                setPage(1);
+                setJumpDraft('');
+                tableCardRef.current?.scrollIntoView({block: 'start'});
+              }}
+              sortBy={sortBy}
+              sortDir={sortDir}
+              onToggleTimeOrder={() => {
+                if (sortBy === 'time') {
+                  setSortDir(dir => (dir === 'desc' ? 'asc' : 'desc'));
+                } else {
+                  setSortBy('time');
+                  setSortDir('desc');
+                }
+                setPage(1);
+              }}
+              onSelectSort={selectSort}
+              activeTz={activeTz}
+              activeTzBadge={activeTzBadge}
+              referenceYear={referenceYear}
+              privacyMask={prefs.privacyMask}
+              bannedAccountIds={bannedAccountIds}
+              onSelectEntry={setSelectedEntry}
+              formatNumber={num}
+              formatPercent={percent}
+            />
           </>
         )}
 
@@ -1325,272 +755,34 @@ export function RequestLogsPanel({onFocusAccount}: {onFocusAccount?: (accountId:
         </Disclosure>
       </div>
 
-      <AppDialog
-        open={selectedEntry !== null}
-        onOpenChange={open => {
-          if (!open) {
-            setSelectedEntry(null);
-            setCopiedId(false);
-          }
+      <RequestInspectorDialog
+        selectedEntry={selectedEntry}
+        onClose={() => {
+          setSelectedEntry(null);
+          setCopiedId(false);
         }}
-        title={t('logs.detailTitle')}
-        description={
-          selectedEntry
-            ? `${selectedEntry.model === 'unknown' ? t('usage.unknownModel') : selectedEntry.model} · ${formatLogTimeFull(selectedEntry.ts_ms, locale === 'en' ? 'en' : 'zh', activeTz, selectedEntry.ts_precise !== false)} ${selectedEndTzBadge}`
-            : undefined
-        }
-        width={620}
-        footer={
-          <Button variant="secondary" onClick={() => setSelectedEntry(null)}>
-            {t('关闭弹窗')}
-          </Button>
-        }
-      >
-        {selectedEntry && (
-          <div className="logs-detail-grid">
-            <div className="logs-detail-perf">
-              <div className="logs-detail-perf-card">
-                <span>{t('usage.estimatedCost')}</span>
-                <strong>{formatPreciseUsd(selectedEntry.estimated_cost_usd)}</strong>
-              </div>
-              <div className="logs-detail-perf-card">
-                <span>{t('logs.colTps')}</span>
-                <strong>{formatTps(selectedEntry.tps)}</strong>
-              </div>
-              <div className="logs-detail-perf-card">
-                <span>{t('logs.colDuration')}</span>
-                <strong>{formatDurationMs(selectedEntry.duration_ms)}</strong>
-              </div>
-              <div className="logs-detail-perf-card">
-                <span>{t('usage.cacheHit')}</span>
-                <strong>{percent(selectedEntry.cache_hit_rate)}</strong>
-              </div>
-            </div>
-
-            <div className="logs-detail-meta">
-              <div className="logs-detail-field">
-                <span>{t('logs.detailEndTime')}</span>
-                <div className="logs-detail-field-row">
-                  <strong className="logs-detail-mono">
-                    {formatLogTimeFull(
-                      selectedEntry.ts_ms,
-                      locale === 'en' ? 'en' : 'zh',
-                      activeTz,
-                      selectedEntry.ts_precise !== false,
-                    )}
-                  </strong>
-                  <span className="logs-tz-badge">{selectedEndTzBadge}</span>
-                </div>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailStartTime')}</span>
-                <div className="logs-detail-field-row">
-                  <strong
-                    className="logs-detail-mono"
-                    title={selectedEntry.ts_precise === false ? t('logs.legacyTimingHint') : undefined}
-                  >
-                    {selectedStartMs != null
-                      ? formatLogTimeFull(
-                          selectedStartMs,
-                          locale === 'en' ? 'en' : 'zh',
-                          activeTz,
-                          selectedEntry.ts_precise !== false,
-                        )
-                      : '—'}
-                  </strong>
-                  {selectedStartTzBadge && (
-                    <span className="logs-tz-badge">{selectedStartTzBadge}</span>
-                  )}
-                </div>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailRequestHash')}</span>
-                <div className="logs-detail-field-row">
-                  <strong className="logs-detail-mono">{shortHash(selectedEntry.event_key, 12)}</strong>
-                  <button
-                    type="button"
-                    className="logs-detail-link-btn"
-                    onClick={() => {
-                      void copyText(selectedEntry.event_key).then(ok => {
-                        if (ok) {
-                          setCopiedId(true);
-                          if (copyIdTimerRef.current) window.clearTimeout(copyIdTimerRef.current);
-                          copyIdTimerRef.current = window.setTimeout(() => setCopiedId(false), 1800);
-                        }
-                      });
-                    }}
-                  >
-                    {t(copiedId ? 'logs.copied' : 'logs.copyHash')}
-                  </button>
-                </div>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailSessionHash')}</span>
-                <div className="logs-detail-field-row">
-                  <strong className="logs-detail-mono">
-                    {selectedEntry.session_key ? shortHash(selectedEntry.session_key, 12) : '—'}
-                  </strong>
-                  {selectedEntry.session_key && (
-                    <button
-                      type="button"
-                      className="logs-detail-link-btn"
-                      onClick={() => {
-                        setSessionKey(selectedEntry.session_key!);
-                        setPage(1);
-                        setSelectedEntry(null);
-                      }}
-                    >
-                      {t('logs.filterThisSession')}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('usage.account')}</span>
-                <div className="logs-detail-field-row">
-                  <strong title={prefs.privacyMask ? undefined : selectedEntry.account_name ?? undefined}>
-                    {selectedEntry.account_name
-                      ? maskDisplayName(
-                          selectedEntry.account_name,
-                          selectedEntry.account_email ?? null,
-                          prefs.privacyMask,
-                        )
-                      : t('logs.unattributed')}
-                  </strong>
-                  {(selectedEntry.account_banned ||
-                    (selectedEntry.account_id && bannedAccountIds.has(selectedEntry.account_id))) && (
-                    <span className="usage-banned-pill" data-logs-detail-account-banned>
-                      {t('identities.ban.badge')}
-                    </span>
-                  )}
-                  {selectedEntry.account_id && onFocusAccount && (
-                    <button
-                      type="button"
-                      className="logs-detail-link-btn"
-                      onClick={() => {
-                        const targetId = selectedEntry.account_id!;
-                        setSelectedEntry(null);
-                        onFocusAccount(targetId);
-                      }}
-                    >
-                      {t('usage.focusCardBtn')}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailAccountEmail')}</span>
-                <strong title={prefs.privacyMask ? undefined : selectedEntry.account_email ?? undefined}>
-                  {selectedEntry.account_email
-                    ? maskEmailAddress(selectedEntry.account_email, prefs.privacyMask)
-                    : '—'}
-                </strong>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailSource')}</span>
-                <strong>{sourceLabel(selectedEntry)}</strong>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailStopReason')}</span>
-                <strong className="logs-detail-mono">{stopReasonLabel(selectedEntry.stop_reason)}</strong>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailEffortSpeed')}</span>
-                <strong>
-                  {[selectedEntry.effort || '—', selectedEntry.speed || 'standard'].join(' / ')}
-                </strong>
-              </div>
-
-              <div className="logs-detail-field">
-                <span>{t('logs.detailToolsThroughput')}</span>
-                <strong>
-                  {t('logs.toolsBadge', {count: selectedEntry.tool_count})}
-                  {selectedTotalThroughput != null
-                    ? ` · ${formatTps(selectedTotalThroughput)}`
-                    : ''}
-                </strong>
-              </div>
-            </div>
-
-            {!selectedEntry.account_id && (
-              <p className="logs-detail-note" role="note">
-                {t('logs.unattributedNote')}
-              </p>
-            )}
-            {selectedEntry.ts_precise === false && (
-              <p className="logs-detail-note" role="note">
-                {t('logs.legacyTimingHint')}
-              </p>
-            )}
-
-            <div className="logs-detail-tokens">
-              <div className="logs-detail-tokens-head">
-                <span>
-                  {t('usage.total')}: {num(selectedEntry.total_tokens)}
-                </span>
-                <span>
-                  {t('logs.kpiCacheSaved', {cost: formatPreciseUsd(selectedEntry.cache_savings_usd)})}
-                </span>
-              </div>
-              <div className="usage-composition-track" aria-hidden="true">
-                {selectedParts.map(part => (
-                  <span
-                    key={part.kind}
-                    data-token-kind={part.kind}
-                    style={{width: `${Math.min(100, part.share * 100)}%`}}
-                  />
-                ))}
-              </div>
-              <div className="logs-detail-tokens-grid">
-                <div className="logs-detail-bucket" data-token-kind="input">
-                  <span><i aria-hidden="true" />{t('usage.input')}</span>
-                  <strong>
-                    {num(selectedEntry.input_tokens)}
-                    {selectedCostBreakdown && (
-                      <small>{formatPreciseUsd(selectedCostBreakdown.inputCostUsd)}</small>
-                    )}
-                  </strong>
-                </div>
-                <div className="logs-detail-bucket" data-token-kind="output">
-                  <span><i aria-hidden="true" />{t('usage.output')}</span>
-                  <strong>
-                    {num(selectedEntry.output_tokens)}
-                    {selectedCostBreakdown && (
-                      <small>{formatPreciseUsd(selectedCostBreakdown.outputCostUsd)}</small>
-                    )}
-                  </strong>
-                </div>
-                <div className="logs-detail-bucket" data-token-kind="cacheWrite">
-                  <span><i aria-hidden="true" />{t('usage.cacheWrite')}</span>
-                  <strong>
-                    {num(selectedEntry.cache_creation_tokens)}
-                    {selectedCostBreakdown && (
-                      <small>{formatPreciseUsd(selectedCostBreakdown.cacheWriteCostUsd)}</small>
-                    )}
-                  </strong>
-                </div>
-                <div className="logs-detail-bucket" data-token-kind="cacheRead">
-                  <span><i aria-hidden="true" />{t('usage.cacheRead')}</span>
-                  <strong>
-                    {num(selectedEntry.cache_read_tokens)}
-                    {selectedCostBreakdown && (
-                      <small>{formatPreciseUsd(selectedCostBreakdown.cacheReadCostUsd)}</small>
-                    )}
-                  </strong>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </AppDialog>
+        activeTz={activeTz}
+        activeTzBadge={activeTzBadge}
+        privacyMask={prefs.privacyMask}
+        bannedAccountIds={bannedAccountIds}
+        copiedId={copiedId}
+        onCopyHash={hash => {
+          void copyText(hash).then(ok => {
+            if (ok) {
+              setCopiedId(true);
+              if (copyIdTimerRef.current) window.clearTimeout(copyIdTimerRef.current);
+              copyIdTimerRef.current = window.setTimeout(() => setCopiedId(false), 1800);
+            }
+          });
+        }}
+        onFilterSession={nextKey => {
+          setSessionKey(nextKey);
+          setPage(1);
+        }}
+        onFocusAccount={onFocusAccount}
+        formatNumber={num}
+        formatPercent={percent}
+      />
     </section>
   );
 }

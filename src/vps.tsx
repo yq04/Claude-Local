@@ -7,9 +7,9 @@
 import {Button, Checkbox, Input, Select} from 'cromma-ui';
 import {Refresh, CheckTickCircle, Share01, Server, Settings01, Globe, ShieldCheck} from 'cromma-ui/pika';
 import {useEffect, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand, safeIgnoreIpc} from './ipc/client';
 import {AppDialog} from './dialog';
-import {useI18n, type Locale} from './i18n';
+import {useI18n, tNativeError, type I18nKeyNoParams, type Locale} from './i18n';
 import {maskIpAddress, normalizeProxyEndpoint} from './risk-model';
 import {
   ANTHROPIC_CORE_DOMAINS,
@@ -42,7 +42,7 @@ export const KOOKEEY_REFERRAL_URL = 'https://www.kookeey.com/?aff=14151075';
 
 const claudeDomains = ['claude.ai', 'api.anthropic.com', 'platform.claude.com', 'downloads.claude.ai'] as const;
 
-const domainRoleKeys: Record<(typeof claudeDomains)[number], string> = {
+const domainRoleKeys: Record<(typeof claudeDomains)[number], I18nKeyNoParams> = {
   'claude.ai': 'network.role_claude_ai',
   'api.anthropic.com': 'network.role_api',
   'platform.claude.com': 'network.role_platform',
@@ -141,7 +141,7 @@ export function VpsPanel() {
     : diagnostics && !diagnosticsError
       ? t('已通过 {v0} / {v1} 项', {v0: passed, v1: claudeDomains.length})
       : diagnosticsError
-        ? t(diagnosticsError)
+        ? tNativeError(diagnosticsError)
         : t('检测中');
 
   const aiPrompt = buildAiProxyPrompt(locale);
@@ -152,7 +152,11 @@ export function VpsPanel() {
   const [includeProxyGroups, setIncludeProxyGroups] = useState(false);
   const [rows, setRows] = useState<Array<{port?: string; group?: string; note?: string}>>([]);
   const [importing, setImporting] = useState(false);
-  const [importMessage, setImportMessage] = useState<{key: string; count?: number; total?: number} | null>(null);
+  const [importMessage, setImportMessage] = useState<
+    | {key: 'network.multiPortImported'; count: number; total: number}
+    | {key: 'network.multiPortImportEmpty' | 'network.multiPortImportFailed'}
+    | null
+  >(null);
   const start = Number(multiPortStartInput);
   const startIsValid = isValidBridgePort(start) && start + multiPortCount - 1 <= 65535;
   const defaultPorts = Array.from({length: multiPortCount}, (_, i) => startIsValid ? String(start + i) : '');
@@ -178,8 +182,8 @@ export function VpsPanel() {
     setImportMessage(null);
     try {
       const [identities, relay] = await Promise.all([
-        invoke<IdentityState>('identities_read'),
-        invoke<{config: SmartRelayConfig}>('identities_orchestrator_state').catch(() => null),
+        invokeCommand<'identities_read', IdentityState>('identities_read'),
+        safeIgnoreIpc(invokeCommand<'identities_orchestrator_state', {config: SmartRelayConfig} | null>('identities_orchestrator_state'), 'vps.orchestrator_state', null),
       ]);
       const allImported = collectImportedLocalPorts(
         identities,
@@ -213,7 +217,7 @@ export function VpsPanel() {
     setCopyingId(id);
     try {
       try {
-        await invoke('copy_result', {text: value});
+        await invokeCommand('copy_result', {text: value});
       } catch {
         if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
         await navigator.clipboard.writeText(value);
@@ -233,7 +237,7 @@ export function VpsPanel() {
     setDiagnostics(null);
     setDiagnosticsError('');
     try {
-      const results = await invoke<DomainDiagnosis[]>('network_diagnose_domains');
+      const results = await invokeCommand<'network_diagnose_domains', DomainDiagnosis[]>('network_diagnose_domains');
       if (!Array.isArray(results)) throw new Error('检测结果无效，请重试。');
       setDiagnostics(results);
       if (claudeDomains.some(domain => !results.some(item => item.domain === domain))) setDiagnosticsError('部分检测未返回结果，请重试。');
@@ -433,7 +437,7 @@ export function VpsPanel() {
               </span>
               <strong>{t(statusText)}</strong>
               {diagnostics && !diagnosticsError && <span>{t('已通过 {v0} / {v1} 项', {v0: passed, v1: claudeDomains.length})}</span>}
-              {diagnosticsError && <p>{t(diagnosticsError)}</p>}
+              {diagnosticsError && <p>{tNativeError(diagnosticsError)}</p>}
             </div>
           )}
           <ul className="domain-diagnostics-list">
@@ -450,7 +454,7 @@ export function VpsPanel() {
                     {item && (
                       <span className="domain-detail">
                         {item.status_code ? `HTTP ${item.status_code} · ` : ''}
-                        {t(item.message)}
+                        {tNativeError(item.message)}
                       </span>
                     )}
                     {item?.ip && (
@@ -528,7 +532,13 @@ export function VpsPanel() {
             <Button variant="secondary" size="small" loading={importing} disabled={importing} onClick={() => void importBoundPorts()}>
               {t('network.multiPortImport')}
             </Button>
-            {importMessage && <small role="status">{t(importMessage.key, {count: importMessage.count ?? 0, total: importMessage.total ?? 0})}</small>}
+            {importMessage && (
+              <small role="status">
+                {importMessage.key === 'network.multiPortImported'
+                  ? t(importMessage.key, {count: importMessage.count, total: importMessage.total})
+                  : t(importMessage.key)}
+              </small>
+            )}
           </div>
           <div className="network-multiport-groups">
             {defaultPorts.map((port, index) => (

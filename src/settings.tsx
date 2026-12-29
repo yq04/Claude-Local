@@ -1,24 +1,17 @@
 /**
- * [INPUT]: 共享界面语言状态、宿主语言写入命令、Tauri 本机应用版本、settings-model 响应式视图偏好与主题预设、smart-relay-model 多账号智能接力与轮换策略、floating-monitor-model 悬浮窗开启/鼠标穿透状态、wallpaper-store 本地自定义壁纸与主色调提取引擎、身份备份组件与 Cromma UI 控件。
+ * [INPUT]: 共享界面语言状态、AppTransport IPC 网关（src/ipc/client.ts）、useMonitorWindowState 悬浮窗状态钩子、settings-model 响应式视图偏好与主题预设、smart-relay-model 多账号智能接力与轮换策略、wallpaper-store 本地自定义壁纸与主色调提取引擎、身份备份组件与 Cromma UI 控件。
  * [OUTPUT]: 统一 44px 工具栏页头与紧凑分段切换器的「软件设置」四分页：通用（含原生 smart_relay_v1.json 安全同步、80%~100% 换号阈值、OpusPlan 混合别名说明、自动续跑与默认重置）、外观与布局（含自适应换行强调色分段控制与唯一偏好重置行）、数据管理与关于（精简版本与架构卡片）；紧致行距与 28px 中性图标角标，功能边界与选项契约保持完整。
- * [POS]: 独立设置面板；视图偏好与身份备份均由用户手动触发，不联网、不检查或安装更新、不替换当前身份库。
+ * [POS]: 独立设置面板（Wave 1A 标杆试点：零直接导入 @tauri-apps/api/*）；视图偏好与身份备份均由用户手动触发，不联网、不检查或安装更新、不替换当前身份库。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {useEffect, useRef, useState, type ChangeEvent, type ReactNode} from 'react';
+import {useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode} from 'react';
 import {Button, Select, SegmentedControl, Switch, Tabs} from 'cromma-ui';
 import {ShieldCheck, FolderDefault, Settings01, Globe} from 'cromma-ui/pika';
-import {getVersion} from '@tauri-apps/api/app';
-import {invoke} from '@tauri-apps/api/core';
-import {listen} from '@tauri-apps/api/event';
 import appLogo from '../assets/claude-local-mark.svg';
-import {
-  MONITOR_BUS_CHANNEL,
-  postMonitorBusMessage,
-  type MonitorBusMessage,
-  type MonitorWindowState,
-} from './floating-monitor-model';
+import {getAppVersion, invokeCommand, safeIgnoreIpc} from './ipc/client';
+import {useMonitorWindowState} from './shared/hooks/useMonitorWindowState';
 import './floating-monitor.css';
-import {useI18n, setLocale, type Locale} from './i18n';
+import {useI18n, tNativeError, setLocale, type I18nKeyNoParams, type Locale} from './i18n';
 import {
   applyThemePreset,
   resetPreferences,
@@ -38,13 +31,10 @@ import {
 } from './settings-model';
 import {clearCustomWallpaper, processWallpaperFile, useCustomWallpaper} from './wallpaper-store';
 import {BackupPanel} from './backup-panel';
+import {RelayStrategyForm} from './identities/RelayStrategyForm';
 import {
-  RELAY_AFFINITY_MODES,
   RELAY_CLI_EFFORTS,
   RELAY_CLI_MODELS,
-  RELAY_RATE_LIMIT_MODES,
-  RELAY_SPENT_THRESHOLDS,
-  RELAY_STRATEGIES,
   relayCliModelDisplayLabel,
   resetSmartRelayConfig,
   syncNativeSmartRelayConfigIfLive,
@@ -52,14 +42,12 @@ import {
   useSmartRelayConfig,
   type RelayCliEffort,
   type RelayCliModel,
-  type RelaySpentThreshold,
-  type RelayStrategy,
 } from './smart-relay-model';
 import type {Page} from './navigation';
 
 type SettingsTab = 'general' | 'appearance' | 'data' | 'about';
 
-const accents: readonly [AccentTone, string, string][] = [
+const accents: readonly [AccentTone, I18nKeyNoParams, string][] = [
   ['terracotta', '赤陶橙', '#c96442'],
   ['cockpit', '座舱蓝', '#2563eb'],
   ['emerald', '翡翠绿', '#059669'],
@@ -68,7 +56,7 @@ const accents: readonly [AccentTone, string, string][] = [
   ['amber', '琥珀金', '#d97706'],
 ];
 
-const presetButtons: readonly [ThemePresetId, string, string][] = [
+const presetButtons: readonly [ThemePresetId, I18nKeyNoParams, string][] = [
   ['parchment', 'settings.preset.parchment', '#c96442'],
   ['auroraGlass', 'settings.preset.auroraGlass', '#2563eb'],
   ['sunsetGlass', 'settings.preset.sunsetGlass', '#d97757'],
@@ -76,7 +64,7 @@ const presetButtons: readonly [ThemePresetId, string, string][] = [
   ['nebulaDark', 'settings.preset.nebulaDark', '#8b5cf6'],
 ];
 
-const backdrops: readonly [BackdropStyle, string][] = [
+const backdrops: readonly [BackdropStyle, I18nKeyNoParams][] = [
   ['minimal', 'settings.backdrop.minimal'],
   ['aurora', 'settings.backdrop.aurora'],
   ['sunset', 'settings.backdrop.sunset'],
@@ -87,20 +75,20 @@ const backdrops: readonly [BackdropStyle, string][] = [
   ['custom', 'settings.backdrop.custom'],
 ];
 
-const fontFamilies: readonly [FontFamily, string][] = [
+const fontFamilies: readonly [FontFamily, I18nKeyNoParams][] = [
   ['system', 'settings.font.system'],
   ['modern', 'settings.font.modern'],
   ['humanist', 'settings.font.humanist'],
   ['serif', 'settings.font.serif'],
 ];
 
-const monoFonts: readonly [MonoFontFamily, string][] = [
+const monoFonts: readonly [MonoFontFamily, I18nKeyNoParams][] = [
   ['cascadia', 'settings.mono.cascadia'],
   ['jetbrains', 'settings.mono.jetbrains'],
   ['consolas', 'settings.mono.consolas'],
 ];
 
-const startupOptions: readonly [StartupPage, string][] = [
+const startupOptions: readonly [StartupPage, I18nKeyNoParams][] = [
   ['remember', 'settings.startupRemember'],
   ['cleaner', '身份管理'],
   ['quick', '快速配置'],
@@ -146,82 +134,33 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
   const [copiedPath, setCopiedPath] = useState(false);
   const [langBusy, setLangBusy] = useState(false);
   const [wallpaperBusy, setWallpaperBusy] = useState(false);
-  const [monitorOpen, setMonitorOpen] = useState(false);
-  const [monitorClickThrough, setMonitorClickThrough] = useState(false);
   const [error, setError] = useState('');
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
+  const copiedPathTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void invoke<MonitorWindowState>('monitor_window_state')
-      .then(st => {
-        if (active && st) {
-          setMonitorOpen(Boolean(st.open));
-          setMonitorClickThrough(Boolean(st.clickThrough));
-        }
-      })
-      .catch(() => {});
-    void listen<MonitorWindowState>('monitor-window-state', event => {
-      if (active && event.payload) {
-        setMonitorOpen(Boolean(event.payload.open));
-        setMonitorClickThrough(Boolean(event.payload.clickThrough));
-      }
-    })
-      .then(fn => {
-        if (active) unlisten = fn;
-        else fn();
-      })
-      .catch(() => {});
-    let channel: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        channel = new BroadcastChannel(MONITOR_BUS_CHANNEL);
-        channel.onmessage = (event: MessageEvent<MonitorBusMessage>) => {
-          const msg = event.data;
-          if (msg && typeof msg === 'object' && msg.type === 'window-state' && active) {
-            setMonitorOpen(Boolean(msg.state.open));
-            setMonitorClickThrough(Boolean(msg.state.clickThrough));
-          }
-        };
-      } catch {
-        channel = null;
-      }
-    }
-    return () => {
-      active = false;
-      if (unlisten) unlisten();
-      if (channel) channel.close();
-    };
+  const handleMonitorError = useCallback((message: string) => {
+    setError(message);
   }, []);
 
-  const toggleMonitorWindow = async () => {
+  const {
+    open: monitorOpen,
+    clickThrough: monitorClickThrough,
+    toggle: rawToggleMonitorWindow,
+  } = useMonitorWindowState({onError: handleMonitorError});
+
+  const toggleMonitorWindow = useCallback(async () => {
     setError('');
-    if (monitorOpen && monitorClickThrough) {
-      setMonitorClickThrough(false);
-      try {
-        const state = await invoke<MonitorWindowState>('monitor_window_set_click_through', {clickThrough: false});
-        setMonitorOpen(Boolean(state.open));
-        setMonitorClickThrough(Boolean(state.clickThrough));
-        postMonitorBusMessage({type: 'window-state', state});
-      } catch (e) {
-        setMonitorClickThrough(true);
-        setError(String(e));
+    await rawToggleMonitorWindow();
+  }, [rawToggleMonitorWindow]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedPathTimerRef.current !== null) {
+        window.clearTimeout(copiedPathTimerRef.current);
+        copiedPathTimerRef.current = null;
       }
-      return;
-    }
-    const next = !monitorOpen;
-    setMonitorOpen(next);
-    try {
-      const state = await invoke<MonitorWindowState>('monitor_window_set_open', {open: next});
-      setMonitorOpen(Boolean(state.open));
-      setMonitorClickThrough(Boolean(state.clickThrough));
-      postMonitorBusMessage({type: 'window-state', state});
-    } catch (e) {
-      setMonitorOpen(!next);
-      setError(String(e));
-    }
-  };
+    };
+  }, []);
 
   useEffect(() => {
     void syncNativeSmartRelayConfigIfLive();
@@ -229,11 +168,9 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
 
   useEffect(() => {
     let live = true;
-    void getVersion()
-      .then(v => {
-        if (live && v) setVersion(v);
-      })
-      .catch(() => {});
+    void safeIgnoreIpc(getAppVersion(), 'settings.get_version', '').then(v => {
+      if (live && v) setVersion(v);
+    });
     return () => {
       live = false;
     };
@@ -244,7 +181,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
     setLangBusy(true);
     setError('');
     try {
-      await invoke('ui_language_write', {language: next});
+      await invokeCommand('ui_language_write', {language: next});
       startSmoothTransition(() => setLocale(next));
     } catch (e) {
       setError(String(e));
@@ -256,7 +193,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
   async function openDataDir() {
     setError('');
     try {
-      await invoke('identities_backup_open_location');
+      await invokeCommand('identities_backup_open_location');
     } catch (e) {
       setError(String(e));
     }
@@ -265,9 +202,15 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
   async function copyDataDir() {
     setError('');
     try {
-      await invoke('copy_result', {text: dataDir});
+      await invokeCommand('copy_result', {text: dataDir});
       setCopiedPath(true);
-      window.setTimeout(() => setCopiedPath(false), 1800);
+      if (copiedPathTimerRef.current !== null) {
+        window.clearTimeout(copiedPathTimerRef.current);
+      }
+      copiedPathTimerRef.current = window.setTimeout(() => {
+        copiedPathTimerRef.current = null;
+        setCopiedPath(false);
+      }, 1800);
     } catch (e) {
       setError(String(e));
     }
@@ -375,54 +318,11 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
           onCheckedChange={enabled => updateSmartRelayConfig({enabled})}
         />
       </SettingsRow>
-      <SettingsRow title={t('settings.relayStrategyLabel')} detail={t(`relay.strategyDesc.${smartRelay.strategy}`)}>
-        <Select
-          aria-label={t('settings.relayStrategyLabel')}
-          size="small"
-          value={smartRelay.strategy}
-          onValueChange={v => updateSmartRelayConfig({strategy: v as RelayStrategy})}
-          items={RELAY_STRATEGIES.map(s => ({
-            value: s,
-            label: t(`relay.strategy.${s}`),
-          }))}
-        />
-      </SettingsRow>
-      <SettingsRow title={t('settings.relayRateLimitLabel')} detail={t(`relay.rateLimitDesc.${smartRelay.rateLimitMode}`)}>
-        <SegmentedControl
-          aria-label={t('settings.relayRateLimitLabel')}
-          size="small"
-          value={smartRelay.rateLimitMode}
-          onValueChange={rateLimitMode => updateSmartRelayConfig({rateLimitMode})}
-          items={RELAY_RATE_LIMIT_MODES.map(m => ({
-            value: m,
-            label: t(`relay.rateLimit.${m}`),
-          }))}
-        />
-      </SettingsRow>
-      <SettingsRow title={t('settings.relayAffinityLabel')} detail={t(`relay.affinityDesc.${smartRelay.affinityMode}`)}>
-        <SegmentedControl
-          aria-label={t('settings.relayAffinityLabel')}
-          size="small"
-          value={smartRelay.affinityMode}
-          onValueChange={affinityMode => updateSmartRelayConfig({affinityMode})}
-          items={RELAY_AFFINITY_MODES.map(m => ({
-            value: m,
-            label: t(`relay.affinity.${m}`),
-          }))}
-        />
-      </SettingsRow>
-      <SettingsRow title={t('settings.relayThresholdLabel')} detail={t('relay.thresholdDesc', {pct: smartRelay.spentThresholdPct})}>
-        <SegmentedControl
-          aria-label={t('settings.relayThresholdLabel')}
-          size="small"
-          value={String(smartRelay.spentThresholdPct)}
-          onValueChange={v => updateSmartRelayConfig({spentThresholdPct: Number(v) as RelaySpentThreshold})}
-          items={RELAY_SPENT_THRESHOLDS.map(pct => ({
-            value: String(pct),
-            label: `${pct}%`,
-          }))}
-        />
-      </SettingsRow>
+      <RelayStrategyForm
+        variant="settings"
+        config={smartRelay}
+        onUpdate={patch => updateSmartRelayConfig(patch)}
+      />
       <SettingsRow title={t('settings.relayPreferredReturnLabel')} detail={t('settings.relayPreferredReturnHint')}>
         <Switch
           aria-label={t('settings.relayPreferredReturnLabel')}
@@ -792,11 +692,11 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
           ]}
         />
       </header>
-      {privacyError && <p className="system-feedback error" role="alert">{t(privacyError)}</p>}
+      {privacyError && <p className="system-feedback error" role="alert">{tNativeError(privacyError)}</p>}
 
       {error && (
         <p role="alert" className="system-feedback error">
-          {t(error)}
+          {tNativeError(error)}
         </p>
       )}
 

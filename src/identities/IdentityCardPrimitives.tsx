@@ -5,7 +5,7 @@
  * [PROTOCOL]: Update this header and `src/CLAUDE.md` when changing primitives or shared identity panel types.
  */
 import type {KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from '../ipc/client';
 import {formatSubscriptionAndResets, type SubscriptionExpiryBadge} from '../identity-online-quota';
 import {evaluateQuota, formatCompactEta, formatElapsedSinceReset, formatResetClock, type WeeklyPace} from '../identity-quota';
 import type {ActiveSession, Identity, IdentitySubscriptionMetadata} from '../identity-model';
@@ -366,7 +366,7 @@ export function normalizeNativeErrorKey(err: unknown): string {
 
 export async function copyTextWithClipboardFallback(text: string): Promise<boolean> {
   try {
-    await invoke('copy_result', {text});
+    await invokeCommand('copy_result', {text});
     return true;
   } catch {
     try {

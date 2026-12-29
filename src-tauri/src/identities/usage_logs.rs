@@ -10,7 +10,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    cmp::Ordering,
     collections::{BTreeSet, HashMap},
     path::Path,
 };
@@ -146,105 +145,59 @@ pub(in crate::identities) struct RequestLogsQuery<'a> {
     pub timezone: Option<&'a str>,
 }
 
-/// Official Anthropic API per-1M-token USD pricing aligned with `usage-model.ts` and `profile/local_usage.rs`.
-pub(in crate::identities) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
+/// Single-source Anthropic API per-1M-token USD pricing backed by `crate::generated_specs`.
+pub(in crate::identities) fn resolve_model_pricing_for_input(
+    model: &str,
+    total_input_tokens: f64,
+) -> (f64, f64, f64, f64) {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("haiku") {
-        if lower.contains("haiku-5-5") || lower.contains("haiku-5.5") {
-            return (0.10, 0.50, 0.125, 0.01);
-        }
-        if lower.contains("3-5-haiku") || lower.contains("3.5-haiku") {
-            return (0.80, 4.00, 1.00, 0.08);
-        }
-        return (1.00, 5.00, 1.25, 0.10);
-    }
-    if lower.contains("opus") {
-        if lower.contains("opus-5-6")
-            || lower.contains("opus-5.6")
-            || lower.contains("opus-5-5")
-            || lower.contains("opus-5.5")
-        {
-            return (4.00, 20.00, 5.00, 0.20);
-        }
-        if lower.contains("opus-4-5")
-            || lower.contains("opus-4.5")
-            || lower.contains("opus-4-6")
-            || lower.contains("opus-4.6")
-            || lower.contains("opus-4-7")
-            || lower.contains("opus-4.7")
-            || lower.contains("opus-4-8")
-            || lower.contains("opus-4.8")
-            || lower.contains("opus-5")
-        {
-            return (5.00, 25.00, 6.25, 0.50);
-        }
-        return (15.00, 75.00, 18.75, 1.50);
-    }
-    if lower.contains("fable") || lower.contains("mythos") {
-        if lower.contains("mythos-preview") {
-            return (25.00, 125.00, 31.25, 2.50);
-        }
-        if lower.contains("fable-5-2")
-            || lower.contains("fable-5.2")
-            || lower.contains("mythos-5-2")
-            || lower.contains("mythos-5.2")
-        {
-            return (8.00, 40.00, 10.00, 0.20);
-        }
-        if lower.contains("fable-5-1")
-            || lower.contains("fable-5.1")
-            || lower.contains("mythos-5-1")
-            || lower.contains("mythos-5.1")
-        {
-            return (10.00, 50.00, 12.50, 0.25);
-        }
-        return (10.00, 50.00, 12.50, 1.00);
-    }
-    if lower.contains("sonnet-5-6")
-        || lower.contains("sonnet-5.6")
-        || lower.contains("sonnet-5-5")
-        || lower.contains("sonnet-5.5")
-    {
-        return (2.00, 10.00, 2.50, 0.10);
-    }
-    if lower.contains("sonnet-5") {
-        return (2.00, 10.00, 2.50, 0.20);
-    }
-    (3.00, 15.00, 3.75, 0.30)
+    let tier = crate::generated_specs::MODEL_PRICING_TIERS
+        .iter()
+        .find(|t| {
+            let name_ok = t.match_substrings.is_empty()
+                || t.match_substrings.iter().any(|sub| lower.contains(sub));
+            let min_ok = t
+                .min_total_input_exclusive
+                .is_none_or(|min_v| total_input_tokens > min_v);
+            let max_ok = t
+                .max_total_input
+                .is_none_or(|max_v| total_input_tokens <= max_v);
+            name_ok && min_ok && max_ok
+        })
+        .unwrap_or_else(|| {
+            crate::generated_specs::MODEL_PRICING_TIERS
+                .last()
+                .expect("MODEL_PRICING_TIERS must not be empty")
+        });
+    (
+        tier.input_per_m,
+        tier.output_per_m,
+        tier.cache_write_5m_per_m,
+        tier.cache_read_per_m,
+    )
+}
+
+#[cfg(test)]
+pub(in crate::identities) fn resolve_model_pricing(model: &str) -> (f64, f64, f64, f64) {
+    resolve_model_pricing_for_input(model, 0.0)
 }
 
 pub(in crate::identities) fn speed_cost_multiplier(model: &str, speed: &str) -> f64 {
     let m = model.to_ascii_lowercase();
-    match speed {
-        "ultrafast" if m.contains("fable-5-2") || m.contains("fable-5.2") => 4.0,
-        "fast"
-            if m.contains("fable-5-2")
-                || m.contains("fable-5.2")
-                || m.contains("opus-4-8")
-                || m.contains("opus-4.8")
-                || m.contains("opus-5") =>
-        {
-            2.0
-        }
-        "fast"
-            if m.contains("opus-4-6")
-                || m.contains("opus-4.6")
-                || m.contains("opus-4-7")
-                || m.contains("opus-4.7") =>
-        {
-            6.0
-        }
-        _ => 1.0,
-    }
+    let sp = speed.trim().to_ascii_lowercase();
+    crate::generated_specs::SPEED_MULTIPLIERS
+        .iter()
+        .find(|r| r.speed == sp && r.match_substrings.iter().any(|sub| m.contains(sub)))
+        .map_or(1.0, |r| r.multiplier)
 }
 
 /// Haiku 5.5 switches to its long-context tier once one request's total input
 /// (`input + cache creation + cache read`) exceeds this many tokens.
-const HAIKU_5_5_LONG_CONTEXT_INPUT: u64 = 100_000;
+const HAIKU_5_5_LONG_CONTEXT_INPUT: u64 =
+    crate::generated_specs::HAIKU_5_5_LONG_CONTEXT_THRESHOLD_TOKENS as u64;
 
-/// Per-request USD estimate aligned with `profile/local_usage.rs::estimate_turn_cost_usd` where
-/// the ledger allows it: identical per-model prices, speed multipliers and the Haiku 5.5
-/// >100k-input long-context tier `(0.50, 2.50, 0.625, 0.05)`.
+/// Per-request USD estimate aligned with `profile/local_usage.rs::estimate_turn_cost_usd` and
+/// `crate::generated_specs::MODEL_PRICING_TIERS` where the ledger schema allows it.
 ///
 /// Known, intentional gaps (no ledger schema migration in this phase): the `events` table stores
 /// only a combined cache-creation count, so every cache write is priced at the 5-minute rate
@@ -259,16 +212,9 @@ pub(in crate::identities) fn estimate_request_cost(
     cache_read: u64,
     speed: &str,
 ) -> (f64, f64) {
-    let lower = model.to_ascii_lowercase();
     let total_input = input.saturating_add(creation).saturating_add(cache_read);
-    let (p_in, p_out, p_write, p_read) = if (lower.contains("haiku-5-5")
-        || lower.contains("haiku-5.5"))
-        && total_input > HAIKU_5_5_LONG_CONTEXT_INPUT
-    {
-        (0.50, 2.50, 0.625, 0.05)
-    } else {
-        resolve_model_pricing(model)
-    };
+    let (p_in, p_out, p_write, p_read) =
+        resolve_model_pricing_for_input(model, total_input as f64);
     let mult = speed_cost_multiplier(model, speed);
     let cost = ((input as f64 * p_in
         + output as f64 * p_out
@@ -312,28 +258,69 @@ fn compute_cache_hit(input: u64, creation: u64, cache_read: u64) -> Option<f64> 
     }
 }
 
-fn cmp_opt_f64_nulls_last(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            let ord = x.partial_cmp(&y).unwrap_or(Ordering::Equal);
-            if desc { ord.reverse() } else { ord }
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
         }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+        out.push(ch);
     }
+    out
 }
 
-fn cmp_opt_u64_nulls_last(a: Option<u64>, b: Option<u64>, desc: bool) -> Ordering {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            let ord = x.cmp(&y);
-            if desc { ord.reverse() } else { ord }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
+/// SQLite cost expression mirroring `estimate_request_cost` (model tier, Haiku 5.5 >100k
+/// long-context tier, and speed multiplier) so `ORDER BY cost LIMIT/OFFSET` runs in SQL.
+fn sql_cost_expr() -> &'static str {
+    "((CASE \
+        WHEN LOWER(model) LIKE '%haiku%' THEN \
+            CASE \
+                WHEN (LOWER(model) LIKE '%haiku-5-5%' OR LOWER(model) LIKE '%haiku-5.5%') \
+                     AND (MAX(input,0)+MAX(creation,0)+MAX(cache_read,0)) > 100000 \
+                    THEN MAX(input,0)*0.50 + MAX(output,0)*2.50 + MAX(creation,0)*0.625 + MAX(cache_read,0)*0.05 \
+                WHEN LOWER(model) LIKE '%haiku-5-5%' OR LOWER(model) LIKE '%haiku-5.5%' \
+                    THEN MAX(input,0)*0.10 + MAX(output,0)*0.50 + MAX(creation,0)*0.125 + MAX(cache_read,0)*0.01 \
+                WHEN LOWER(model) LIKE '%3-5-haiku%' OR LOWER(model) LIKE '%3.5-haiku%' \
+                    THEN MAX(input,0)*0.80 + MAX(output,0)*4.00 + MAX(creation,0)*1.00 + MAX(cache_read,0)*0.08 \
+                ELSE MAX(input,0)*1.00 + MAX(output,0)*5.00 + MAX(creation,0)*1.25 + MAX(cache_read,0)*0.10 \
+            END \
+        WHEN LOWER(model) LIKE '%opus%' THEN \
+            CASE \
+                WHEN LOWER(model) LIKE '%opus-5-6%' OR LOWER(model) LIKE '%opus-5.6%' \
+                     OR LOWER(model) LIKE '%opus-5-5%' OR LOWER(model) LIKE '%opus-5.5%' \
+                    THEN MAX(input,0)*4.00 + MAX(output,0)*20.00 + MAX(creation,0)*5.00 + MAX(cache_read,0)*0.20 \
+                WHEN LOWER(model) LIKE '%opus-4-5%' OR LOWER(model) LIKE '%opus-4.5%' \
+                     OR LOWER(model) LIKE '%opus-4-6%' OR LOWER(model) LIKE '%opus-4.6%' \
+                     OR LOWER(model) LIKE '%opus-4-7%' OR LOWER(model) LIKE '%opus-4.7%' \
+                     OR LOWER(model) LIKE '%opus-4-8%' OR LOWER(model) LIKE '%opus-4.8%' \
+                     OR LOWER(model) LIKE '%opus-5%' \
+                    THEN MAX(input,0)*5.00 + MAX(output,0)*25.00 + MAX(creation,0)*6.25 + MAX(cache_read,0)*0.50 \
+                ELSE MAX(input,0)*15.00 + MAX(output,0)*75.00 + MAX(creation,0)*18.75 + MAX(cache_read,0)*1.50 \
+            END \
+        WHEN LOWER(model) LIKE '%fable%' OR LOWER(model) LIKE '%mythos%' THEN \
+            CASE \
+                WHEN LOWER(model) LIKE '%mythos-preview%' \
+                    THEN MAX(input,0)*25.00 + MAX(output,0)*125.00 + MAX(creation,0)*31.25 + MAX(cache_read,0)*2.50 \
+                WHEN LOWER(model) LIKE '%fable-5-2%' OR LOWER(model) LIKE '%fable-5.2%' \
+                     OR LOWER(model) LIKE '%mythos-5-2%' OR LOWER(model) LIKE '%mythos-5.2%' \
+                    THEN MAX(input,0)*8.00 + MAX(output,0)*40.00 + MAX(creation,0)*10.00 + MAX(cache_read,0)*0.20 \
+                WHEN LOWER(model) LIKE '%fable-5-1%' OR LOWER(model) LIKE '%fable-5.1%' \
+                     OR LOWER(model) LIKE '%mythos-5-1%' OR LOWER(model) LIKE '%mythos-5.1%' \
+                    THEN MAX(input,0)*10.00 + MAX(output,0)*50.00 + MAX(creation,0)*12.50 + MAX(cache_read,0)*0.25 \
+                ELSE MAX(input,0)*10.00 + MAX(output,0)*50.00 + MAX(creation,0)*12.50 + MAX(cache_read,0)*1.00 \
+            END \
+        WHEN LOWER(model) LIKE '%sonnet-5-6%' OR LOWER(model) LIKE '%sonnet-5.6%' \
+             OR LOWER(model) LIKE '%sonnet-5-5%' OR LOWER(model) LIKE '%sonnet-5.5%' \
+            THEN MAX(input,0)*2.00 + MAX(output,0)*10.00 + MAX(creation,0)*2.50 + MAX(cache_read,0)*0.10 \
+        WHEN LOWER(model) LIKE '%sonnet-5%' \
+            THEN MAX(input,0)*2.00 + MAX(output,0)*10.00 + MAX(creation,0)*2.50 + MAX(cache_read,0)*0.20 \
+        ELSE MAX(input,0)*3.00 + MAX(output,0)*15.00 + MAX(creation,0)*3.75 + MAX(cache_read,0)*0.30 \
+    END) / 1000000.0) * (CASE \
+        WHEN COALESCE(speed,'') = 'ultrafast' AND (LOWER(model) LIKE '%fable-5-2%' OR LOWER(model) LIKE '%fable-5.2%') THEN 4.0 \
+        WHEN COALESCE(speed,'') = 'fast' AND (LOWER(model) LIKE '%fable-5-2%' OR LOWER(model) LIKE '%fable-5.2%' OR LOWER(model) LIKE '%opus-4-8%' OR LOWER(model) LIKE '%opus-4.8%' OR LOWER(model) LIKE '%opus-5%') THEN 2.0 \
+        WHEN COALESCE(speed,'') = 'fast' AND (LOWER(model) LIKE '%opus-4-6%' OR LOWER(model) LIKE '%opus-4.6%' OR LOWER(model) LIKE '%opus-4-7%' OR LOWER(model) LIKE '%opus-4.7%') THEN 6.0 \
+        ELSE 1.0 \
+    END)"
 }
 
 struct AccountMeta {
@@ -532,78 +519,457 @@ pub(in crate::identities) fn read_request_logs_at(
         .min(snapshot_now)
         .min(i64::MAX as u64) as i64;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT event_key, session_key, ts, ts_ms, model, COALESCE(effort,''), \
-             input, output, creation, cache_read, reasoning, COALESCE(account_key,''), \
-             weak, sidechain, duration_ms, COALESCE(stop_reason,''), COALESCE(tool_count,0), \
-             COALESCE(speed,''), COALESCE(source_kind,'main') \
-             FROM events WHERE ts>=?1 AND ts<=?2 ORDER BY ts DESC, COALESCE(ts_ms, ts*1000) DESC, event_key DESC",
-        )
-        .map_err(|_| "usage ledger unavailable")?;
-
-    let rows = stmt
-        .query_map(params![ts_from, ts_to], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
-                r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?.max(0) as u64,
-                r.get::<_, i64>(7)?.max(0) as u64,
-                r.get::<_, i64>(8)?.max(0) as u64,
-                r.get::<_, i64>(9)?.max(0) as u64,
-                r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-                r.get::<_, String>(11)?,
-                r.get::<_, i64>(12)? != 0,
-                r.get::<_, i64>(13)? != 0,
-                r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
-                r.get::<_, String>(15)?,
-                r.get::<_, i64>(16)?.max(0) as u32,
-                r.get::<_, String>(17)?,
-                r.get::<_, String>(18)?,
-            ))
-        })
-        .map_err(|_| "usage ledger unavailable")?;
-
+    // 1. Collect period-wide filter options & weak-id flag via lightweight SQLite GROUP BY
+    //    queries (O(#distinct models/efforts/accounts), never loading every event row).
     let mut available_models = BTreeSet::new();
     let mut available_efforts = BTreeSet::new();
     let mut account_counts: HashMap<String, u64> = HashMap::new();
     let mut has_unattributed = false;
     let mut unattributed_count: u64 = 0;
-    let mut has_weak = false;
 
-    let search_needle = query
-        .search
-        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
-        .filter(|s| !s.is_empty());
-    let session_prefix = query
-        .session_key
-        .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let model_filter = query
+    if let Ok(mut q) = conn.prepare(
+        "SELECT model FROM events WHERE ts>=?1 AND ts<=?2 GROUP BY model ORDER BY model ASC",
+    ) {
+        if let Ok(rows) = q.query_map(params![ts_from, ts_to], |r| r.get::<_, String>(0)) {
+            for m in rows.flatten() {
+                available_models.insert(m);
+            }
+        }
+    }
+    if let Ok(mut q) = conn.prepare(
+        "SELECT effort FROM events WHERE ts>=?1 AND ts<=?2 AND effort!='' GROUP BY effort ORDER BY effort ASC",
+    ) {
+        if let Ok(rows) = q.query_map(params![ts_from, ts_to], |r| r.get::<_, String>(0)) {
+            for ef in rows.flatten() {
+                available_efforts.insert(ef);
+            }
+        }
+    }
+    let fb_before_i64 = fallback_before.map(|v| v.min(i64::MAX as u64) as i64);
+    if let Ok(mut q) = conn.prepare(
+        "SELECT COALESCE(account_key,''), CASE WHEN (?3 IS NOT NULL AND ts <= ?3) THEN 1 ELSE 0 END, COUNT(*) \
+         FROM events WHERE ts>=?1 AND ts<=?2 GROUP BY 1, 2",
+    ) {
+        if let Ok(rows) = q.query_map(params![ts_from, ts_to, fb_before_i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        }) {
+            for (owner, before_fb, cnt) in rows.flatten() {
+                let resolved = key_to_id
+                    .get(&owner)
+                    .cloned()
+                    .or_else(|| if before_fb { fallback_id.clone() } else { None });
+                if let Some(aid) = resolved {
+                    *account_counts.entry(aid).or_insert(0) += cnt;
+                } else {
+                    has_unattributed = true;
+                    unattributed_count = unattributed_count.saturating_add(cnt);
+                }
+            }
+        }
+    }
+    let has_weak: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE weak=1 AND ts>=?1 AND ts<=?2)",
+            params![ts_from, ts_to],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    // 2. Build parameterized WHERE clause matching the exact legacy filter semantics.
+    let mut where_parts: Vec<String> = vec!["ts>=? AND ts<=?".into()];
+    let mut bind_vals: Vec<rusqlite::types::Value> = vec![ts_from.into(), ts_to.into()];
+
+    let all_known_keys: Vec<String> = key_to_id.keys().cloned().collect();
+    let push_in_keys = |expr: &str,
+                        keys: &[String],
+                        parts: &mut Vec<String>,
+                        binds: &mut Vec<rusqlite::types::Value>,
+                        negated: bool| {
+        if keys.is_empty() {
+            if negated {
+                parts.push("1=1".into());
+            } else {
+                parts.push("1=0".into());
+            }
+            return;
+        }
+        let ph = vec!["?"; keys.len()].join(",");
+        if negated {
+            parts.push(format!("{expr} NOT IN ({ph})"));
+        } else {
+            parts.push(format!("{expr} IN ({ph})"));
+        }
+        for k in keys {
+            binds.push(k.clone().into());
+        }
+    };
+
+    if let Some(filter_acc) = query.account_id {
+        match filter_acc {
+            "unattributed" => {
+                if !all_known_keys.is_empty() {
+                    let ph = vec!["?"; all_known_keys.len()].join(",");
+                    for k in &all_known_keys {
+                        bind_vals.push(k.clone().into());
+                    }
+                    if let (Some(_), Some(fb_ts)) = (fallback_id.as_ref(), fb_before_i64) {
+                        where_parts.push(format!(
+                            "(COALESCE(account_key,'') NOT IN ({ph}) AND ts > ?)"
+                        ));
+                        bind_vals.push(fb_ts.into());
+                    } else {
+                        where_parts.push(format!("COALESCE(account_key,'') NOT IN ({ph})"));
+                    }
+                } else if let (Some(_), Some(fb_ts)) = (fallback_id.as_ref(), fb_before_i64) {
+                    where_parts.push("ts > ?".into());
+                    bind_vals.push(fb_ts.into());
+                }
+            }
+            target => {
+                let target_keys: Vec<String> = key_to_id
+                    .iter()
+                    .filter(|(_, v)| v.as_str() == target)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let is_fb = fallback_id.as_deref() == Some(target) && fb_before_i64.is_some();
+                if is_fb {
+                    let fb_ts = fb_before_i64.unwrap();
+                    let mut sub = Vec::new();
+                    if !target_keys.is_empty() {
+                        let ph = vec!["?"; target_keys.len()].join(",");
+                        sub.push(format!("COALESCE(account_key,'') IN ({ph})"));
+                        for k in &target_keys {
+                            bind_vals.push(k.clone().into());
+                        }
+                    }
+                    if !all_known_keys.is_empty() {
+                        let ph = vec!["?"; all_known_keys.len()].join(",");
+                        sub.push(format!(
+                            "(COALESCE(account_key,'') NOT IN ({ph}) AND ts <= ?)"
+                        ));
+                        for k in &all_known_keys {
+                            bind_vals.push(k.clone().into());
+                        }
+                        bind_vals.push(fb_ts.into());
+                    } else {
+                        sub.push("ts <= ?".into());
+                        bind_vals.push(fb_ts.into());
+                    }
+                    where_parts.push(format!("({})", sub.join(" OR ")));
+                } else {
+                    push_in_keys(
+                        "COALESCE(account_key,'')",
+                        &target_keys,
+                        &mut where_parts,
+                        &mut bind_vals,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(mf) = query
         .model
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
-    let effort_filter = query
+        .filter(|s| !s.is_empty() && s != "all")
+    {
+        where_parts.push("LOWER(model) = ?".into());
+        bind_vals.push(mf.into());
+    }
+    if let Some(ef) = query
         .effort
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
-    let source_filter = query
+        .filter(|s| !s.is_empty() && s != "all")
+    {
+        if ef == "none" {
+            where_parts.push("COALESCE(effort,'') = ''".into());
+        } else {
+            where_parts.push("LOWER(COALESCE(effort,'')) = ?".into());
+            bind_vals.push(ef.into());
+        }
+    }
+    if let Some(sf) = query
         .source_filter
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+        .filter(|s| !s.is_empty() && s != "all")
+    {
+        match sf.as_str() {
+            "main" => where_parts.push("(sidechain = 0 AND COALESCE(source_kind,'main') != 'slot')".into()),
+            "subagent" => where_parts.push("sidechain != 0".into()),
+            "slot" => where_parts.push("COALESCE(source_kind,'main') = 'slot'".into()),
+            _ => {}
+        }
+    }
+    if let Some(sp) = query
+        .session_key
+        .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        where_parts.push("LOWER(COALESCE(session_key,'')) LIKE ? ESCAPE '\\'".into());
+        bind_vals.push(format!("{}%", escape_like(&sp)).into());
+    }
+    if let Some(needle) = query
+        .search
+        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        let escaped = escape_like(&needle);
+        let prefix_pat = format!("{escaped}%");
+        let contains_pat = format!("%{escaped}%");
+        let mut or_parts = vec![
+            "LOWER(event_key) LIKE ? ESCAPE '\\'".to_string(),
+            "LOWER(COALESCE(session_key,'')) LIKE ? ESCAPE '\\'".to_string(),
+            "LOWER(model) LIKE ? ESCAPE '\\'".to_string(),
+            "LOWER(COALESCE(effort,'')) LIKE ? ESCAPE '\\'".to_string(),
+            "LOWER(COALESCE(stop_reason,'')) LIKE ? ESCAPE '\\'".to_string(),
+            "LOWER(COALESCE(speed,'')) LIKE ? ESCAPE '\\'".to_string(),
+        ];
+        bind_vals.push(prefix_pat.clone().into());
+        bind_vals.push(prefix_pat.into());
+        bind_vals.push(contains_pat.clone().into());
+        bind_vals.push(contains_pat.clone().into());
+        bind_vals.push(contains_pat.clone().into());
+        bind_vals.push(contains_pat.into());
 
-    let mut matched: Vec<RequestLogEntry> = Vec::new();
+        // Account-name search uses Rust Unicode `to_lowercase()` so CJK/non-ASCII names match.
+        let matching_account_ids: Vec<String> = accounts_by_id
+            .iter()
+            .filter(|(_, (acc, _))| acc.name.to_lowercase().contains(&needle))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let matching_keys: Vec<String> = key_to_id
+            .iter()
+            .filter(|(_, id)| matching_account_ids.iter().any(|m| m == *id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !matching_keys.is_empty() {
+            let ph = vec!["?"; matching_keys.len()].join(",");
+            or_parts.push(format!("COALESCE(account_key,'') IN ({ph})"));
+            for k in &matching_keys {
+                bind_vals.push(k.clone().into());
+            }
+        }
+        if let (Some(fb_id), Some(fb_ts)) = (fallback_id.as_ref(), fb_before_i64) {
+            if matching_account_ids.iter().any(|m| m == fb_id) {
+                if !all_known_keys.is_empty() {
+                    let ph = vec!["?"; all_known_keys.len()].join(",");
+                    or_parts.push(format!(
+                        "(COALESCE(account_key,'') NOT IN ({ph}) AND ts <= ?)"
+                    ));
+                    for k in &all_known_keys {
+                        bind_vals.push(k.clone().into());
+                    }
+                    bind_vals.push(fb_ts.into());
+                } else {
+                    or_parts.push("ts <= ?".into());
+                    bind_vals.push(fb_ts.into());
+                }
+            }
+        }
+        where_parts.push(format!("({})", or_parts.join(" OR ")));
+    }
+    let where_sql = where_parts.join(" AND ");
+
+    // 3. Push KPI totals & USD cost aggregation down into SQLite `GROUP BY (model, speed, >100k)`.
     let mut summary = RequestLogsSummary::default();
-    let mut durations: Vec<u64> = Vec::new();
-    let mut timed_output_sum: u64 = 0;
-    let mut timed_duration_sum_ms: u64 = 0;
+    let agg_sql = format!(
+        "SELECT model, COALESCE(speed,''), \
+         CASE WHEN (MAX(input,0)+MAX(creation,0)+MAX(cache_read,0)) > {HAIKU_5_5_LONG_CONTEXT_INPUT} THEN 1 ELSE 0 END, \
+         COUNT(*), SUM(MAX(input,0)), SUM(MAX(output,0)), SUM(MAX(creation,0)), SUM(MAX(cache_read,0)) \
+         FROM events WHERE {where_sql} GROUP BY 1, 2, 3"
+    );
+    {
+        let mut agg_stmt = conn
+            .prepare(&agg_sql)
+            .map_err(|_| "usage ledger unavailable")?;
+        let agg_rows = agg_stmt
+            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?.max(0) as u64,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                    r.get::<_, i64>(7)?.max(0) as u64,
+                ))
+            })
+            .map_err(|_| "usage ledger unavailable")?;
+        for (model, speed, is_long_ctx, cnt, sum_in, sum_out, sum_cr, sum_rd) in agg_rows.flatten()
+        {
+            let synthetic_total_input = if is_long_ctx {
+                crate::generated_specs::HAIKU_5_5_LONG_CONTEXT_THRESHOLD_TOKENS + 1.0
+            } else {
+                0.0
+            };
+            let (p_in, p_out, p_write, p_read) =
+                resolve_model_pricing_for_input(&model, synthetic_total_input);
+            let mult = speed_cost_multiplier(&model, &speed);
+            let grp_cost = ((sum_in as f64 * p_in
+                + sum_out as f64 * p_out
+                + sum_cr as f64 * p_write
+                + sum_rd as f64 * p_read)
+                / 1_000_000.0)
+                * mult;
+            let grp_savings = ((sum_rd as f64 * (p_in - p_read).max(0.0)) / 1_000_000.0) * mult;
+            summary.total_requests = summary.total_requests.saturating_add(cnt);
+            summary.input_tokens = summary.input_tokens.saturating_add(sum_in);
+            summary.output_tokens = summary.output_tokens.saturating_add(sum_out);
+            summary.cache_creation_tokens = summary.cache_creation_tokens.saturating_add(sum_cr);
+            summary.cache_read_tokens = summary.cache_read_tokens.saturating_add(sum_rd);
+            summary.total_tokens = summary
+                .total_tokens
+                .saturating_add(sum_in)
+                .saturating_add(sum_out)
+                .saturating_add(sum_cr)
+                .saturating_add(sum_rd);
+            summary.total_cost_usd += grp_cost;
+            summary.total_cache_savings_usd += grp_savings;
+        }
+    }
+    if summary.total_requests > 0 {
+        summary.avg_cost_usd = Some(summary.total_cost_usd / summary.total_requests as f64);
+        summary.avg_tokens = Some(summary.total_tokens as f64 / summary.total_requests as f64);
+    }
+    summary.overall_cache_hit_rate = compute_cache_hit(
+        summary.input_tokens,
+        summary.cache_creation_tokens,
+        summary.cache_read_tokens,
+    );
 
-    for row in rows.flatten() {
-        let (
+    // 4. Push duration & TPS KPIs (sane duration/TPS filter + exact P95 via LIMIT 1 OFFSET).
+    let sane_dur_cond = "duration_ms IS NOT NULL AND duration_ms > 0 AND (MAX(output,0) = 0 OR (CAST(MAX(output,0) AS REAL) * 1000.0 / duration_ms) <= 2000.0)";
+    let dur_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0), \
+         COALESCE(SUM(CASE WHEN MAX(output,0) > 0 AND duration_ms >= 100 THEN MAX(output,0) ELSE 0 END), 0), \
+         COALESCE(SUM(CASE WHEN MAX(output,0) > 0 AND duration_ms >= 100 THEN duration_ms ELSE 0 END), 0), \
+         MAX(CASE WHEN MAX(output,0) > 0 AND duration_ms >= 100 THEN CAST(MAX(output,0) AS REAL) * 1000.0 / duration_ms ELSE NULL END) \
+         FROM events WHERE {where_sql} AND {sane_dur_cond}"
+    );
+    if let Ok((timed_cnt, sum_dur_ms, timed_out_sum, timed_dur_sum, peak_raw)) = conn.query_row(
+        &dur_sql,
+        rusqlite::params_from_iter(bind_vals.iter()),
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, Option<f64>>(4)?,
+            ))
+        },
+    ) {
+        if timed_cnt > 0 {
+            summary.timed_requests = timed_cnt;
+            summary.avg_duration_ms = Some(sum_dur_ms / timed_cnt);
+            let p95_idx = ((timed_cnt as f64 * 0.95).ceil() as u64)
+                .saturating_sub(1)
+                .min(timed_cnt - 1);
+            let p95_sql = format!(
+                "SELECT duration_ms FROM events WHERE {where_sql} AND {sane_dur_cond} \
+                 ORDER BY duration_ms ASC LIMIT 1 OFFSET {p95_idx}"
+            );
+            summary.p95_duration_ms = conn
+                .query_row(&p95_sql, rusqlite::params_from_iter(bind_vals.iter()), |r| {
+                    Ok(r.get::<_, i64>(0)?.max(0) as u64)
+                })
+                .ok();
+        }
+        if timed_out_sum > 0 && timed_dur_sum >= 100 {
+            let weighted = timed_out_sum as f64 / (timed_dur_sum as f64 / 1000.0);
+            if weighted.is_finite() {
+                summary.avg_tps = Some((weighted * 10.0).round() / 10.0);
+            }
+        }
+        if let Some(p) = peak_raw.filter(|v| v.is_finite() && *v <= MAX_SANE_TPS) {
+            summary.peak_tps = Some((p * 10.0).round() / 10.0);
+        }
+    }
+
+    // 5. Paginated page query with SQL ORDER BY + LIMIT/OFFSET (O(page_size) memory).
+    let total_count = summary.total_requests;
+    let page_size = query.page_size.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE);
+    let total_pages = total_count.div_ceil(page_size as u64).max(1) as u32;
+    let page = query.page.clamp(1, total_pages);
+    let offset = (page.saturating_sub(1) as u64).saturating_mul(page_size as u64);
+
+    let dir = if query.sort_desc { "DESC" } else { "ASC" };
+    let ts_ms_expr = "COALESCE(ts_ms, ts * 1000)";
+    let total_tok_expr = "(MAX(input,0)+MAX(output,0)+MAX(creation,0)+MAX(cache_read,0))";
+    let denom_expr = "(MAX(input,0)+MAX(creation,0)+MAX(cache_read,0))";
+    let tps_valid_expr = format!("({sane_dur_cond} AND MAX(output,0) > 0 AND duration_ms >= 100)");
+    let tps_val_expr = "(ROUND((CAST(MAX(output,0) AS REAL) * 1000.0 / duration_ms) * 10.0) / 10.0)";
+    let order_sql = match query.sort_by {
+        "tokens" => format!("{total_tok_expr} {dir}, {ts_ms_expr} DESC, event_key DESC"),
+        "output" => format!("MAX(output,0) {dir}, {ts_ms_expr} DESC, event_key DESC"),
+        "cost" => format!("({}) {dir}, {ts_ms_expr} DESC, event_key DESC", sql_cost_expr()),
+        "tps" => format!(
+            "(CASE WHEN {tps_valid_expr} THEN 0 ELSE 1 END) ASC, \
+             (CASE WHEN {tps_valid_expr} THEN {tps_val_expr} ELSE NULL END) {dir}, \
+             {ts_ms_expr} DESC, event_key DESC"
+        ),
+        "duration" => format!(
+            "(CASE WHEN {sane_dur_cond} THEN 0 ELSE 1 END) ASC, \
+             (CASE WHEN {sane_dur_cond} THEN duration_ms ELSE NULL END) {dir}, \
+             {ts_ms_expr} DESC, event_key DESC"
+        ),
+        "cache_hit" => format!(
+            "(CASE WHEN {denom_expr} > 0 THEN 0 ELSE 1 END) ASC, \
+             (CASE WHEN {denom_expr} > 0 THEN CAST(MAX(cache_read,0) AS REAL) / {denom_expr} ELSE NULL END) {dir}, \
+             {ts_ms_expr} DESC, event_key DESC"
+        ),
+        _ => format!("{ts_ms_expr} {dir}, {ts_ms_expr} DESC, event_key DESC"),
+    };
+
+    let page_sql = format!(
+        "SELECT event_key, session_key, ts, ts_ms, model, COALESCE(effort,''), \
+         input, output, creation, cache_read, reasoning, COALESCE(account_key,''), \
+         weak, sidechain, duration_ms, COALESCE(stop_reason,''), COALESCE(tool_count,0), \
+         COALESCE(speed,''), COALESCE(source_kind,'main') \
+         FROM events WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+    );
+    let mut page_binds = bind_vals;
+    page_binds.push((page_size as i64).into());
+    page_binds.push((offset as i64).into());
+
+    let mut items: Vec<RequestLogEntry> = Vec::with_capacity(page_size as usize);
+    {
+        let mut stmt = conn
+            .prepare(&page_sql)
+            .map_err(|_| "usage ledger unavailable")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(page_binds.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                    r.get::<_, i64>(7)?.max(0) as u64,
+                    r.get::<_, i64>(8)?.max(0) as u64,
+                    r.get::<_, i64>(9)?.max(0) as u64,
+                    r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                    r.get::<_, String>(11)?,
+                    r.get::<_, i64>(12)? != 0,
+                    r.get::<_, i64>(13)? != 0,
+                    r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+                    r.get::<_, String>(15)?,
+                    r.get::<_, i64>(16)?.max(0) as u32,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, String>(18)?,
+                ))
+            })
+            .map_err(|_| "usage ledger unavailable")?;
+
+        for (
             event_key,
             session_key,
             ts,
@@ -623,235 +989,63 @@ pub(in crate::identities) fn read_request_logs_at(
             tool_count,
             speed,
             source_kind,
-        ) = row;
-
-        if start.is_some_and(|s| ts < s) || end.is_some_and(|e| ts >= e) || ts > snapshot_now {
-            continue;
-        }
-        if weak {
-            has_weak = true;
-        }
-
-        let resolved_id = key_to_id.get(&owner).cloned().or_else(|| {
-            fallback_before
-                .filter(|before| ts <= *before)
-                .and_then(|_| fallback_id.clone())
-        });
-
-        available_models.insert(model.clone());
-        if !effort.is_empty() {
-            available_efforts.insert(effort.clone());
-        }
-        if let Some(ref aid) = resolved_id {
-            *account_counts.entry(aid.clone()).or_insert(0) += 1;
-        } else {
-            has_unattributed = true;
-            unattributed_count = unattributed_count.saturating_add(1);
-        }
-
-        // Apply filters
-        if let Some(filter_acc) = query.account_id {
-            let ok = match filter_acc {
-                "unattributed" => resolved_id.is_none(),
-                target => resolved_id.as_deref() == Some(target),
-            };
-            if !ok {
-                continue;
-            }
-        }
-        if let Some(ref mf) = model_filter {
-            if model.to_ascii_lowercase() != *mf {
-                continue;
-            }
-        }
-        if let Some(ref ef) = effort_filter {
-            let ok = if ef == "none" {
-                effort.is_empty()
-            } else {
-                effort.to_ascii_lowercase() == *ef
-            };
-            if !ok {
-                continue;
-            }
-        }
-        if let Some(ref sf) = source_filter {
-            let ok = match sf.as_str() {
-                "main" => !sidechain && source_kind != "slot",
-                "subagent" => sidechain,
-                "slot" => source_kind == "slot",
-                _ => true,
-            };
-            if !ok {
-                continue;
-            }
-        }
-        if let Some(ref sp) = session_prefix {
-            let ok = session_key
+        ) in rows.flatten()
+        {
+            let resolved_id = key_to_id.get(&owner).cloned().or_else(|| {
+                fallback_before
+                    .filter(|before| ts <= *before)
+                    .and_then(|_| fallback_id.clone())
+            });
+            let acc_meta = resolved_id
                 .as_deref()
-                .is_some_and(|sk| sk.to_ascii_lowercase().starts_with(sp));
-            if !ok {
-                continue;
-            }
-        }
+                .and_then(|id| accounts_by_id.get(id));
+            let total_tokens = input
+                .saturating_add(output)
+                .saturating_add(creation)
+                .saturating_add(cache_read);
+            let (estimated_cost_usd, cache_savings_usd) =
+                estimate_request_cost(&model, input, output, creation, cache_read, &speed);
+            let cache_hit_rate = compute_cache_hit(input, creation, cache_read);
+            let duration_ms = sanitize_duration_ms(output, duration_ms);
+            let tps = compute_tps(output, duration_ms);
+            let ts_precise = ts_ms_opt.is_some();
+            let ts_ms = ts_ms_opt.unwrap_or_else(|| ts.saturating_mul(1000));
+            let short_id = event_key.chars().take(12).collect::<String>();
 
-        let acc_meta = resolved_id
-            .as_deref()
-            .and_then(|id| accounts_by_id.get(id));
-
-        if let Some(ref needle) = search_needle {
-            let hit = event_key.to_ascii_lowercase().starts_with(needle)
-                || session_key
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().starts_with(needle))
-                || model.to_ascii_lowercase().contains(needle)
-                || effort.to_ascii_lowercase().contains(needle)
-                || stop_reason.to_ascii_lowercase().contains(needle)
-                || speed.to_ascii_lowercase().contains(needle)
-                || acc_meta.is_some_and(|(a, _)| a.name.to_lowercase().contains(needle));
-            if !hit {
-                continue;
-            }
-        }
-
-        let total_tokens = input
-            .saturating_add(output)
-            .saturating_add(creation)
-            .saturating_add(cache_read);
-        let (estimated_cost_usd, cache_savings_usd) =
-            estimate_request_cost(&model, input, output, creation, cache_read, &speed);
-        let cache_hit_rate = compute_cache_hit(input, creation, cache_read);
-        let duration_ms = sanitize_duration_ms(output, duration_ms);
-        let tps = compute_tps(output, duration_ms);
-        let ts_precise = ts_ms_opt.is_some();
-        let ts_ms = ts_ms_opt.unwrap_or_else(|| ts.saturating_mul(1000));
-        let short_id = event_key.chars().take(12).collect::<String>();
-
-        summary.total_requests = summary.total_requests.saturating_add(1);
-        summary.total_tokens = summary.total_tokens.saturating_add(total_tokens);
-        summary.input_tokens = summary.input_tokens.saturating_add(input);
-        summary.output_tokens = summary.output_tokens.saturating_add(output);
-        summary.cache_creation_tokens = summary.cache_creation_tokens.saturating_add(creation);
-        summary.cache_read_tokens = summary.cache_read_tokens.saturating_add(cache_read);
-        summary.total_cost_usd += estimated_cost_usd;
-        summary.total_cache_savings_usd += cache_savings_usd;
-
-        if let Some(ms) = duration_ms {
-            summary.timed_requests = summary.timed_requests.saturating_add(1);
-            durations.push(ms);
-            if tps.is_some() {
-                timed_output_sum = timed_output_sum.saturating_add(output);
-                timed_duration_sum_ms = timed_duration_sum_ms.saturating_add(ms);
-            }
-        }
-        if let Some(t) = tps {
-            summary.peak_tps = Some(match summary.peak_tps {
-                Some(prev) => prev.max(t),
-                None => t,
+            items.push(RequestLogEntry {
+                id: short_id,
+                event_key,
+                session_key,
+                ts,
+                ts_ms,
+                ts_precise,
+                account_id: resolved_id,
+                account_name: acc_meta.map(|(a, _)| a.name.clone()),
+                account_email: acc_meta.and_then(|(a, _)| a.email.clone()),
+                account_plan: acc_meta.and_then(|(_, p)| p.clone()),
+                account_current: acc_meta.is_some_and(|(a, _)| a.current),
+                model,
+                effort,
+                speed,
+                stop_reason,
+                input_tokens: input,
+                output_tokens: output,
+                cache_creation_tokens: creation,
+                cache_read_tokens: cache_read,
+                total_tokens,
+                reasoning_tokens: reasoning,
+                estimated_cost_usd,
+                cache_savings_usd,
+                cache_hit_rate,
+                duration_ms,
+                tps,
+                tool_count,
+                sidechain,
+                source_kind,
+                weak,
             });
         }
-
-        matched.push(RequestLogEntry {
-            id: short_id,
-            event_key,
-            session_key,
-            ts,
-            ts_ms,
-            ts_precise,
-            account_id: resolved_id,
-            account_name: acc_meta.map(|(a, _)| a.name.clone()),
-            account_email: acc_meta.and_then(|(a, _)| a.email.clone()),
-            account_plan: acc_meta.and_then(|(_, p)| p.clone()),
-            account_current: acc_meta.is_some_and(|(a, _)| a.current),
-            model,
-            effort,
-            speed,
-            stop_reason,
-            input_tokens: input,
-            output_tokens: output,
-            cache_creation_tokens: creation,
-            cache_read_tokens: cache_read,
-            total_tokens,
-            reasoning_tokens: reasoning,
-            estimated_cost_usd,
-            cache_savings_usd,
-            cache_hit_rate,
-            duration_ms,
-            tps,
-            tool_count,
-            sidechain,
-            source_kind,
-            weak,
-        });
     }
-
-    if summary.total_requests > 0 {
-        summary.avg_cost_usd = Some(summary.total_cost_usd / summary.total_requests as f64);
-        summary.avg_tokens = Some(summary.total_tokens as f64 / summary.total_requests as f64);
-    }
-    summary.overall_cache_hit_rate = compute_cache_hit(
-        summary.input_tokens,
-        summary.cache_creation_tokens,
-        summary.cache_read_tokens,
-    );
-    if !durations.is_empty() {
-        let sum_ms: u128 = durations.iter().map(|&d| d as u128).sum();
-        summary.avg_duration_ms = Some((sum_ms / durations.len() as u128) as u64);
-        durations.sort_unstable();
-        let p95_idx = ((durations.len() as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(durations.len() - 1);
-        summary.p95_duration_ms = Some(durations[p95_idx]);
-    }
-    if timed_output_sum > 0 && timed_duration_sum_ms >= 100 {
-        let weighted = timed_output_sum as f64 / (timed_duration_sum_ms as f64 / 1000.0);
-        if weighted.is_finite() {
-            summary.avg_tps = Some((weighted * 10.0).round() / 10.0);
-        }
-    }
-
-    matched.sort_by(|a, b| {
-        let ordered = match query.sort_by {
-            "tokens" => {
-                let ord = a.total_tokens.cmp(&b.total_tokens);
-                if query.sort_desc { ord.reverse() } else { ord }
-            }
-            "output" => {
-                let ord = a.output_tokens.cmp(&b.output_tokens);
-                if query.sort_desc { ord.reverse() } else { ord }
-            }
-            "cost" => {
-                let ord = a
-                    .estimated_cost_usd
-                    .partial_cmp(&b.estimated_cost_usd)
-                    .unwrap_or(Ordering::Equal);
-                if query.sort_desc { ord.reverse() } else { ord }
-            }
-            "tps" => cmp_opt_f64_nulls_last(a.tps, b.tps, query.sort_desc),
-            "duration" => cmp_opt_u64_nulls_last(a.duration_ms, b.duration_ms, query.sort_desc),
-            "cache_hit" => {
-                cmp_opt_f64_nulls_last(a.cache_hit_rate, b.cache_hit_rate, query.sort_desc)
-            }
-            _ => {
-                let ord = a.ts_ms.cmp(&b.ts_ms);
-                if query.sort_desc { ord.reverse() } else { ord }
-            }
-        };
-        ordered
-            .then_with(|| b.ts_ms.cmp(&a.ts_ms))
-            .then_with(|| b.event_key.cmp(&a.event_key))
-    });
-
-    let total_count = matched.len() as u64;
-    let page_size = query.page_size.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE);
-    let total_pages = total_count.div_ceil(page_size as u64).max(1) as u32;
-    let page = query.page.clamp(1, total_pages);
-    let start_idx = ((page - 1) as usize).saturating_mul(page_size as usize);
-    let end_idx = start_idx.saturating_add(page_size as usize).min(matched.len());
-    let items = if start_idx < matched.len() {
-        matched[start_idx..end_idx].to_vec()
-    } else {
-        Vec::new()
-    };
 
     let banned_ids = crate::identities::banned::load_ids(vault);
     let mut available_accounts: Vec<RequestLogsAccountOption> = accounts_by_id
@@ -988,4 +1182,214 @@ pub async fn usage_request_logs_read(
     })
     .await
     .map_err(|_| "usage request logs worker interrupted".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cl-usage-logs-sql-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault = root.join("identity-vault");
+        let home = root.join("home");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        (root, vault, home)
+    }
+
+    fn base_query<'a>() -> RequestLogsQuery<'a> {
+        RequestLogsQuery {
+            period: "all",
+            account_id: None,
+            model: None,
+            effort: None,
+            source_filter: None,
+            session_key: None,
+            search: None,
+            sort_by: "time",
+            sort_desc: true,
+            page: 1,
+            page_size: 10,
+            offset_minutes: 0,
+            timezone: None,
+        }
+    }
+
+    #[test]
+    fn sql_pushdown_pagination_filters_sorts_and_kpis_match_expected() {
+        let (root, vault, home) = fixture("parity");
+        let conn = open_ledger(&vault.join("usage.sqlite")).unwrap();
+        let snap_now = 1_700_000_500u64;
+
+        // Seed 14 diverse rows across models, speeds, efforts, sources, durations (including >2000 TPS outlier).
+        for i in 0..12u64 {
+            let key = format!("ev_{i:02}_abc");
+            let model = if i % 3 == 0 {
+                "claude-haiku-5-5"
+            } else if i % 3 == 1 {
+                "claude-opus-5-6"
+            } else {
+                "claude-sonnet-5-6"
+            };
+            let effort = if i % 2 == 0 { "high" } else { "" };
+            let speed = if i == 1 { "fast" } else { "" };
+            let input = if i == 0 { 120_000 } else { 1_000 + i * 100 };
+            let output = 100 + i * 10;
+            let dur = if i == 2 {
+                // Impossible TPS (>2000): must be excluded from latency/TPS KPIs and sort last.
+                Some(10i64)
+            } else if i == 3 {
+                None
+            } else {
+                Some((1_000 + i * 250) as i64)
+            };
+            let sidechain = i64::from(i == 4);
+            let source_kind = if i == 5 { "slot" } else { "main" };
+            let acct = if i < 6 { "k_alpha" } else { "k_unmapped" };
+            conn.execute(
+                "INSERT INTO events(event_key,message_key,session_key,ts,ts_ms,duration_ms,model,effort,stop_reason,tool_count,speed,source_kind,input,output,creation,cache_read,reasoning,account_key,weak,sidechain) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'end_turn',1,?9,?10,?11,?12,50,200,NULL,?13,0,?14)",
+                params![
+                    key,
+                    format!("m_{i}"),
+                    if i < 4 { "deadbeef01" } else { "cafebabe02" },
+                    (1_700_000_000 + i) as i64,
+                    ((1_700_000_000 + i) * 1000) as i64,
+                    dur,
+                    model,
+                    effort,
+                    speed,
+                    source_kind,
+                    input as i64,
+                    output as i64,
+                    acct,
+                    sidechain,
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // Page 1 (size 10) + Page 2 (2 rows) + out-of-range page clamping.
+        let p1 = read_request_logs_at(&vault, &home, &base_query(), snap_now).unwrap();
+        assert_eq!(p1.total_count, 12);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.items.len(), 10);
+        assert_eq!(p1.items[0].event_key, "ev_11_abc");
+        assert_eq!(p1.summary.timed_requests, 10, "outlier + NULL must be excluded");
+        assert_eq!(p1.available_models.len(), 3);
+        assert_eq!(p1.available_efforts, vec!["high"]);
+        assert!(p1.has_unattributed);
+        assert_eq!(p1.unattributed_count, 12);
+
+        let mut q2 = base_query();
+        q2.page = 99;
+        let p2 = read_request_logs_at(&vault, &home, &q2, snap_now).unwrap();
+        assert_eq!(p2.page, 2);
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p2.items[1].event_key, "ev_00_abc");
+
+        // Verify KPI USD cost matches row-by-row estimate_request_cost (including Haiku 5.5 >100k tier & Opus 5.6 fast).
+        let mut expected_cost = 0.0;
+        for row in p1.items.iter().chain(p2.items.iter()) {
+            expected_cost += estimate_request_cost(
+                &row.model,
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_creation_tokens,
+                row.cache_read_tokens,
+                &row.speed,
+            )
+            .0;
+        }
+        assert!(
+            (p1.summary.total_cost_usd - expected_cost).abs() < 1e-12,
+            "SQL summary cost {} != row sum {}",
+            p1.summary.total_cost_usd,
+            expected_cost
+        );
+
+        // Verify sorting by cost DESC places Haiku >100k or Opus 5.6 fast first and matches row costs strictly.
+        let mut q_cost = base_query();
+        q_cost.sort_by = "cost";
+        q_cost.page_size = 25;
+        let r_cost = read_request_logs_at(&vault, &home, &q_cost, snap_now).unwrap();
+        for w in r_cost.items.windows(2) {
+            assert!(
+                w[0].estimated_cost_usd + 1e-15 >= w[1].estimated_cost_usd,
+                "cost sort violated: {} < {}",
+                w[0].estimated_cost_usd,
+                w[1].estimated_cost_usd
+            );
+        }
+
+        // Verify duration/TPS sorts push NULL and >2000 TPS outlier strictly last.
+        for sort_key in ["duration", "tps"] {
+            let mut q_s = base_query();
+            q_s.sort_by = sort_key;
+            q_s.sort_desc = false;
+            q_s.page_size = 25;
+            let rs = read_request_logs_at(&vault, &home, &q_s, snap_now).unwrap();
+            assert_eq!(rs.items.len(), 12);
+            let tail_two: BTreeSet<&str> = rs.items[10..]
+                .iter()
+                .map(|x| x.event_key.as_str())
+                .collect();
+            assert_eq!(tail_two, BTreeSet::from(["ev_02_abc", "ev_03_abc"]));
+        }
+
+        // Verify source_filter, effort=none, session_key prefix, and LIKE wildcard escaping.
+        let mut q_sub = base_query();
+        q_sub.source_filter = Some("subagent");
+        assert_eq!(
+            read_request_logs_at(&vault, &home, &q_sub, snap_now)
+                .unwrap()
+                .total_count,
+            1
+        );
+        let mut q_slot = base_query();
+        q_slot.source_filter = Some("slot");
+        assert_eq!(
+            read_request_logs_at(&vault, &home, &q_slot, snap_now)
+                .unwrap()
+                .total_count,
+            1
+        );
+        let mut q_ef = base_query();
+        q_ef.effort = Some("none");
+        assert_eq!(
+            read_request_logs_at(&vault, &home, &q_ef, snap_now)
+                .unwrap()
+                .total_count,
+            6
+        );
+        let mut q_sess = base_query();
+        q_sess.session_key = Some("deadbeef");
+        assert_eq!(
+            read_request_logs_at(&vault, &home, &q_sess, snap_now)
+                .unwrap()
+                .total_count,
+            4
+        );
+        let mut q_esc = base_query();
+        q_esc.search = Some("ev_%");
+        assert_eq!(
+            read_request_logs_at(&vault, &home, &q_esc, snap_now)
+                .unwrap()
+                .total_count,
+            0,
+            "LIKE wildcard % must be escaped"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

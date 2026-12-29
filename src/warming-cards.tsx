@@ -5,12 +5,13 @@
  * [PROTOCOL]: Update this header, src/CLAUDE.md and both locale catalogs when changing UI.
  */
 import {useEffect, useState, type ReactNode} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from './ipc/client';
 import {Button, Checkbox, Disclosure, Input, useReducedMotionConfig} from 'cromma-ui';
 import {DropdownMenu} from 'radix-ui';
 import {IdentityOperationProgress, type Activity} from './cleaner-activity';
 import {AppDialog} from './dialog';
-import {useI18n} from './i18n';
+import {useI18n, tNativeError, type I18nKeyNoParams} from './i18n';
+import {WARMING_STAGE_KEYS, WARMING_STEP_KEYS} from './shared/i18n-maps';
 import {maskDisplayName, maskEmailAddress} from './settings-model';
 import {isValidCalendarYmd} from './identity-online-quota';
 import {
@@ -82,7 +83,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
       t('warming.handoffSpec.title'),
       t('warming.handoffSpec.card', {
         name: shownLabel,
-        stage: t(`warming.stage.${card.stage}`),
+        stage: t(WARMING_STAGE_KEYS[card.stage]),
         email: shownEmail,
       }),
       t('warming.handoffSpec.seedSlot', {
@@ -97,7 +98,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     ];
     const text = lines.join('\n');
     try {
-      await invoke('copy_result', {text});
+      await invokeCommand('copy_result', {text});
       setHandoffNotice('warming.handoffSpecCopied');
     } catch {
       try {
@@ -122,7 +123,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     if (!card.registered_country) {
       let probeErr: string | null = null;
       try {
-        const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
+        const res = await invokeCommand<'identities_warming_probe_check', WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
         if (res?.state) onProbeState?.(res.state);
         if (res?.status === 'mismatch') {
           setMismatchPrompt({
@@ -155,7 +156,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     try {
       let res: WarmingProbeCheckResult;
       try {
-        res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
+        res = await invokeCommand<'identities_warming_probe_check', WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id});
       } catch (err) {
         setMismatchPrompt({
           card,
@@ -194,7 +195,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     if (checkingId) return;
     setCheckingId(card.id);
     try {
-      const res = await invoke<WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id, lockCurrent: true, expectedIp: mismatchPrompt.currentIp});
+      const res = await invokeCommand<'identities_warming_probe_check', WarmingProbeCheckResult>('identities_warming_probe_check', {id: card.id, lockCurrent: true, expectedIp: mismatchPrompt.currentIp});
       if (res.state) onProbeState?.(res.state);
       if (res.status !== 'locked_initial') {
         setMismatchPrompt({...mismatchPrompt, message: res.message || 'warming.operationFailed'});
@@ -240,15 +241,28 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     </div>
     <div className="identity-onboarding-bar"><div className="identity-onboarding-steps">
       <span className="identity-onboarding-badge">{t('warming.stepsTitle')}</span>
-      {['create', 'configure', 'interact', 'promote'].map((step, index) => <span className="warming-step" key={step}>{index > 0 && <i aria-hidden="true">→</i>}<span className="identity-onboarding-chip">{t(`warming.step.${step}`)}</span></span>)}
+      {(['create', 'configure', 'interact', 'promote'] as const).map((step, index) => <span className="warming-step" key={step}>{index > 0 && <i aria-hidden="true">→</i>}<span className="identity-onboarding-chip">{t(WARMING_STEP_KEYS[step])}</span></span>)}
     </div></div>
-    {handoffNotice && <p className="identity-online-feedback identity-page-feedback" role="status" data-warming-handoff-notice><span>{t(handoffNotice)}</span><Button variant="ghost" size="small" type="button" onClick={() => setHandoffNotice('')}>{t('关闭记录')}</Button></p>}
+    {handoffNotice && <p className="identity-online-feedback identity-page-feedback" role="status" data-warming-handoff-notice><span>{tNativeError(handoffNotice)}</span><Button variant="ghost" size="small" type="button" onClick={() => setHandoffNotice('')}>{t('关闭记录')}</Button></p>}
     <div className="identity-card-rail" ref={warmingReorder.railRef} tabIndex={0} role="region" aria-label={t('warming.title')}>
       {warmingReorder.orderedItems.length === 0 && <p className="warming-empty">{t('warming.empty')}</p>}
       {warmingReorder.orderedItems.map(card => {
         const days = warmingDays(card.created_ymd, today), shownName = maskDisplayName(card.name, card.email, privacyMask);
         const runtimeStatus = browserRuntimeStatus(runtime, card.browser_active ? card.slot : null);
-        const badge = card.browser_active ? `warming.browser${runtimeStatus === 'running' ? 'Running' : runtimeStatus === 'closed' ? 'Closed' : 'Unknown'}` : `warming.stage.${card.stage}`;
+        const badgeKey: I18nKeyNoParams = card.browser_active
+          ? runtimeStatus === 'running'
+            ? 'warming.browserRunning'
+            : runtimeStatus === 'closed'
+              ? 'warming.browserClosed'
+              : 'warming.browserUnknown'
+          : WARMING_STAGE_KEYS[card.stage];
+        const badgeTitleKey: I18nKeyNoParams = card.browser_active
+          ? runtimeStatus === 'running'
+            ? 'warming.browserRunningTitle'
+            : runtimeStatus === 'closed'
+              ? 'warming.browserClosedTitle'
+              : 'warming.browserUnknownTitle'
+          : WARMING_STAGE_KEYS[card.stage];
         const separator = locale === 'zh' ? '，' : ', ';
         const hasRegionDrift = Boolean(card.registered_country && card.last_probe_country && card.registered_country !== card.last_probe_country);
         const baseRegion = [card.region_summary?.replaceAll(' · ', separator) || t('warming.noRegion'), t(card.has_custom_proxy ? 'warming.customProxy' : 'warming.cliUnaffectedShort')].join(separator);
@@ -262,7 +276,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
         const dragStyle = isDragging
           ? {transform: `translate3d(${warmingReorder.dragOffsetX}px, -4px, 0) scale(1.025) rotate(${warmingReorder.dragTiltDeg}deg)`}
           : undefined;
-        const menu = (action: string, label: string, run: () => void, danger = false, extraDisabled = false) => <DropdownMenu.Item className={`identity-menu-item${danger ? ' danger' : ''}`} data-warming-action={action} disabled={blocked || busy || extraDisabled} onSelect={run}>{t(label)}</DropdownMenu.Item>;
+        const menu = (action: string, label: I18nKeyNoParams, run: () => void, danger = false, extraDisabled = false) => <DropdownMenu.Item className={`identity-menu-item${danger ? ' danger' : ''}`} data-warming-action={action} disabled={blocked || busy || extraDisabled} onSelect={run}>{t(label)}</DropdownMenu.Item>;
         return <article className={`identity-card warming-card${card.browser_active ? ' browser-selected' : ''}${runtimeStatus === 'running' ? ' browser-active' : ''}${card.stage === 'pro_ready' ? ' pro-ready' : ''}${isDragging ? ' is-dragging' : ''}`} key={card.id} data-reorder-card-id={card.id} data-warming-id={card.id} data-warming-stage={card.stage} data-browser-active={card.browser_active} data-browser-runtime={runtimeStatus} aria-label={shownName} style={dragStyle}>
           <div
             className="identity-card-drag-handle"
@@ -275,7 +289,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
           />
           <div className="identity-card-head">
             <div className="identity-avatar" aria-hidden="true">{Array.from(shownName)[0]?.toUpperCase()}</div>
-            <span className="identity-live-badge" title={t(card.browser_active ? `${badge}Title` : `warming.stage.${card.stage}`)}>{t(badge)}</span>
+            <span className="identity-live-badge" title={t(badgeTitleKey)}>{t(badgeKey)}</span>
             <DropdownMenu.Root><DropdownMenu.Trigger asChild><button type="button" className="identity-menu-trigger" disabled={blocked || busy} aria-label={t('warming.moreActions', {name: shownName})}>⋯</button></DropdownMenu.Trigger>
               <DropdownMenu.Portal><DropdownMenu.Content className="identity-menu-content" sideOffset={5} align="end">
                 {menu('open', 'warming.openClaudeMenu', () => void requestOpen(card, 'claude_ai'))}
@@ -293,7 +307,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
           <div className="identity-account identity-email-line saved"><span className="identity-email" title={card.email ? maskEmailAddress(card.email, privacyMask) : undefined}>{card.email ? maskEmailAddress(card.email, privacyMask) : t('warming.noEmail')}</span></div>
           <div className="identity-quota-stack">
             <div className="identity-quota-window warming-progress-window">
-              <div className="identity-quota-copy"><strong title={t(`warming.stage.${card.stage}`)}>{t(`warming.stage.${card.stage}`)}</strong><span className="identity-quota-value">Day {days}</span></div>
+              <div className="identity-quota-copy"><strong title={t(WARMING_STAGE_KEYS[card.stage])}>{t(WARMING_STAGE_KEYS[card.stage])}</strong><span className="identity-quota-value">Day {days}</span></div>
               <span className="identity-quota-track" role="img" aria-label={t('warming.day', {v0: days})}><i style={{width: `${Math.min(100, Math.round(days / 7 * 100))}%`}} /></span>
               <div className="identity-quota-reset"><span className="identity-quota-reset-label" data-warming-today={card.last_warmed_ymd === today ? 'opened' : 'pending'}>{t(card.last_warmed_ymd === today ? 'warming.openedToday' : 'warming.pendingToday')}</span><time dateTime={card.created_ymd}>{card.created_ymd.slice(5).replace('-', '/')}</time></div>
             </div>
@@ -313,7 +327,7 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
         <label htmlFor="warming-name">{t('warming.name')}</label><Input id="warming-name" maxLength={64} value={editor.name} onChange={e => patch('name', e.target.value)} />
         <label htmlFor="warming-email">{t('warming.email')}</label><Input id="warming-email" type="email" maxLength={254} value={editor.email} onChange={e => patch('email', e.target.value)} />
         <label htmlFor="warming-note">{t('warming.note')}</label><Input id="warming-note" maxLength={80} value={editor.note} onChange={e => patch('note', e.target.value)} />
-        <label htmlFor="warming-stage">{t('warming.stageLabel')}</label><select id="warming-stage" value={editor.stage} onChange={e => patch('stage', e.target.value as WarmingCard['stage'])}>{warmingStages.map(stage => <option key={stage} value={stage}>{t(`warming.stage.${stage}`)}</option>)}</select>
+        <label htmlFor="warming-stage">{t('warming.stageLabel')}</label><select id="warming-stage" value={editor.stage} onChange={e => patch('stage', e.target.value as WarmingCard['stage'])}>{warmingStages.map(stage => <option key={stage} value={stage}>{t(WARMING_STAGE_KEYS[stage])}</option>)}</select>
         <label htmlFor="warming-created">{t('warming.createdDate')}</label><input id="warming-created" type="date" value={editor.createdYmd} onChange={e => patch('createdYmd', e.target.value)} />
         {editor.id && <>
           <label htmlFor="warming-registered-country">{t('identities.warming.registeredCountry')}</label>
@@ -324,11 +338,11 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
         {!editor.id && <><label htmlFor="warming-open-mode">{t('warming.afterCreate')}</label><select id="warming-open-mode" value={editor.openMode} onChange={e => patch('openMode', e.target.value as WarmingOpenMode)}><option value="switch_only">{t('warming.switchMenu')}</option><option value="verify">{t('warming.openVerifyMenu')}</option><option value="claude_ai">{t('warming.openClaudeMenu')}</option></select></>}
         <Disclosure className="warming-sop-disclosure" summary={t('identities.warming.sop.title')}>
           <div className="warming-sop-body" data-warming-sop={editor.stage}>
-            <p>{t(warmingStageSopKey(editor.stage, warmingDays(editor.createdYmd, today)))}</p>
+            <p>{tNativeError(warmingStageSopKey(editor.stage, warmingDays(editor.createdYmd, today)))}</p>
             <p className="warming-sop-disclaimer">{t('identities.warming.sop.disclaimer')}</p>
           </div>
         </Disclosure>
-        {formError && <p role="alert" className="cleanup-feedback error">{t(formError)}</p>}
+        {formError && <p role="alert" className="cleanup-feedback error">{tNativeError(formError)}</p>}
       </div>}
     </AppDialog>
     <AppDialog
@@ -350,12 +364,12 @@ export function WarmingLibrary({cards, runtime, activity, blocked, promotionBloc
     >
       <div className="identity-confirm" data-warming-mismatch-dialog>
         <strong>{mismatchPrompt ? maskDisplayName(mismatchPrompt.card.name, mismatchPrompt.card.email, privacyMask) : ''}</strong>
-        {mismatchPrompt?.message && <p data-warming-mismatch-reason>{t(mismatchPrompt.message)}</p>}
+        {mismatchPrompt?.message && <p data-warming-mismatch-reason>{tNativeError(mismatchPrompt.message)}</p>}
         <p>{t('identities.warming.mismatchHint')}</p>
       </div>
     </AppDialog>
     <AppDialog alert className="identity-delete-alert" open={!!deletion} onOpenChange={open => {if (!open && !busy) setDeletion(null);}} title={t('warming.delete')} description={t('warming.deleteHint')} footer={<><Button variant="secondary" data-dialog-cancel disabled={busy} onClick={() => setDeletion(null)}>{t('取消')}</Button><Button variant="secondary" className="identity-delete-button" disabled={busy || blocked || !accepted} onClick={() => {if (deletion && accepted) void onDelete(deletion, deleteBrowser).then(ok => {if (ok) setDeletion(null); else setFormError('warming.operationFailed');});}}>{t('warming.deleteConfirm')}</Button></>}>
-      <div className="identity-confirm"><strong>{deletion ? maskDisplayName(deletion.name, deletion.email, privacyMask) : ''}</strong><Checkbox checked={deleteBrowser} onCheckedChange={value => setDeleteBrowser(value === true)} label={t('warming.deleteBrowser')} /><Checkbox checked={accepted} onCheckedChange={value => setAccepted(value === true)} label={t('我知道此操作无法撤销')} />{formError && <p role="alert" className="cleanup-feedback error">{t(formError)}</p>}</div>
+      <div className="identity-confirm"><strong>{deletion ? maskDisplayName(deletion.name, deletion.email, privacyMask) : ''}</strong><Checkbox checked={deleteBrowser} onCheckedChange={value => setDeleteBrowser(value === true)} label={t('warming.deleteBrowser')} /><Checkbox checked={accepted} onCheckedChange={value => setAccepted(value === true)} label={t('我知道此操作无法撤销')} />{formError && <p role="alert" className="cleanup-feedback error">{tNativeError(formError)}</p>}</div>
     </AppDialog>
   </section>;
 }

@@ -12,6 +12,11 @@ function isUsageSyncUrl(url) {
   return url.pathname === "/new" && url.hash.startsWith("#settings/usage");
 }
 
+function isLoginRedirectUrl(url) {
+  return url.origin === "https://claude.ai" &&
+    (url.pathname === "/login" || url.pathname.startsWith("/login/"));
+}
+
 async function sendBridgeMessage(message) {
   const retryDelays = [40, 100, 220];
   for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
@@ -48,6 +53,15 @@ async function sendBridgeMessage(message) {
     return;
   }
 
+  if (isLoginRedirectUrl(url)) {
+    const claim = await sendBridgeMessage({ kind: "claude-local-quota-claim" });
+    const nonce = typeof claim?.nonce === "string" ? claim.nonce : "";
+    if (/^[a-f0-9]{48}$/.test(nonce)) {
+      await sendFailure(nonce, "web_auth_required");
+    }
+    return;
+  }
+
   if (!isUsageSyncUrl(url)) return;
   const claim = await sendBridgeMessage({ kind: "claude-local-quota-claim" });
   const nonce = typeof claim?.nonce === "string" ? claim.nonce : "";
@@ -59,14 +73,25 @@ async function sendBridgeMessage(message) {
     if (outcome.status === "cf_challenge") {
       if (attempt === 0) {
         const remaining = quotaRequestDeadlineMs - Date.now();
-        if (remaining <= CF_RECHECK_DELAY_MS + 1500) return;
+        if (remaining <= CF_RECHECK_DELAY_MS + 1500) {
+          if (outcome.apiOnly) {
+            await sendFailure(nonce, outcome.reason || "web_access_denied");
+          }
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, CF_RECHECK_DELAY_MS));
         if (!isUsageSyncUrl(new URL(location.href))) return;
         const recheckClaim = await sendBridgeMessage({ kind: "claude-local-quota-claim" });
         if (recheckClaim?.nonce !== nonce) return;
         continue;
       }
-      // Keep the ticket unburned so a subsequent user-completed challenge reload can still sync.
+      if (outcome.apiOnly) {
+        // API-level cf-mitigated challenge on a normal page has no visible interstitial to reload;
+        // report failure actively instead of hanging until the Rust deadline expires.
+        await sendFailure(nonce, outcome.reason || "web_access_denied");
+        return;
+      }
+      // Full-page interstitial challenge: keep the ticket unburned so a user-completed reload can sync.
       return;
     }
     await sendFailure(nonce, outcome.reason);
@@ -188,12 +213,14 @@ async function runQuotaSyncAttempt(nonce) {
     return { status: "done" };
   } catch (error) {
     const reason = error?.quotaFailure || failure;
-    if (error?.cfMitigated === true || (
-        stage === "identity" &&
+    const isPageChallenge = await isCloudflareChallengePage();
+    if (error?.cfMitigated === true) {
+      return { status: "cf_challenge", apiOnly: !isPageChallenge, reason };
+    }
+    if (stage === "identity" &&
         (reason === "web_access_denied" || reason === "invalid_response") &&
-        await isCloudflareChallengePage()
-    )) {
-      return { status: "cf_challenge" };
+        isPageChallenge) {
+      return { status: "cf_challenge", apiOnly: false, reason };
     }
     return { status: "failure", reason };
   }
@@ -399,7 +426,13 @@ function projectKycStatus(raw) {
 }
 
 function sameIdentity(left, right) {
-  const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
+  const normalize = (arr) => [...new Set(Array.isArray(arr) ? arr : [])].sort();
+  const same = (a, b) => {
+    const leftSet = normalize(a);
+    const rightSet = normalize(b);
+    return leftSet.length === rightSet.length &&
+      leftSet.every((value, index) => value === rightSet[index]);
+  };
   return same(left.accountUuids, right.accountUuids) && same(left.emails, right.emails);
 }
 

@@ -1,0 +1,613 @@
+{
+  "$schema_version": 1,
+  "description": "Executable Feature Map for Claude-Local covering all 10 UI pages, the floating monitor HUD, and 5 native backend/CLI subsystems (16 domains, 112/112 registered #[tauri::command] entries).",
+  "commandCount": 112,
+  "features": [
+    {
+      "id": "FM-QUICK-SETUP",
+      "name": "Quick Setup Workbench",
+      "kind": "ui-page",
+      "uiRoute": "quick",
+      "ownerFiles": [
+        "src/quick-actions.tsx",
+        "src/quick-setup.css",
+        "src-tauri/src/quota_setup.rs"
+      ],
+      "ipcCommands": [
+        "quota_setup_status"
+      ],
+      "specRefs": [
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "Progressive per-item loading never blocks remaining quick-setup cards on partial failure",
+        "Zero automatic browser launches or real-account mutations on mount"
+      ],
+      "verifyCmds": [
+        "node scripts/test-usage-statistics.mjs TEMP/quick-check --quick-only"
+      ]
+    },
+    {
+      "id": "FM-IDENTITIES-VAULT",
+      "name": "Identity Vault, Warming Cards, Online Quota & Wakeup",
+      "kind": "ui-page",
+      "uiRoute": "cleaner",
+      "ownerFiles": [
+        "src/identities.tsx",
+        "src/warming-cards.tsx",
+        "src/warming-model.ts",
+        "src/identity-online-quota.ts",
+        "src/identities/QuotaDetailsModal.tsx",
+        "src/identities/WakeupModal.tsx",
+        "src-tauri/src/identities/mod.rs",
+        "src-tauri/src/identities/store.rs",
+        "src-tauri/src/identities/switch_tx.rs",
+        "src-tauri/src/identities/database.rs",
+        "src-tauri/src/identities/browser_link.rs",
+        "src-tauri/src/identities/unit_of_work.rs",
+        "src-tauri/src/identities/warming.rs",
+        "src-tauri/src/identities/online.rs",
+        "src-tauri/src/identities/wakeup.rs",
+        "src-tauri/src/identities/subscription.rs",
+        "src-tauri/src/identities/banned.rs",
+        "src-tauri/src/identities/handoff.rs",
+        "src-tauri/src/browser/quota_bridge.rs",
+        "src-tauri/src/main.rs"
+      ],
+      "ipcCommands": [
+        "identities_read",
+        "identities_live_sessions",
+        "identities_latest_handoff",
+        "identities_browser",
+        "identities_stop",
+        "identities_save",
+        "identities_switch",
+        "identities_rename",
+        "identities_delete",
+        "identities_set_banned",
+        "identities_warming_create",
+        "identities_warming_update",
+        "identities_warming_open",
+        "identities_warming_promote",
+        "identities_warming_delete",
+        "identities_warming_probe_check",
+        "identities_wakeup_quota_window",
+        "identities_wakeup_state",
+        "identities_wakeup_configure",
+        "identities_wakeup_migrate",
+        "identities_wakeup_resume",
+        "identities_refresh_all_quotas",
+        "identities_quota_revision",
+        "identities_quota_batch_state",
+        "identities_cancel_quota_batch",
+        "identities_set_subscription_expiry",
+        "identities_sync_subscription",
+        "identities_sync_browser_proxy",
+        "identities_apply_active_slot_proxy",
+        "unlock_keychain"
+      ],
+      "specRefs": [
+        "spec/cleanroom-keys.json",
+        "spec/limits.json",
+        "spec/mv3-bridge-schema.json"
+      ],
+      "invariants": [
+        "BAGAID01, .baga encoding, SQLite user_version=3, HMAC, CCBaga seed domain and s13 device fingerprint continuity stay intact",
+        "SwitchTx persists state.proxy_baseline before mutating ~/.claude/settings(.local).json",
+        "All SQLite write paths use Database::write_tx() (BEGIN IMMEDIATE) with zero bare .transaction() calls",
+        "Identity cards preserve exact 166x286 geometry in both locales"
+      ],
+      "verifyCmds": [
+        "cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol -- --test-threads=1",
+        "node --experimental-strip-types scripts/test-identities-ui.ts --warming-only",
+        "node --experimental-strip-types scripts/test-identities-ui.ts --online-only",
+        "node --experimental-strip-types scripts/test-identities-ui.ts --quota-reset-only"
+      ]
+    },
+    {
+      "id": "FM-USAGE-ANALYTICS",
+      "name": "Usage Statistics & API Cost Analytics",
+      "kind": "ui-page",
+      "uiRoute": "usage",
+      "ownerFiles": [
+        "src/usage-statistics.tsx",
+        "src/usage-statistics.css",
+        "src/usage-model.ts",
+        "src-tauri/src/identities/usage.rs",
+        "src-tauri/src/identities/profile/local_usage.rs"
+      ],
+      "ipcCommands": [
+        "usage_statistics_read"
+      ],
+      "specRefs": [
+        "spec/models.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "All-scope totals conserve unknown usage and match official Anthropic API USD pricing from spec/models.json",
+        "Scrubbed fork_resume transcripts registered in fork-ignore-sessions.json are never double-counted"
+      ],
+      "verifyCmds": [
+        "bun test src/usage-model.test.ts",
+        "node scripts/test-usage-statistics.mjs TEMP/usage-check --usage-reliability-only"
+      ]
+    },
+    {
+      "id": "FM-REQUEST-LOGS",
+      "name": "Per-Request Usage Logs Explorer",
+      "kind": "ui-page",
+      "uiRoute": "logs",
+      "ownerFiles": [
+        "src/request-logs.tsx",
+        "src/request-logs.css",
+        "src-tauri/src/identities/usage_logs.rs"
+      ],
+      "ipcCommands": [
+        "usage_request_logs_read"
+      ],
+      "specRefs": [
+        "spec/models.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "Pagination, sorting, DST/IANA timezone buckets and pricing stay consistent with spec/models.json",
+        "Scoped query keys isolate stale responses across filter/account switches"
+      ],
+      "verifyCmds": [
+        "node scripts/test-usage-statistics.mjs TEMP/layout-check --layout-only"
+      ]
+    },
+    {
+      "id": "FM-BROWSER-ENV",
+      "name": "Isolated Companion Browser Workbench",
+      "kind": "ui-page",
+      "uiRoute": "browser",
+      "ownerFiles": [
+        "src/browser.tsx",
+        "src/browser-model.ts",
+        "src/browser-runtime.ts",
+        "src/use-browser-runtime.ts",
+        "src/browser-start.tsx",
+        "src-tauri/src/browser/mod.rs",
+        "src-tauri/src/browser/lifecycle.rs",
+        "src-tauri/src/browser/launch.rs",
+        "src-tauri/src/browser/launcher.rs",
+        "src-tauri/src/browser/config.rs",
+        "src-tauri/src/browser/profile.rs",
+        "src-tauri/src/browser/quota_connection.rs",
+        "src-tauri/src/browser/network/mod.rs",
+        "src-tauri/src/browser/network/trace.rs",
+        "src-tauri/src/browser/network/purity.rs",
+        "src-tauri/src/browser/network/report.rs"
+      ],
+      "ipcCommands": [
+        "browser_read",
+        "browser_runtime_read",
+        "browser_return_to_cli",
+        "browser_save",
+        "browser_check_proxy_migration",
+        "browser_launch",
+        "browser_quit",
+        "browser_clear",
+        "browser_check",
+        "browser_align",
+        "browser_open_usage",
+        "browser_open_identity_profile"
+      ],
+      "specRefs": [
+        "spec/routing.json",
+        "spec/limits.json",
+        "spec/mv3-bridge-schema.json"
+      ],
+      "invariants": [
+        "Ordinary app startup never launches the companion browser automatically",
+        "HappyEyeballsV3, ssl.ech_enabled and Default/Service Worker/ScriptCache are never broken or stripped",
+        "All launch entry points pass through BrowserLauncher::preflight and PendingLaunchGuard"
+      ],
+      "verifyCmds": [
+        "bun test src/browser-model.test.ts",
+        "node --experimental-strip-types scripts/test-identities-ui.ts --verification-only"
+      ]
+    },
+    {
+      "id": "FM-SYSTEM-ENV",
+      "name": "Windows System Baseline Workbench",
+      "kind": "ui-page",
+      "uiRoute": "system",
+      "ownerFiles": [
+        "src/system.tsx",
+        "src/env-pages.css",
+        "src-tauri/src/system.rs",
+        "scripts/windows-region.ps1"
+      ],
+      "ipcCommands": [
+        "system_read",
+        "system_set_timezone",
+        "system_set_language",
+        "system_disable_location",
+        "system_open_settings"
+      ],
+      "specRefs": [
+        "spec/routing.json"
+      ],
+      "invariants": [
+        "Observed OS settings stay separated from unsaved UI drafts",
+        "scripts/windows-region.ps1 keeps UTF-8 WITH BOM + pure LF for PowerShell 5.1 compatibility"
+      ],
+      "verifyCmds": [
+        "node scripts/test-usage-statistics.mjs TEMP/layout-check --layout-only"
+      ]
+    },
+    {
+      "id": "FM-NETWORK-ENV",
+      "name": "Dual-Hop Network & Copy-Only Referral Workbench",
+      "kind": "ui-page",
+      "uiRoute": "vps",
+      "ownerFiles": [
+        "src/vps.tsx",
+        "src/env-pages.css",
+        "src-tauri/src/network_links.rs",
+        "src-tauri/src/main.rs"
+      ],
+      "ipcCommands": [
+        "network_diagnose_domains",
+        "copy_result"
+      ],
+      "specRefs": [
+        "spec/routing.json"
+      ],
+      "invariants": [
+        "Approved iKuuu and Kookeey referral links remain copy-only with zero editor, per-install override or automatic external navigation",
+        "Four-domain diagnostic probes preserve truthful clipboard and reachability feedback"
+      ],
+      "verifyCmds": [
+        "node --experimental-strip-types scripts/test-identities-ui.ts --cards-only"
+      ]
+    },
+    {
+      "id": "FM-RISK-VERIFICATION",
+      "name": "Risk Verification, Mihomo YAML AST & Anti-Leak Audit",
+      "kind": "ui-page",
+      "uiRoute": "risk",
+      "ownerFiles": [
+        "src/risk-verification.tsx",
+        "src/risk-verification.css",
+        "src/risk-model.ts",
+        "src/risk-clash-template.ts",
+        "src/qrcode-svg.ts",
+        "src-tauri/src/risk_check/mod.rs",
+        "src-tauri/src/risk_check/yaml_ast.rs",
+        "src-tauri/src/risk_check/mihomo.rs",
+        "src-tauri/src/risk_check/system_net.rs"
+      ],
+      "ipcCommands": [
+        "risk_inspect_local_env",
+        "risk_probe_consistency"
+      ],
+      "specRefs": [
+        "spec/routing.json",
+        "spec/cli-shield.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "Mihomo YAML AST skips sensitive credential sections zero-allocation and enforces Billion Laughs quotas",
+        "Virtual adapters (Tailscale/WireGuard/ZeroTier/WSL/Hyper-V) are excluded before TUN classification",
+        "DPAPI credential count audit never reads, copies or prints CredentialBlob or plaintext target names"
+      ],
+      "verifyCmds": [
+        "bun test src/risk-model.test.ts",
+        "cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol risk_check -- --test-threads=1"
+      ]
+    },
+    {
+      "id": "FM-HELP-DOCS",
+      "name": "Built-In Help & Offline Troubleshooting",
+      "kind": "ui-page",
+      "uiRoute": "help",
+      "ownerFiles": [
+        "src/help.tsx",
+        "src/main.tsx"
+      ],
+      "ipcCommands": [],
+      "specRefs": [],
+      "invariants": [
+        "Renders completely offline with zero network calls or automatic external navigation",
+        "Bilingual catalog keys are compile-time checked via src/locales/generated-keys.d.ts"
+      ],
+      "verifyCmds": [
+        "node scripts/test-usage-statistics.mjs TEMP/layout-check --layout-only"
+      ]
+    },
+    {
+      "id": "FM-SETTINGS-BACKUP",
+      "name": "Settings, Appearance, CLI Maintenance, Residue & Vault Backup",
+      "kind": "ui-page",
+      "uiRoute": "settings",
+      "ownerFiles": [
+        "src/settings.tsx",
+        "src/settings-model.ts",
+        "src/language-switch.tsx",
+        "src/wallpaper-store.ts",
+        "src/backup-panel.tsx",
+        "src/claude-cli-panel.tsx",
+        "src/claude-residue-panel.tsx",
+        "src-tauri/src/ui_language.rs",
+        "src-tauri/src/ui_privacy.rs",
+        "src-tauri/src/ui_appearance.rs",
+        "src-tauri/src/identities/backup.rs",
+        "src-tauri/src/claude_cli.rs",
+        "src-tauri/src/cleaner_residue.rs"
+      ],
+      "ipcCommands": [
+        "ui_language_read",
+        "ui_language_write",
+        "ui_privacy_read",
+        "ui_privacy_write",
+        "ui_appearance_read",
+        "ui_appearance_write",
+        "ui_wallpaper_read",
+        "ui_wallpaper_write",
+        "ui_wallpaper_clear",
+        "identities_backup_location",
+        "identities_backup_open_location",
+        "identities_backup_preview",
+        "identities_backup_export",
+        "identities_backup_inspect",
+        "identities_backup_restore_new",
+        "claude_cli_read",
+        "claude_cli_check",
+        "claude_cli_manage",
+        "claude_residue_scan",
+        "claude_residue_clean"
+      ],
+      "specRefs": [
+        "spec/version.json",
+        "spec/cleanroom-keys.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "No upstream application updater (tauri_plugin_updater) or automatic Claude process termination",
+        "Destructive cleanup and restore flows require explicit confirmation and never target personal project sources",
+        "Backup archives preserve authenticated framing and exclude single-account .bagapack / CLPACK01"
+      ],
+      "verifyCmds": [
+        "bun test src/settings-model.test.ts",
+        "python scripts/test-quota-archive.py"
+      ]
+    },
+    {
+      "id": "FM-MONITOR-HUD",
+      "name": "Floating Token & Quota Monitor HUD",
+      "kind": "hud-window",
+      "uiRoute": "monitor",
+      "ownerFiles": [
+        "src/floating-monitor.tsx",
+        "src/floating-monitor.css",
+        "src-tauri/src/monitor_window.rs"
+      ],
+      "ipcCommands": [
+        "monitor_window_state",
+        "monitor_window_set_open",
+        "monitor_window_set_always_on_top",
+        "monitor_window_set_compact",
+        "monitor_window_set_locked",
+        "monitor_window_set_click_through",
+        "monitor_window_set_auto_hide",
+        "monitor_window_set_collapsed",
+        "monitor_window_snap_edge",
+        "monitor_window_start_drag",
+        "monitor_live_telemetry"
+      ],
+      "specRefs": [
+        "spec/models.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "HUD reads the shared account-filtered usage/quota ledger without writing external quota stores",
+        "Banned identities remain projected as excluded from active standby telemetry"
+      ],
+      "verifyCmds": [
+        "node scripts/test-local-shell.mjs TEMP/monitor-check --monitor-only"
+      ]
+    },
+    {
+      "id": "FM-CLI-RELAY",
+      "name": "Smart Relay & CLI Multi-Account Orchestrator",
+      "kind": "backend-subsystem",
+      "uiRoute": null,
+      "ownerFiles": [
+        "src/smart-relay-model.ts",
+        "src/identities/SmartRelayModal.tsx",
+        "src-tauri/src/identities/orchestrator/mod.rs",
+        "src-tauri/src/identities/orchestrator/config.rs",
+        "src-tauri/src/identities/orchestrator/evaluator.rs",
+        "src-tauri/src/identities/orchestrator/slots.rs",
+        "src-tauri/src/identities/orchestrator/relay_engine.rs",
+        "src-tauri/src/identities/orchestrator/sentinel_hook.rs",
+        "scripts/claude-relay.ps1",
+        "scripts/claude-subagent.ps1"
+      ],
+      "ipcCommands": [
+        "identities_orchestrator_state",
+        "identities_orchestrator_configure",
+        "identities_orchestrator_clear_cooldown",
+        "identities_install_cli_wrappers",
+        "identities_launch_relay_cli"
+      ],
+      "specRefs": [
+        "spec/models.json",
+        "spec/routing.json",
+        "spec/cli-shield.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "Zero injection of CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC or CLAUDE_LOCAL_RELAY_* env vars",
+        "Cross-account fork_resume is hard-blocked on identical exit IP/proxy endpoints and registers fork-ignore-sessions.json",
+        "scripts/claude-relay.ps1 and scripts/claude-subagent.ps1 maintain UTF-8 WITH BOM + pure LF and PS 5.1/7 AST cleanliness"
+      ],
+      "verifyCmds": [
+        "python scripts/test-cli-orchestrator-scripts.py",
+        "bun test src/smart-relay-model.test.ts"
+      ]
+    },
+    {
+      "id": "FM-QUOTA-LEDGER",
+      "name": "Python Sole Quota Ledger Writer & MV3 Bridge",
+      "kind": "backend-subsystem",
+      "uiRoute": null,
+      "ownerFiles": [
+        "scripts/claude_quota.py",
+        "scripts/claude_quota_online.py",
+        "scripts/quota_archive.py",
+        "scripts/runtime-resources.json",
+        "browser-runtime/quota-bridge/manifest.json",
+        "browser-runtime/quota-bridge/background.v3.js",
+        "browser-runtime/quota-bridge/content.js"
+      ],
+      "ipcCommands": [],
+      "specRefs": [
+        "spec/models.json",
+        "spec/routing.json",
+        "spec/limits.json",
+        "spec/mv3-bridge-schema.json"
+      ],
+      "invariants": [
+        "Python is the sole writer of external quota_ledger.json under .quota-writer.lock with atomic replace and newer-anchor precedence",
+        "Corrupt ledgers quarantine fail-closed to .corrupt.<ts> and never wipe other accounts",
+        "Scenario G blocks cross-account poisoning; scripts/runtime-resources.json remains strictly 7 items"
+      ],
+      "verifyCmds": [
+        "python scripts/test-claude-quota-local.py",
+        "python scripts/test-claude-quota-online.py",
+        "python scripts/test-quota-archive.py",
+        "python scripts/test-quota-runtime.py",
+        "python scripts/test-runtime-resources.py",
+        "node scripts/test-quota-browser-bridge.mjs"
+      ]
+    },
+    {
+      "id": "FM-BROWSER-KILLSWITCH",
+      "name": "Companion Browser Kill-Switch FSM",
+      "kind": "backend-subsystem",
+      "uiRoute": null,
+      "ownerFiles": [
+        "src-tauri/src/browser/kill_switch_fsm.rs",
+        "src-tauri/src/browser/kill_switch.rs",
+        "src-tauri/src/browser/launcher.rs"
+      ],
+      "ipcCommands": [
+        "browser_kill_switch_state",
+        "browser_kill_switch_dismiss",
+        "browser_kill_switch_set_enabled"
+      ],
+      "specRefs": [
+        "spec/routing.json",
+        "spec/limits.json"
+      ],
+      "invariants": [
+        "Only fatal leakage reasons (TunDropped, RestrictedCountry, CrossCountry) may trip the Kill-Switch",
+        "Initial TUN offline never drops to a 120s blind polling window; residual slots preempt with 3s rekill until converged",
+        "Explicit-proxy healthy relaunch clears TunDropped alerts even after origin slot deletion"
+      ],
+      "verifyCmds": [
+        "cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol kill_switch -- --test-threads=1"
+      ]
+    },
+    {
+      "id": "FM-LOCK-AND-HARNESS",
+      "name": "Dual-Lane Lock Rank, SSOT Codegen, Formal Models & L2 CI Guardrails",
+      "kind": "backend-subsystem",
+      "uiRoute": null,
+      "ownerFiles": [
+        "src-tauri/src/lock_rank.rs",
+        "src-tauri/src/generated_specs.rs",
+        "src/generated/specs.ts",
+        "src/ipc/client.ts",
+        "src/ipc/generated/bindings.ts",
+        "src/locales/generated-keys.d.ts",
+        "scripts/gen_specs.py",
+        "scripts/gen_ipc_bindings.py",
+        "scripts/gen_i18n_types.py",
+        "scripts/ci_guard.py",
+        ".github/workflows/checks.yml",
+        "docs/formal/README.md",
+        "docs/formal/VaultSwitchAndSlotLease.tla",
+        "docs/formal/QuotaLedgerMultiWriter.tla",
+        "docs/formal/KillSwitchPerSlot.tla",
+        "docs/formal/RelayProactiveHandoff.tla"
+      ],
+      "ipcCommands": [],
+      "specRefs": [
+        "spec/models.json",
+        "spec/routing.json",
+        "spec/cli-shield.json",
+        "spec/cleanroom-keys.json",
+        "spec/limits.json",
+        "spec/version.json",
+        "spec/mv3-bridge-schema.json"
+      ],
+      "invariants": [
+        "Zero PROCESS_VM_READ / ReadProcessMemory in any production Rust source",
+        "Production frontend src/ imports @tauri-apps/api/* solely in src/ipc/client.ts and forbids direct silent invokeCommand(...).catch(() => null/{})",
+        "All 3 generators pass --check with zero drift and all 112 main.rs commands are mapped in feature-map.json"
+      ],
+      "verifyCmds": [
+        "python scripts/ci_guard.py --eol-mode=index",
+        "cargo clippy --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml --bin claude-local -- -D warnings",
+        "bun test"
+      ]
+    },
+    {
+      "id": "FM-LEGACY-COMPAT",
+      "name": "Deprecated & Orphan Compatibility IPC Surface",
+      "kind": "compat-subsystem",
+      "deprecated": true,
+      "uiRoute": null,
+      "ownerFiles": [
+        "src-tauri/src/main.rs",
+        "src-tauri/src/cleaner.rs",
+        "src-tauri/src/identities/handoff.rs",
+        "src-tauri/src/identities/online.rs",
+        "src-tauri/src/identities/orchestrator/mod.rs",
+        "src-tauri/src/identities/usage.rs",
+        "src-tauri/src/regions.rs",
+        "src-tauri/src/system.rs",
+        "src-tauri/src/browser/mod.rs",
+        "src-tauri/src/browser/windows.rs",
+        "src-tauri/src/browser/kill_switch.rs"
+      ],
+      "ipcCommands": [
+        "runtime_platform",
+        "open_permissions",
+        "cleaner_scan",
+        "cleaner_stop",
+        "cleaner_processes",
+        "identities_dismiss_handoff",
+        "identities_refresh_quota",
+        "identities_release_cli_slot",
+        "usage_attribution_read",
+        "usage_attribution_set",
+        "usage_attribution_clear",
+        "get_regions",
+        "system_set_region",
+        "system_change_history",
+        "system_change_restore_plan",
+        "system_change_restore",
+        "browser_default_read",
+        "browser_set_default",
+        "browser_kill_switch_acknowledge_purity"
+      ],
+      "specRefs": [
+        "spec/version.json"
+      ],
+      "invariants": [
+        "Zero static production invoke sites under src/ (tracked in ORPHAN_DEPRECATED_COMMANDS)",
+        "Retained strictly for backwards compatibility, test fixtures or staged deprecation without breaking external IPC contracts"
+      ],
+      "verifyCmds": [
+        "python scripts/gen_ipc_bindings.py --check",
+        "python scripts/ci_guard.py --eol-mode=index"
+      ]
+    }
+  ]
+}

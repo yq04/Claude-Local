@@ -8,8 +8,22 @@ import { Button, Input, Select, Checkbox, Disclosure } from 'cromma-ui';
 import { Refresh, WindowBrowser, EraserDefault } from 'cromma-ui/pika';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from './i18n';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invokeCommand, listenEvent, safeIgnoreIpc, type TauriCommandName } from './ipc/client';
+import type { I18nKeyNoParams } from './i18n';
+import { tNativeError } from './i18n';
+
+const BROWSER_RUNTIME_STATUS_KEYS: Record<'running' | 'closed' | 'unknown', I18nKeyNoParams> = {
+  running: 'browser.runtimeRunning',
+  closed: 'browser.runtimeClosed',
+  unknown: 'browser.runtimeUnknown',
+};
+
+const BROWSER_IDENTITY_ALERT_KEYS: Partial<Record<NonNullable<BrowserState['identity']>['status'], I18nKeyNoParams>> = {
+  mismatch: 'browserSafety.status_mismatch',
+  unknown: 'browserSafety.status_unknown',
+  unlinked: 'browserSafety.status_unlinked',
+  empty: 'browserSafety.status_empty',
+};
 import { AppDialog } from './dialog';
 import { CleanupActivity, useCleanupActivity } from './cleaner-activity';
 import { filterBlockingMigrationReasons, isFatalKillSwitchAlert, type BrowserConfig, type BrowserState, type KillSwitchState, type ProxyMigrationAssessment } from './browser-model';
@@ -60,7 +74,7 @@ export function BrowserPanel({ onBusy }: {
     }, []);
     useEffect(() => { onBusy?.(!!busy); return () => onBusy?.(false); }, [busy, onBusy]);
     async function refreshKillSwitch() {
-        const ks = await invoke<KillSwitchState>('browser_kill_switch_state').catch(() => null);
+        const ks = await safeIgnoreIpc(invokeCommand<'browser_kill_switch_state', KillSwitchState | null>('browser_kill_switch_state'), 'browser.kill_switch_state', null);
         if (live.current && ks) setKillSwitch(ks);
     }
     async function dismissKillSwitch() {
@@ -68,7 +82,7 @@ export function BrowserPanel({ onBusy }: {
         setKillSwitchBusy(true);
         setError('');
         try {
-            const ks = await invoke<KillSwitchState>('browser_kill_switch_dismiss', {targetSlot});
+            const ks = await invokeCommand<'browser_kill_switch_dismiss', KillSwitchState>('browser_kill_switch_dismiss', {targetSlot});
             if (live.current) {
                 setKillSwitch(ks);
             }
@@ -81,7 +95,7 @@ export function BrowserPanel({ onBusy }: {
     async function toggleKillSwitch(enabled: boolean) {
         setKillSwitchBusy(true);
         try {
-            const ks = await invoke<KillSwitchState>('browser_kill_switch_set_enabled', { enabled });
+            const ks = await invokeCommand<'browser_kill_switch_set_enabled', KillSwitchState>('browser_kill_switch_set_enabled', { enabled });
             if (live.current && ks) setKillSwitch(ks);
         } catch (e) {
             if (live.current) setError(String(e));
@@ -91,20 +105,19 @@ export function BrowserPanel({ onBusy }: {
     }
     async function read(initial = false) {
         const sequence = ++snapshotSequence.current;
-        const next = await invoke<BrowserState>('browser_read');
+        const next = await invokeCommand<'browser_read', BrowserState>('browser_read');
         if (live.current && sequence === snapshotSequence.current) {
             setState(next);
             if (initial)
                 setDraft(next.config);
         }
         void refreshKillSwitch();
-        void invoke<IdentityState>('identities_read')
+        void safeIgnoreIpc(invokeCommand<'identities_read', IdentityState | null>('identities_read'), 'browser.identities_read', null)
             .then(idState => {
                 if (live.current && sequence === snapshotSequence.current && Array.isArray(idState?.browser?.bound_ids)) {
                     setBoundAccountCount(idState.browser.bound_ids.length);
                 }
-            })
-            .catch(() => {});
+            });
         return next;
     }
     usePageRefresh(() => {
@@ -114,14 +127,14 @@ export function BrowserPanel({ onBusy }: {
     useEffect(() => {
         live.current = true;
         void read(true).catch(e => setError(String(e)));
-        const event = listen('browser-report', () => {
+        const event = listenEvent('browser-report', () => {
             if (!gate.current)
                 void read().catch(e => setError(String(e)));
         });
-        const ksStateEvent = listen<KillSwitchState>('kill-switch-state', e => {
+        const ksStateEvent = listenEvent<KillSwitchState>('kill-switch-state', e => {
             if (live.current && e.payload) setKillSwitch(e.payload);
         });
-        const ksTriggeredEvent = listen<KillSwitchState>('kill-switch-triggered', e => {
+        const ksTriggeredEvent = listenEvent<KillSwitchState>('kill-switch-triggered', e => {
             if (live.current && e.payload) setKillSwitch(e.payload);
         });
         return () => {
@@ -133,7 +146,7 @@ export function BrowserPanel({ onBusy }: {
         };
     }, []);
     async function act(
-        command: string,
+        command: Extract<TauriCommandName, 'browser_save' | 'browser_read' | 'browser_launch' | 'browser_quit' | 'browser_check' | 'browser_clear' | 'browser_align' | 'browser_return_to_cli'>,
         args: Record<string, unknown> = {},
         options: { preserveOtherDraft?: boolean } = {},
     ) {
@@ -146,7 +159,8 @@ export function BrowserPanel({ onBusy }: {
         setError('');
         const onProgress = activity.start('browser');
         try {
-            const next = await invoke<BrowserState>(command, { ...(command === 'browser_save' ? {expectedSlot: state?.active_browser_slot} : {}), ...args, ...(['browser_launch', 'browser_clear', 'browser_align', 'browser_return_to_cli'].includes(command) ? { onProgress } : {}) });
+            const payload = { ...(command === 'browser_save' ? {expectedSlot: state?.active_browser_slot} : {}), ...args, ...(['browser_launch', 'browser_clear', 'browser_align', 'browser_return_to_cli'].includes(command) ? { onProgress } : {}) };
+            const next = await (invokeCommand as (cmd: typeof command, arg?: Record<string, unknown>) => Promise<BrowserState>)(command, payload);
             if (!live.current) return;
             setState(next);
             if (command === 'browser_save' || command === 'browser_align' || command === 'browser_return_to_cli') {
@@ -193,14 +207,14 @@ export function BrowserPanel({ onBusy }: {
             if (getLastNativeSmartRelaySyncError()) throw new Error('Pending relay write failed');
             type RelayConfigView = {config: SmartRelayConfig};
             const [current, before] = await Promise.all([
-                invoke<BrowserState>('browser_read'),
-                invoke<RelayConfigView>('identities_orchestrator_state'),
+                invokeCommand<'browser_read', BrowserState>('browser_read'),
+                invokeCommand<'identities_orchestrator_state', RelayConfigView>('identities_orchestrator_state'),
             ]);
             if (current.active_browser_slot !== slot || current.bound_relay_record_id !== relayRecordId ||
                 browserProxyToSlotHttpProxy(current.config.proxy) !== relayProxy || !before.config) {
                 throw new Error('Browser binding or proxy changed');
             }
-            const saved = await invoke<RelayConfigView>('identities_orchestrator_configure', {
+            const saved = await invokeCommand<'identities_orchestrator_configure', RelayConfigView>('identities_orchestrator_configure', {
                 config: {...before.config, slotProxies: {...before.config.slotProxies, [relayRecordId]: relayProxy}},
             });
             if (saved.config?.slotProxies?.[relayRecordId] !== relayProxy) throw new Error('Relay write was not confirmed');
@@ -259,7 +273,7 @@ export function BrowserPanel({ onBusy }: {
             setCheckingMigration(true);
             setError('');
             try {
-                const assessment = await invoke<ProxyMigrationAssessment>('browser_check_proxy_migration', { proxy: draft.proxy });
+                const assessment = await invokeCommand<'browser_check_proxy_migration', ProxyMigrationAssessment>('browser_check_proxy_migration', { proxy: draft.proxy });
                 if (!live.current) return;
                 const blockingReasons = filterBlockingMigrationReasons(assessment.reasons);
                 if (blockingReasons.includes('exit_unsupported_country')) {
@@ -296,7 +310,7 @@ export function BrowserPanel({ onBusy }: {
             <h1>{t("浏览环境")}</h1>
             <Button size="small" variant="secondary" disabled={!!busy} leftIcon={<Refresh size={15} aria-hidden="true" />} onClick={() => void act('browser_read')}>{t("刷新状态")}</Button>
         </header>
-        {error && <p role="alert" className="system-feedback error">{t(error)}</p>}
+        {error && <p role="alert" className="system-feedback error">{tNativeError(error)}</p>}
         {killSwitchBannerActive && killSwitch && (
             <div className="identity-recovery browser-kill-switch-banner" role="alert" data-kill-switch-banner>
                 <div>
@@ -333,7 +347,7 @@ export function BrowserPanel({ onBusy }: {
                         <span className="settings-icon-badge" aria-hidden="true"><WindowBrowser size={16} /></span>
                         <h2>{t('browser.environmentTitle')}</h2>
                         <span data-browser-runtime={browserRuntime.status} className={`identity-policy-mode ${browserRuntime.status === 'running' ? 'ok' : ''}`}>
-                            {t(`browser.runtime${browserRuntime.status === 'running' ? 'Running' : browserRuntime.status === 'closed' ? 'Closed' : 'Unknown'}`)}
+                            {t(BROWSER_RUNTIME_STATUS_KEYS[browserRuntime.status])}
                         </span>
                     </div>
                     <div className="browser-hero-actions">
@@ -386,9 +400,9 @@ export function BrowserPanel({ onBusy }: {
                 {showHeroAlerts && (
                     <div className="browser-hero-alerts">
                         {!!state && !state.cli_expected_identity && <p className="identity-policy-hint">{t('browser.cliIdentityUnavailable')}</p>}
-                        {state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status) && (
+                        {state?.identity?.status && BROWSER_IDENTITY_ALERT_KEYS[state.identity.status] && (
                             <p className="identity-policy-hint">
-                                {t(`browserSafety.status_${state.identity.status}`)}
+                                {t(BROWSER_IDENTITY_ALERT_KEYS[state.identity.status]!)}
                             </p>
                         )}
                         {state?.identity?.cli_proxy && !areCliAndBrowserProxiesAligned(draft?.proxy, state.identity.cli_proxy) && (
@@ -440,7 +454,7 @@ export function BrowserPanel({ onBusy }: {
             <section className="settings-card browser-checks">
                 <div className="browser-checks-head">
                     <div className="browser-checks-title-row">
-                        <h2>{t('browser.observationTitle', {name: t(state?.region?.label || "自定义环境")})}</h2>
+                        <h2>{t('browser.observationTitle', {name: tNativeError(state?.region?.label || "自定义环境")})}</h2>
                         {checksPassed && (
                             <span className="identity-policy-mode ok">{t("检测通过")}</span>
                         )}
@@ -478,14 +492,14 @@ export function BrowserPanel({ onBusy }: {
                                     {x.status === 'ok' ? '✓' : x.status === 'mismatch' ? '!' : '—'}
                                 </span>
                                 <div className="browser-check-copy">
-                                    <strong>{t(x.title)}</strong>
-                                    <p title={t(x.detail)}>{t(x.detail)}</p>
+                                    <strong>{tNativeError(x.title)}</strong>
+                                    <p title={tNativeError(x.detail)}>{tNativeError(x.detail)}</p>
                                 </div>
                             </div>
                         ))}
                     </div>
                 )}
-                {state?.report?.error && <p className="system-feedback error browser-report-error">{t("浏览器出口检测：")}{t(state.report.error)}</p>}
+                {state?.report?.error && <p className="system-feedback error browser-report-error">{t("浏览器出口检测：")}{tNativeError(state.report.error)}</p>}
             </section>
 
             <div className="settings-group-heading">
@@ -523,7 +537,7 @@ export function BrowserPanel({ onBusy }: {
                         <Button variant="secondary" size="small" disabled={disabled || state?.running} loading={busy === 'browser_reset'} onClick={() => { setAccepted(false); setConfirm('reset'); }}>{t("全清理")}</Button>
                     </div>
                 </div>
-                {state?.cache_error && <p role="alert" className="browser-cache-error">{t(state.cache_error)}</p>}
+                {state?.cache_error && <p role="alert" className="browser-cache-error">{tNativeError(state.cache_error)}</p>}
                 <Disclosure className="browser-cache-details" triggerClassName="browser-cache-trigger" summary={`${t("查看底层缓存目录明细")} (${cache.length})`}>
                     <div className="browser-cache">{state?.cache.length ? state.cache.map(x => <div key={x.path}><span>{x.path}</span><small>{x.login ? t("站点数据") : formatBytes(x.bytes)}</small></div>) : <p className="browser-cache-empty">{t("未发现缓存项目。")}</p>}</div>
                 </Disclosure>
@@ -628,7 +642,7 @@ export function BrowserPanel({ onBusy }: {
                     )}
                     <ul>
                         {migrationConfirm.assessment.reasons.map(reason => (
-                            <li key={reason}>{t(migrationReasonKey(reason))}</li>
+                            <li key={reason}>{tNativeError(migrationReasonKey(reason))}</li>
                         ))}
                     </ul>
                     <Checkbox checked={migrationAccepted} onCheckedChange={value => setMigrationAccepted(value === true)} label={t('browser.migration.confirmCheckbox')} />

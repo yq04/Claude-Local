@@ -1,4 +1,4 @@
-// [INPUT]: 默认 .claude.json cachedUsageUtilization、active_since 时间界与 .claude/projects/*.jsonl 会话文件（单文件 2 MiB / 总扫 256 MiB 有界限制）。
+// [INPUT]: 默认 .claude.json cachedUsageUtilization、active_since 时间界、单一真源 `generated_specs::MODEL_PRICING_TIERS` 与 .claude/projects/*.jsonl 会话文件（单文件 2 MiB / 总扫 256 MiB 有界限制）。
 // [OUTPUT]: ISO/epoch 时间解析（parse_iso_epoch_sec / parse_reset_value）、Claude Code qHr 模型计费估算、(len, mtime_nanos) 增量文件缓存、全局 (message.id, requestId) 去重、自适应窗口标定与本地 5h/7d 用量切片提取（extract_quota）。
 // [POS]: identities/profile 子模块：纯本地会话 JSONL 扫描与用量估算层，零依赖其他 profile 子模块。
 // [PROTOCOL]: 变更时更新此头部，然后检查 profile/CLAUDE.md
@@ -103,84 +103,35 @@ pub(super) fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
         cw_5m = cw_tot;
     }
     let total_in = in_tok + cr_tok + cw_1h + cw_5m;
-    let (p_in, p_out, p_cw5, p_cw1h, p_cr) = if m.contains("haiku-5-5") || m.contains("haiku-5.5") {
-        if total_in > 100_000.0 {
-            (0.50, 2.50, 0.625, 1.00, 0.05)
-        } else {
-            (0.10, 0.50, 0.125, 0.20, 0.01)
-        }
-    } else if m.contains("3-5-haiku") || m.contains("3.5-haiku") {
-        (0.80, 4.00, 1.00, 1.60, 0.08)
-    } else if m.contains("haiku") {
-        (1.00, 5.00, 1.25, 2.00, 0.10)
-    } else if m.contains("opus-5-6")
-        || m.contains("opus-5.6")
-        || m.contains("opus-5-5")
-        || m.contains("opus-5.5")
-    {
-        (4.00, 20.00, 5.00, 8.00, 0.20)
-    } else if m.contains("opus-4-5")
-        || m.contains("opus-4-6")
-        || m.contains("opus-4-7")
-        || m.contains("opus-4-8")
-        || m.contains("opus-5")
-        || m.contains("opus-4.5")
-        || m.contains("opus-4.6")
-        || m.contains("opus-4.7")
-        || m.contains("opus-4.8")
-    {
-        (5.00, 25.00, 6.25, 10.00, 0.50)
-    } else if m.contains("opus") {
-        (15.00, 75.00, 18.75, 30.00, 1.50)
-    } else if m.contains("sonnet-5-6")
-        || m.contains("sonnet-5.6")
-        || m.contains("sonnet-5-5")
-        || m.contains("sonnet-5.5")
-    {
-        (2.00, 10.00, 2.50, 4.00, 0.10)
-    } else if m.contains("sonnet-5") {
-        (2.00, 10.00, 2.50, 4.00, 0.20)
-    } else if m.contains("mythos-preview") {
-        (25.00, 125.00, 31.25, 50.00, 2.50)
-    } else if m.contains("fable-5-2")
-        || m.contains("fable-5.2")
-        || m.contains("mythos-5-2")
-        || m.contains("mythos-5.2")
-    {
-        (8.00, 40.00, 10.00, 16.00, 0.20)
-    } else if m.contains("fable-5-1")
-        || m.contains("fable-5.1")
-        || m.contains("mythos-5-1")
-        || m.contains("mythos-5.1")
-    {
-        (10.00, 50.00, 12.50, 20.00, 0.25)
-    } else if m.contains("fable") || m.contains("mythos") {
-        (10.00, 50.00, 12.50, 20.00, 1.00)
-    } else {
-        (3.00, 15.00, 3.75, 6.00, 0.30)
-    };
-    let mut cost =
-        (in_tok * p_in + out_tok * p_out + cw_5m * p_cw5 + cw_1h * p_cw1h + cr_tok * p_cr)
-            / 1_000_000.0;
+    let tier = crate::generated_specs::MODEL_PRICING_TIERS
+        .iter()
+        .find(|t| {
+            let name_ok = t.match_substrings.is_empty()
+                || t.match_substrings.iter().any(|sub| m.contains(sub));
+            let min_ok = t
+                .min_total_input_exclusive
+                .is_none_or(|min_v| total_in > min_v);
+            let max_ok = t.max_total_input.is_none_or(|max_v| total_in <= max_v);
+            name_ok && min_ok && max_ok
+        })
+        .unwrap_or_else(|| {
+            crate::generated_specs::MODEL_PRICING_TIERS
+                .last()
+                .expect("MODEL_PRICING_TIERS must not be empty")
+        });
+    let mut cost = (in_tok * tier.input_per_m
+        + out_tok * tier.output_per_m
+        + cw_5m * tier.cache_write_5m_per_m
+        + cw_1h * tier.cache_write_1h_per_m
+        + cr_tok * tier.cache_read_per_m)
+        / 1_000_000.0;
     if let Some(speed) = usage.get("speed").and_then(Value::as_str) {
         let sp = speed.trim().to_ascii_lowercase();
-        if sp == "ultrafast" && (m.contains("fable-5-2") || m.contains("fable-5.2")) {
-            cost *= 4.0;
-        } else if sp == "fast" {
-            if m.contains("fable-5-2")
-                || m.contains("fable-5.2")
-                || m.contains("opus-4-8")
-                || m.contains("opus-4.8")
-                || m.contains("opus-5")
-            {
-                cost *= 2.0;
-            } else if m.contains("opus-4-6")
-                || m.contains("opus-4.6")
-                || m.contains("opus-4-7")
-                || m.contains("opus-4.7")
-            {
-                cost *= 6.0;
-            }
+        if let Some(rule) = crate::generated_specs::SPEED_MULTIPLIERS
+            .iter()
+            .find(|r| r.speed == sp && r.match_substrings.iter().any(|sub| m.contains(sub)))
+        {
+            cost *= rule.multiplier;
         }
     }
     if usage
@@ -188,14 +139,14 @@ pub(super) fn estimate_turn_cost_usd(model: &str, usage: &Value) -> f64 {
         .and_then(Value::as_str)
         .is_some_and(|g| g.eq_ignore_ascii_case("us"))
     {
-        cost *= 1.1;
+        cost *= crate::generated_specs::INFERENCE_GEO_US_MULTIPLIER;
     }
     if let Some(reqs) = usage
         .pointer("/server_tool_use/web_search_requests")
         .and_then(Value::as_f64)
     {
         if reqs > 0.0 {
-            cost += reqs * 0.01;
+            cost += reqs * crate::generated_specs::WEB_SEARCH_REQUEST_USD;
         }
     }
     cost

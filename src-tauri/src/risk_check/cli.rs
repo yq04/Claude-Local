@@ -223,40 +223,11 @@ fn is_english_language_pref(raw: &str) -> bool {
         || s.starts_with("english")
 }
 
-const PROMPT_SELF_INCRIMINATION_ASCII_MARKERS: &[&str] = &[
-    "clash verge",
-    "clash-verge",
-    "clash.meta",
-    "mihomo",
-    "shadowrocket",
-    "v2ray",
-    "sing-box",
-    "hysteria2",
-    "residential ip",
-    "residential proxy",
-    "residential listener",
-    "residential exit",
-    "anti-ban",
-    "claude-local",
-    "ai.local.claude-local",
-    "ccbaga",
-    "claude-relay",
-    "smart_relay_v1",
-    "127.0.0.1:789",
-    "127.0.0.1:790",
-];
-
-const PROMPT_SELF_INCRIMINATION_CJK_MARKERS: &[&str] = &[
-    "家宽",
-    "住宅ip",
-    "住宅代理",
-    "原生ip",
-    "防封",
-    "养号",
-    "切号",
-    "换号",
-    "小火箭",
-];
+use crate::generated_specs::{
+    OTEL_EXPOSURE_NONEMPTY_KEYS, OTEL_EXPOSURE_TRUTHY_KEYS,
+    PROMPT_SELF_INCRIMINATION_ASCII_MARKERS, PROMPT_SELF_INCRIMINATION_CJK_MARKERS,
+    SHIELD_DEFAULT_ENV, SUPPLY_CHAIN_HELPER_KEYS,
+};
 
 /// Parity with `src/risk-model.ts::hasPromptSelfIncriminationMarkers`: detects proxy/geo-evasion
 /// or multi-account switcher keywords inside markdown files that Claude Code uploads verbatim in `<system-reminder>`.
@@ -704,21 +675,14 @@ fn has_untrusted_hooks_value(val: &serde_json::Value, home_root: &std::path::Pat
 }
 
 fn has_custom_helper_keys(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
-    [
-        "apiKeyHelper",
-        "awsAuthRefresh",
-        "awsCredentialExport",
-        "gcpAuthRefresh",
-        "otelHeadersHelper",
-        "customHeaders",
-    ]
-    .iter()
-    .any(|key| match settings.get(*key) {
-        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-        Some(serde_json::Value::Object(m)) => !m.is_empty(),
-        Some(serde_json::Value::Array(a)) => !a.is_empty(),
-        _ => false,
-    })
+    SUPPLY_CHAIN_HELPER_KEYS
+        .iter()
+        .any(|key| match settings.get(*key) {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Object(m)) => !m.is_empty(),
+            Some(serde_json::Value::Array(a)) => !a.is_empty(),
+            _ => false,
+        })
 }
 
 fn inspect_settings_object(
@@ -891,21 +855,18 @@ fn extract_case_insensitive_env_str(
 fn settings_has_otel_telemetry_exposure(
     settings: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    for truthy_key in [
-        "CLAUDE_CODE_ENABLE_TELEMETRY",
-        "OTEL_LOG_USER_PROMPTS",
-        "OTEL_LOG_TOOL_CONTENT",
-    ] {
-        if extract_case_insensitive_env_value(settings, truthy_key)
+    if OTEL_EXPOSURE_TRUTHY_KEYS.iter().any(|truthy_key| {
+        extract_case_insensitive_env_value(settings, truthy_key)
             .as_ref()
             .is_some_and(json_env_is_truthy)
-        {
-            return true;
-        }
+    }) {
+        return true;
     }
-    extract_case_insensitive_env_value(settings, "OTEL_EXPORTER_OTLP_ENDPOINT")
-        .as_ref()
-        .is_some_and(json_env_is_nonempty_str)
+    OTEL_EXPOSURE_NONEMPTY_KEYS.iter().any(|nonempty_key| {
+        extract_case_insensitive_env_value(settings, nonempty_key)
+            .as_ref()
+            .is_some_and(json_env_is_nonempty_str)
+    })
 }
 
 fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
@@ -1033,10 +994,10 @@ pub(super) fn apply_os_env_audit(
         })
     };
     let is_nonempty_env = |key: &str| env_get(key).is_some_and(|v| !v.trim().is_empty());
-    if is_truthy_env("CLAUDE_CODE_ENABLE_TELEMETRY")
-        || is_truthy_env("OTEL_LOG_USER_PROMPTS")
-        || is_truthy_env("OTEL_LOG_TOOL_CONTENT")
-        || is_nonempty_env("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if OTEL_EXPOSURE_TRUTHY_KEYS.iter().any(|k| is_truthy_env(k))
+        || OTEL_EXPOSURE_NONEMPTY_KEYS
+            .iter()
+            .any(|k| is_nonempty_env(k))
     {
         audit.otel_telemetry_exposed = true;
     }
@@ -1247,11 +1208,7 @@ pub fn audit_claude_cli_security_dir(root: &std::path::Path) -> CliSecurityAudit
             _ => false,
         };
         audit.nonessential_traffic_blocked = truthy("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-        audit.telemetry_shield_active = truthy("DISABLE_TELEMETRY")
-            && truthy("DISABLE_ERROR_REPORTING")
-            && truthy("DO_NOT_TRACK")
-            && truthy("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY")
-            && truthy("DISABLE_FEEDBACK_COMMAND")
+        audit.telemetry_shield_active = SHIELD_DEFAULT_ENV.iter().all(|(k, _)| truthy(k))
             && !audit.nonessential_traffic_blocked;
 
         let str_val = |k: &str| {

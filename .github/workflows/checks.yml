@@ -83,7 +83,10 @@ jobs:
             New-Item -ItemType Directory -Path $entry.Value -Force | Out-Null
             "$($entry.Key)=$($entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
-      - name: Static L2 repository guardrails
+      - name: Static L2 repository guardrails & spec/IPC/i18n zero-drift gates
+        # Runs scripts/ci_guard.py: BOM/LF, 6-file version parity, 3 generator `--check` gates
+        # (gen_specs.py, gen_ipc_bindings.py, gen_i18n_types.py), arch/IPC/DB/privacy invariants,
+        # and HANDOFF/CLAUDE Prose-Rot & budget checks.
         run: python scripts/ci_guard.py
       - name: Frontend tests
         run: bun test
@@ -99,6 +102,16 @@ jobs:
         env:
           RUSTFLAGS: '-D warnings'
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol -- --test-threads=1
+      - name: Build native debug binary and run real-backend driver & relay differential E2E
+        env:
+          RUSTFLAGS: '-D warnings'
+        run: |
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin claude-local
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-driver-e2e.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-relay-engine-differential.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Offline browser preparation fixtures
         run: python scripts/test-fetch-browser.py
       - name: Offline quota, orchestrator, runtime resources and migration fixtures
@@ -116,6 +129,8 @@ jobs:
           python scripts/test-claude-quota-online.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-cli-orchestrator-scripts.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-multiprocess-ledger.py -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-migrate-local-data.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

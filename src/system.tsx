@@ -7,8 +7,8 @@
 import {Button, Select} from 'cromma-ui';
 import {ClockDefault as ClockIcon, Translate as TranslateIcon, MapPin as MapPinIcon, Refresh} from 'cromma-ui/pika';
 import {useEffect, useRef, useState} from 'react';
-import {useI18n} from './i18n';
-import {invoke} from '@tauri-apps/api/core';
+import {useI18n, tNativeError} from './i18n';
+import {invokeCommand} from './ipc/client';
 import {CleanupActivity, useCleanupActivity} from './cleaner-activity';
 import {usePageRefresh} from './app-events';
 import './env-pages.css';
@@ -58,7 +58,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
     return () => onBusy?.(false);
   }, [busy, onBusy]);
   async function refresh(initial = false) {
-    const next = await invoke<SystemState>('system_read');
+    const next = await invokeCommand<'system_read', SystemState>('system_read');
     if (!live.current) return;
     setState(next);
     if (initial) {
@@ -94,13 +94,15 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
     activity.log(
       'system',
       'running',
-      kind === 'timezone' ? `正在应用 ${zone}，请完成系统管理员授权。` : kind === 'language' ? `正在保存首选语言：${t(languages[language])}。` : '正在关闭定位；需要时请完成系统设置授权。',
+      kind === 'timezone' ? `正在应用 ${zone}，请完成系统管理员授权。` : kind === 'language' ? `正在保存首选语言：${tNativeError(languages[language])}。` : '正在关闭定位；需要时请完成系统设置授权。',
     );
     try {
-      const result = await invoke<SystemResult>(
-        kind === 'timezone' ? 'system_set_timezone' : kind === 'language' ? 'system_set_language' : 'system_disable_location',
-        kind === 'timezone' ? {timezone: zone} : kind === 'language' ? {language} : {},
-      );
+      const result: SystemResult =
+        kind === 'timezone'
+          ? await invokeCommand('system_set_timezone', {timezone: zone})
+          : kind === 'language'
+            ? await invokeCommand('system_set_language', {language})
+            : await invokeCommand('system_disable_location');
       setState(result.state);
       const confirmed = kind !== 'location' || result.state.location_enabled === false;
       activity.log('system', confirmed ? 'ok' : 'warning', result.message);
@@ -122,7 +124,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
   }
   async function open(pane: string) {
     try {
-      await invoke('system_open_settings', {pane});
+      await invokeCommand('system_open_settings', {pane});
     } catch (e) {
       setError(String(e));
     }
@@ -137,7 +139,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
   const baselineAligned = Boolean(state) && timezoneAligned && languageAligned && locationAligned;
   const baselineUnknown = !state || (timezoneAligned && languageAligned && state.location_enabled == null);
   const timezoneModeLabel = !state ? '—' : state.automatic_timezone == null ? t('computer.autoUnknown') : state.automatic_timezone ? t('computer.automatic') : t('computer.manual');
-  const primaryLanguageLabel = state ? t(languages[languageChoice(state.languages[0] || '') || ''] || state.languages[0] || '未设置') : t('读取中…');
+  const primaryLanguageLabel = state ? tNativeError(languages[languageChoice(state.languages[0] || '') || ''] || state.languages[0] || '未设置') : t('读取中…');
   const languageOrderLabel = state?.languages.length ? state.languages.join(' → ') : '—';
   const locationStatusLabel = !state ? t('读取中…') : state.location_enabled == null ? t('尚未核验') : state.location_enabled ? t('开启') : t('已关闭');
   const baselineStatusLabel = !state ? t('读取中…') : baselineAligned ? t('已对齐') : baselineUnknown ? t('尚未核验') : t('未对齐');
@@ -159,7 +161,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
                 setError('');
                 activity.start('system');
                 try {
-                  activity.finish(true, await invoke<string>('unlock_keychain'));
+                  activity.finish(true, await invokeCommand<'unlock_keychain', string>('unlock_keychain'));
                 } catch (e) {
                   setError(String(e));
                   activity.finish(false, String(e));
@@ -190,7 +192,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
       </header>
       {error && (
         <p className="system-feedback error" role="alert">
-          {t(error)}
+          {tNativeError(error)}
         </p>
       )}
 
@@ -254,7 +256,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
                   size="small"
                   value={zone || undefined}
                   onValueChange={value => {if (value) setZone(value);}}
-                  items={Object.entries(zones).map(([value, label]) => ({value, label: t(label)}))}
+                  items={Object.entries(zones).map(([value, label]) => ({value, label: tNativeError(label)}))}
                   disabled={disabled}
                 />
               </div>
@@ -285,7 +287,7 @@ export function SystemPanel({onBusy}: {onBusy?: (busy: boolean) => void}) {
                   size="small"
                   value={language}
                   onValueChange={value => {if (value) setLanguage(value);}}
-                  items={Object.entries(languages).map(([value, label]) => ({value, label: t(label)}))}
+                  items={Object.entries(languages).map(([value, label]) => ({value, label: tNativeError(label)}))}
                   disabled={disabled}
                 />
               </div>

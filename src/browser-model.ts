@@ -4,6 +4,8 @@
  * [POS]: 浏览器页面与宿主的边界，不持有凭据或执行清理。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import {SPEC_HOSTING_ASNS, SPEC_ISP_KEYWORDS, SPEC_RESIDENTIAL_ASNS} from './generated/specs';
+
 export type BrowserConfig={seed:number;proxy:string;follow_machine:boolean;language:string;timezone:string;native_graphics:boolean;acknowledged_purity_ip?:string|null};
 export type SlotKillSwitchAlert = {
   reason_code: string;
@@ -152,33 +154,29 @@ export interface CrossContextEvaluation {
   mismatches: CrossContextMismatch[];
 }
 
-const DATACENTER_ASNS = new Set([
-    'AS174', 'AS906', 'AS1299', 'AS2914', 'AS3214', 'AS3257', 'AS3356', 'AS3491',
-    'AS4785', 'AS6453', 'AS6762', 'AS6939', 'AS8068', 'AS8075', 'AS8100', 'AS8987',
-    'AS9002', 'AS9009', 'AS11854', 'AS11878', 'AS12876', 'AS13335', 'AS14061', 'AS14618',
-    'AS15169', 'AS16265', 'AS16276', 'AS16509', 'AS16625', 'AS20473', 'AS20940', 'AS21859',
-    'AS24940', 'AS25820', 'AS28753', 'AS30633', 'AS31898', 'AS32097', 'AS33387', 'AS35916',
-    'AS36007', 'AS36351', 'AS36352', 'AS37963', 'AS38895', 'AS40021', 'AS40065', 'AS40676',
-    'AS42708', 'AS45090', 'AS45102', 'AS46844', 'AS47583', 'AS51167', 'AS53667', 'AS54113',
-    'AS54290', 'AS54574', 'AS60068', 'AS60781', 'AS62567', 'AS63949', 'AS132203', 'AS202053',
-    'AS209242', 'AS212238', 'AS213230', 'AS396982', 'AS398101', 'AS398493',
+const DATACENTER_ASNS = new Set(SPEC_HOSTING_ASNS.map(asn => `AS${asn}`));
+
+const RESIDENTIAL_ASNS = new Set(SPEC_RESIDENTIAL_ASNS.map(asn => `AS${asn}`));
+
+function compileKeywordPattern(keywords: readonly string[]): RegExp {
+  const escaped = keywords.map(raw =>
+    raw
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/ +/g, '\\s+'),
+  );
+  return new RegExp(`(?:^|[^a-z0-9])(?:${escaped.join('|')})(?=$|[^a-z0-9])`, 'i');
+}
+
+const HOSTING_ISP_RE = compileKeywordPattern([
+  ...SPEC_ISP_KEYWORDS.hosting_word_keywords,
+  ...SPEC_ISP_KEYWORDS.hosting_substring_keywords,
+  ...SPEC_ISP_KEYWORDS.hosting_extra_keywords,
 ]);
 
-const RESIDENTIAL_ASNS = new Set([
-    'AS209', 'AS577', 'AS701', 'AS812', 'AS852', 'AS2516', 'AS2527',
-    'AS2856', 'AS3215', 'AS3320', 'AS3462', 'AS3758', 'AS4181', 'AS4657', 'AS4713',
-    'AS4760', 'AS5089', 'AS5607', 'AS5650', 'AS6079', 'AS6128', 'AS6167', 'AS6389',
-    'AS7015', 'AS7016', 'AS7018', 'AS7029', 'AS7473', 'AS7843', 'AS7922', 'AS8047',
-    'AS9269', 'AS9506', 'AS10796', 'AS10910', 'AS11232', 'AS11351', 'AS11404', 'AS11426',
-    'AS11427', 'AS11492', 'AS11858', 'AS12083', 'AS12271', 'AS12322', 'AS13630', 'AS13977',
-    'AS14593', 'AS14654', 'AS16591', 'AS17676', 'AS19108', 'AS20001', 'AS20055', 'AS20057',
-    'AS20115', 'AS21707', 'AS21928', 'AS22394', 'AS22561', 'AS22773', 'AS30036', 'AS30600',
-    'AS33363', 'AS33651', 'AS33657', 'AS33668', 'AS40127', 'AS46375', 'AS394925',
+const RESIDENTIAL_ISP_RE = compileKeywordPattern([
+  ...SPEC_ISP_KEYWORDS.residential_words,
+  ...SPEC_ISP_KEYWORDS.residential_phrases,
 ]);
-
-const HOSTING_ISP_RE = /(?:^|[^a-z0-9])(amazon|aws|ec2|google\s*cloud|gcp|microsoft|azure|digitalocean|linode|akamai|vultr|choopa|constant\s*company|hetzner|ovh|m247|contabo|leaseweb|datacamp|cdn77|cloudflare|fastly|oracle\s*cloud|alibaba|aliyun|tencent|zenlayer|sharktech|multacom|psychz|quadranet|colocrossing|velocity\s*servers?|tzulo|hostpapa|hostinger|cogent|hurricane\s*electric|softlayer|ibm\s*cloud|nocix|wholesale\s*internet|scaleway|online\s*s\.?a\.?s|upcloud|kamatera|bandwagon|it7\s*networks?|hostwinds|racknerd|buyvm|frantech|dmit|cloudie|v\.ps|xtom|kurun|cera|ceranetworks|glesys|internap|ipxo|netutils|internet\s+utilities|abuseradar|datacenter|data\s*center|hosting(?:\s*networks?)?|vps|idc|colocation|(?:cloud|dedicated)\s*(?:servers?|networks?)|servers?)(?=$|[^a-z0-9])/i;
-
-const RESIDENTIAL_ISP_RE = /(?:^|[^a-z0-9])(rcn(?:\s+(?:corporation|telecom))?|astound(?:\s+broadband)?|wave\s+broadband|grande\s+communications|comcast|xfinity|charter(?:\s+communications)?|spectrum|time\s+warner\s+cable|bright\s+house|at\s*&\s*t|att\s+(?:internet|services|mobility)|sbc\s+internet|bellsouth|verizon\s+fios|fios|cellco|mci\s+communications|cox(?:\s+communications)?|optimum|altice|cablevision|suddenlink|frontier(?:\s+communications)?|centurylink|quantum\s+fiber|qwest|windstream|kinetic(?:\s+by\s+windstream)?|mediacom|breezeline|atlantic\s+broadband|wideopenwest|wow!\s+internet|knology|sparklight|cable\s+one|ziply(?:\s+fiber)?|google\s+fiber|sonic(?:\.net|\s+telecom)|consolidated\s+communications|fidium|tds\s+telecom|brightspeed|midco(?:ntinent)?|armstrong(?:\s+(?:cable|utilities|telephone))?|altafiber|cincinnati\s+bell|metronet|starry|ting\s+(?:fiber|internet)|hawaiian\s+telcom|general\s+communication|gci\s+communications?|t-mobile|starlink|ntt\s+(?:communications|docomo|ocn)|ocn|kddi|softbank|so-net|chunghwa(?:\s+telecom)?|hinet|hkt|hkbn|netvigator|british\s+telecom|bt\s+group|virgin\s+media|sky\s+(?:broadband|uk)|deutsche\s+telekom|orange\s+s\.?a\.?|free\s+sas|proxad|bell\s+canada|rogers(?:\s+communications)?|telus(?:\s+communications)?|singtel|starhub)(?=$|[^a-z0-9])/i;
 
 const RIR_EXPECTED_BY_COUNTRY: Record<string, 'ARIN' | 'RIPE' | 'APNIC' | 'LACNIC' | 'AFRINIC'> = {
     US: 'ARIN', CA: 'ARIN',

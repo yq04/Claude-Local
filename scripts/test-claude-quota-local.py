@@ -3122,6 +3122,82 @@ class LocalQuotaTests(unittest.TestCase):
             _, calls3 = run_main()
             self.assertEqual(calls3, 1)
 
+    def test_pricing_matches_spec_models_golden_vectors(self):
+        spec_path = Path(__file__).resolve().parent.parent / "spec" / "models.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        pricing = spec["pricing"]
+        tiers = {t["id"]: t for t in pricing["tiers"]}
+        self.assertEqual(len(tiers), 14)
+
+        sample_models = {
+            "haiku-5-5-standard": ("claude-haiku-5-5", 10_000),
+            "haiku-5-5-long": ("claude-haiku-5-5", 100_001),
+            "haiku-3-5": ("claude-3-5-haiku-20241022", 10_000),
+            "haiku-default": ("claude-3-haiku-20240307", 10_000),
+            "opus-5-5-plus": ("claude-opus-5-6", 10_000),
+            "opus-4-5-to-5-0": ("claude-opus-4-7", 10_000),
+            "opus-default": ("claude-3-opus-20240229", 10_000),
+            "sonnet-5-5-plus": ("claude-sonnet-5-6", 10_000),
+            "sonnet-5-0": ("claude-sonnet-5-0", 10_000),
+            "mythos-preview": ("claude-mythos-preview", 10_000),
+            "fable-5-2": ("claude-fable-5-2", 10_000),
+            "fable-5-1": ("claude-fable-5-1", 10_000),
+            "fable-default": ("claude-fable-legacy", 10_000),
+            "sonnet-default": ("claude-sonnet-4-20250514", 10_000),
+        }
+        for tier_id, (model, in_tok) in sample_models.items():
+            t = tiers[tier_id]
+            usage = {
+                "input_tokens": in_tok,
+                "output_tokens": 2_000,
+                "cache_read_input_tokens": 5_000,
+                "cache_creation_input_tokens": 3_000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 1_000, "ephemeral_1h_input_tokens": 1_000},
+            }
+            # Partial breakdown remainder (3000 - 2000 = 1000) must be billed at 5m rate.
+            expected = (
+                in_tok * t["input_per_m"]
+                + 2_000 * t["output_per_m"]
+                + 2_000 * t["cache_write_5m_per_m"]
+                + 1_000 * t["cache_write_1h_per_m"]
+                + 5_000 * t["cache_read_per_m"]
+            ) / 1_000_000.0
+            got = quota.estimate_turn_cost_usd(model, usage)
+            self.assertAlmostEqual(got, expected, delta=1e-9, msg=f"tier mismatch: {tier_id}")
+
+        # Verify Haiku 5.5 exact threshold (100,000 standard vs 100,001 long) + US geo 1.1x + web_search $0.01.
+        std_100k = quota.estimate_turn_cost_usd("claude-haiku-5-5", {"input_tokens": 100_000})
+        long_100k1 = quota.estimate_turn_cost_usd("claude-haiku-5-5", {"input_tokens": 100_001})
+        self.assertAlmostEqual(std_100k, 100_000 * tiers["haiku-5-5-standard"]["input_per_m"] / 1_000_000.0, delta=1e-9)
+        self.assertAlmostEqual(long_100k1, 100_001 * tiers["haiku-5-5-long"]["input_per_m"] / 1_000_000.0, delta=1e-9)
+
+        us_geo_ws = quota.estimate_turn_cost_usd(
+            "claude-opus-5-6",
+            {
+                "input_tokens": 100_000,
+                "speed": "fast",
+                "inference_geo": "us",
+                "server_tool_use": {"web_search_requests": 3},
+            },
+        )
+        expected_us_ws = (
+            (100_000 * tiers["opus-5-5-plus"]["input_per_m"] / 1_000_000.0) * 2.0 * pricing["inference_geo_us_multiplier"]
+            + 3 * pricing["web_search_request_usd"]
+        )
+        self.assertAlmostEqual(us_geo_ws, expected_us_ws, delta=1e-9)
+
+        # Verify ultrafast 4x on fable-5-2 and fast 6x on opus-4-7.
+        self.assertAlmostEqual(
+            quota.estimate_turn_cost_usd("claude-fable-5-2", {"input_tokens": 100_000, "speed": "ultrafast"}),
+            (100_000 * tiers["fable-5-2"]["input_per_m"] / 1_000_000.0) * 4.0,
+            delta=1e-9,
+        )
+        self.assertAlmostEqual(
+            quota.estimate_turn_cost_usd("claude-opus-4-7", {"input_tokens": 100_000, "speed": "fast"}),
+            (100_000 * tiers["opus-4-5-to-5-0"]["input_per_m"] / 1_000_000.0) * 6.0,
+            delta=1e-9,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

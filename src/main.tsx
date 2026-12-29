@@ -6,9 +6,9 @@
  */
 import {Panel, NavButton, MotionRoot, TooltipProvider, MOTION, motion} from 'cromma-ui';
 import {Fragment, useCallback, useState, useEffect, useRef} from 'react';
-import {useI18n} from './i18n';
+import {useI18n, type I18nKeyNoParams} from './i18n';
 import {createRoot} from 'react-dom/client';
-import {getCurrentWindow} from '@tauri-apps/api/window';
+import {getCurrentAppWindow} from './ipc/client';
 import './index.css';
 import './style.css';
 import {IdentityPanel} from './identities';
@@ -37,7 +37,7 @@ import './usage-statistics.css';
 import './request-logs.css';
 import './productivity-shell.css';
 
-const titles: Record<Page, string> = {
+const titles: Record<Page, I18nKeyNoParams> = {
   quick: '快速配置',
   cleaner: '身份管理',
   usage: 'usage.title',
@@ -172,7 +172,7 @@ function App() {
       <div
         className="drag-strip"
         onMouseDown={e => {
-          if (e.button === 0) void getCurrentWindow().startDragging();
+          if (e.button === 0) void getCurrentAppWindow().startDragging();
         }}
       />
       <div className={`app-shell${isCompact ? ' sidebar-compact' : ''}`}>

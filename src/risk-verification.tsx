@@ -4,13 +4,16 @@
  * [POS]: 风控验证主页面；零上游凭据读取、零临时口令落盘、严格拦截非 RFC1918 内网暴露，所有修复通过可审计 AI 提示词或用户显式下载完成。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {Button, Checkbox, Input} from 'cromma-ui';
+import {Button} from 'cromma-ui';
 import {CheckTickCircle, Refresh} from 'cromma-ui/pika';
-import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {invokeCommand} from './ipc/client';
 import {usePageRefresh} from './app-events';
 import {AppDialog} from './dialog';
-import {useI18n} from './i18n';
+import {useI18n, tNativeError, type I18nKeyNoParams} from './i18n';
+import {MobileBridgeCard} from './risk/MobileBridgeCard';
+import {CHECKLIST_STEP_IDS, PreKycChecklist} from './risk/PreKycChecklist';
+import {RiskAuditMatrix, statusSymbol} from './risk/RiskAuditMatrix';
 import type {Page} from './navigation';
 import {encodeQrMatrix, renderQrSvgPath} from './qrcode-svg';
 import {
@@ -43,20 +46,11 @@ import {
   type LocalRiskSnapshot,
   type MobileBridgeMode,
   type MobileClientId,
-  type RiskCheckStatus,
 } from './risk-model';
 import {maskDisplayName, usePreferences} from './settings-model';
 import './risk-verification.css';
 
-const MOBILE_CLIENTS: readonly {id: MobileClientId; label: string}[] = [
-  {id: 'shadowrocket', label: 'Shadowrocket (iOS)'},
-  {id: 'clash-mi', label: 'Clash Mi / FlClash'},
-  {id: 'stash', label: 'Stash (iOS)'},
-  {id: 'sing-box', label: 'sing-box / NekoBox'},
-];
-
-const CHECKLIST_STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6'] as const;
-const PROJECT_SUPPLY_CHAIN_KIND_KEYS: Record<string, string> = {
+const PROJECT_SUPPLY_CHAIN_KIND_KEYS: Record<string, I18nKeyNoParams> = {
   anthropic_base_url: 'risk.cliSecurity.projectSupplyChainKind.anthropic_base_url',
   project_hooks: 'risk.cliSecurity.projectSupplyChainKind.project_hooks',
   enable_all_project_mcp: 'risk.cliSecurity.projectSupplyChainKind.enable_all_project_mcp',
@@ -70,17 +64,6 @@ const MOBILE_COPY_IDS = new Set([
   'standalone-mobile',
   'sr-antileak',
 ]);
-
-function statusSymbol(status: RiskCheckStatus): string {
-  if (status === 'ok') return '✓';
-  if (status === 'warn') return '!';
-  if (status === 'fail') return '×';
-  return '·';
-}
-
-function stripHeadingIndexPrefix(title: string): string {
-  return title.replace(/^(?:[①②③④⑤⑥]|\d+[.)、])\s*/, '');
-}
 
 function stripTelemetryPrefix(text: string): string {
   const stripped = text.replace(/^[^:：]+[:：]\s*/, '').trim();
@@ -98,13 +81,6 @@ function tryBridgeCredentials(): ReturnType<typeof generateBridgeCredentials> | 
 export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) => void}) {
   const {t, locale} = useI18n();
   const {privacyMask} = usePreferences();
-  const ipInputId = useId();
-  const portInputId = useId();
-  const srHostId = useId();
-  const srPortId = useId();
-  const srUserId = useId();
-  const srPassId = useId();
-  const checklistIdPrefix = useId();
 
   const [local, setLocal] = useState<LocalRiskSnapshot | null>(null);
   const [inspecting, setInspecting] = useState(true);
@@ -162,7 +138,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     setProbe(null);
     setProbeError('');
     try {
-      const snap = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
+      const snap = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
       if (!current()) return;
       setLocal(snap);
       if (!touched.current.lanIpTouched) {
@@ -249,9 +225,9 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     setProbe(null);
     setInspectError('');
     try {
-      const freshProbe = await invoke<ConsistencyProbeReport>('risk_probe_consistency');
+      const freshProbe = await invokeCommand<'risk_probe_consistency', ConsistencyProbeReport>('risk_probe_consistency');
       if (!current()) return;
-      const freshLocal = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
+      const freshLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
       if (!current()) return;
       setLocal(freshLocal);
       if (!isCurrentRiskProbe(freshLocal, freshProbe)) {
@@ -264,7 +240,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
       if (current()) setProbeError(msg);
       if (msg === 'risk_context_changed' && current()) {
         try {
-          const updatedLocal = await invoke<LocalRiskSnapshot>('risk_inspect_local_env');
+          const updatedLocal = await invokeCommand<'risk_inspect_local_env', LocalRiskSnapshot>('risk_inspect_local_env');
           if (current()) setLocal(updatedLocal);
         } catch {
           /* Keep previous snapshot alongside context-changed notice */
@@ -288,7 +264,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
     setCopyingId(id);
     try {
       try {
-        await invoke('copy_result', {text: value});
+        await invokeCommand('copy_result', {text: value});
       } catch {
         if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
         await navigator.clipboard.writeText(value);
@@ -511,8 +487,8 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                 {statusSymbol(bannerStatus)}
               </span>
               <div className="risk-banner-copy">
-                <strong>{t(auditTitleKey)}</strong>
-                <span>{t(auditDescKey)}</span>
+                <strong>{tNativeError(auditTitleKey)}</strong>
+                <span>{tNativeError(auditDescKey)}</span>
               </div>
             </div>
 
@@ -764,7 +740,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
 
           {(inspectError || probeError) && (
             <div role="alert" className="system-feedback error risk-inline-alert">
-              <p>{t(probeError || inspectError)}</p>
+              <p>{tNativeError(probeError || inspectError)}</p>
             </div>
           )}
 
@@ -848,7 +824,7 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
                 {(cliSec?.prompt_self_incrimination_flags ?? [])
                   .map(flag => {
                     const scopeKey = `risk.cliSecurity.promptSelfIncriminationScope.${flag}`;
-                    const translated = t(scopeKey);
+                    const translated = tNativeError(scopeKey);
                     return translated !== scopeKey ? translated : flag;
                   })
                   .join(' · ')}{' '}
@@ -866,209 +842,29 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
           </div>
         </div>
 
-        <section className="settings-card risk-matrix-card">
-          <div className="risk-matrix-head" data-audit-group="static">
-            <strong className="risk-subhead-title">{stripHeadingIndexPrefix(t('risk.group.staticTitle'))}</strong>
-            <span className={`settings-meta-pill${staticPassed === staticChecks.length ? ' ok' : ''}`}>
-              {t('risk.group.staticProgress', {passed: staticPassed, total: staticChecks.length})}
-            </span>
-          </div>
-          <div className="risk-checks-grid risk-grid-3">
-            {staticChecks.map(item => (
-              <article key={item.id} className="risk-check-item" data-status={item.status}>
-                <span className="risk-status-dot" data-status={item.status} aria-hidden="true">
-                  {statusSymbol(item.status)}
-                </span>
-                <div className="risk-check-body">
-                  <strong>{t(item.titleKey)}</strong>
-                  <p>{t(item.summaryKey, item.summaryParams)}</p>
-                  {item.detailKeys?.map(key => <p key={key}>{t(key, item.summaryParams)}</p>)}
-                </div>
-              </article>
-            ))}
-          </div>
-
-          <div className="risk-matrix-head" data-audit-group="probe">
-            <strong className="risk-subhead-title">{stripHeadingIndexPrefix(t('risk.group.probeTitle'))}</strong>
-            <span className={`settings-meta-pill${probe && probePassed === probeChecks.length ? ' ok' : ''}`}>
-              {probe ? t('risk.group.probeProgress', {passed: probePassed, total: probeChecks.length}) : t('risk.group.probeWaiting')}
-            </span>
-          </div>
-          <div className="risk-checks-grid risk-grid-3">
-            {probeChecks.map(item => (
-              <article key={item.id} className="risk-check-item" data-status={item.status}>
-                <span className="risk-status-dot" data-status={item.status} aria-hidden="true">
-                  {statusSymbol(item.status)}
-                </span>
-                <div className="risk-check-body">
-                  <strong>{t(item.titleKey)}</strong>
-                  <p>{t(item.summaryKey, item.summaryParams)}</p>
-                  {item.detailKeys?.map(key => <p key={key}>{t(key, item.summaryParams)}</p>)}
-                </div>
-              </article>
-            ))}
-          </div>
-
-          {probe && (probe.dns_resolver?.checked || !!probe.slot_audits?.length || !!probe.exit_clusters?.length || !!probe.slot_audit_omitted) && (
-            <div className="risk-panoramic-audit" data-risk-panoramic-audit>
-              <strong className="risk-panoramic-title">{t('risk.panoramic.title')}</strong>
-              {probe.dns_resolver?.checked && (
-                <p
-                  className="risk-panoramic-dns"
-                  data-risk-dns-resolver={
-                    probe.dns_resolver.leaked_restricted_region
-                      ? 'fail'
-                      : probe.dns_resolver.error
-                        ? 'warn'
-                        : 'ok'
-                  }
-                >
-                  {t('risk.panoramic.dnsResolverLabel')}{' '}
-                  {probe.dns_resolver.leaked_restricted_region
-                    ? t('risk.panoramic.dnsResolverLeaked', {country: probe.dns_resolver.resolver_country || '?'})
-                    : probe.dns_resolver.error
-                      ? t('risk.panoramic.dnsResolverFallback', {country: probe.dns_resolver.resolver_country || '?'})
-                      : t('risk.panoramic.dnsResolverOk', {country: probe.dns_resolver.resolver_country || '?'})}
-                  {probe.dns_resolver.resolver_geo ? ` (${probe.dns_resolver.resolver_geo})` : ''}
-                  {probe.dns_resolver.resolver_ip ? ` · ${maskIpAddress(probe.dns_resolver.resolver_ip, privacyMask)}` : ''}
-                </p>
-              )}
-              {!!probe.exit_clusters?.length && (
-                <section className="risk-exit-clusters" aria-label={t('risk.panoramic.exitClustersTitle')} data-risk-exit-clusters>
-                  <strong>{t('risk.panoramic.exitClustersTitle')}</strong>
-                  <ul>
-                    {probe.exit_clusters.map(cluster => (
-                      <li key={cluster.kind + ':' + cluster.value}>
-                        <strong>
-                          {t(cluster.kind === 'same_ip' ? 'risk.panoramic.sameExitIp' : 'risk.panoramic.sameExitSubnet', {
-                            value: maskIpAddress(cluster.value, privacyMask) + (privacyMask && cluster.kind === 'same_subnet24' ? '/24' : ''),
-                          })}
-                        </strong>
-                        <span>{[cluster.asns.join(', '), cluster.slot_labels.join(' · ')].filter(Boolean).join(' · ')}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-              {!!probe.slot_audit_omitted && (
-                <p className="risk-inline-warn">{t('risk.panoramic.slotAuditsOmitted', {count: probe.slot_audit_omitted})}</p>
-              )}
-              {probe.slot_audits && probe.slot_audits.length > 0 && (
-                <div className="risk-panoramic-slots" data-risk-slot-audits>
-                  <small>{t('risk.panoramic.slotAuditsTitle', {count: probe.slot_audits.length})}</small>
-                  <ul>
-                    {probe.slot_audits.map(slot => (
-                      <li key={`${slot.slot_label}:${slot.proxy_port ?? 'direct'}`} data-slot-audit-status={!slot.ok ? 'fail' : !slot.purity_risk ? 'ok' : slot.purity_risk === 'unverified' ? 'warn' : 'fail'}>
-                        <code>{slot.slot_labels?.length ? slot.slot_labels.join(" / ") : slot.slot_label}</code>
-                        {slot.proxy_port ? ` :${slot.proxy_port}` : ''} ·{' '}
-                        {slot.ok ? (
-                          <>
-                            {slot.country || '?'}{slot.city ? `/${slot.city}` : ''} · {maskIpAddress(slot.ip, privacyMask)} ·{' '}
-                            {slot.asn || slot.isp || '—'}{slot.rir ? ` (${slot.rir})` : ''} ·{' '}
-                            {!slot.purity_risk
-                              ? t('risk.panoramic.slotStatusOk')
-                              : slot.purity_risk === 'unverified'
-                                ? t('risk.panoramic.slotStatusUnverified')
-                                : t('risk.panoramic.slotStatusRisk', {reason: slot.purity_risk})}
-                          </>
-                        ) : (
-                          `${t('risk.panoramic.slotStatusFailed')} (${slot.error || 'error'})`
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="risk-remediation-bar">
-            <p>{t('risk.audit.remediationHint')}</p>
-            <div className="risk-action-group">
-              {local && !local.browser.remote_dns_locked && onNavigate && (
-                <Button variant="secondary" size="small" onClick={() => onNavigate('browser')}>
-                  {t('risk.action.openBrowserSettings')}
-                </Button>
-              )}
-              {local?.mihomo.tun_enabled === true && local?.mihomo.tun_strict_route === false && (
-                <Button
-                  variant="secondary"
-                  size="small"
-                  data-open-strict-route-guide
-                  onClick={() => setStrictRouteGuideOpen(true)}
-                >
-                  {t('risk.action.openStrictRouteGuide')}
-                </Button>
-              )}
-              <Button
-                variant="secondary"
-                size="small"
-                onClick={() => setShowDesktopYamlPreview(prev => !prev)}
-              >
-                {showDesktopYamlPreview ? t('risk.action.hideDesktopYaml') : t('risk.action.showDesktopYaml')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="small"
-                onClick={() => setShowCliSettingsPreview(prev => !prev)}
-              >
-                {showCliSettingsPreview ? t('risk.action.hideCliSettingsJson') : t('risk.action.showCliSettingsJson')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="small"
-                disabled={copyingId !== ''}
-                leftIcon={copiedId === 'desktop-fix' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                onClick={() => void copyText('desktop-fix', desktopFixPrompt)}
-              >
-                {t('risk.action.copyDesktopFix')}
-              </Button>
-            </div>
-          </div>
-
-          {showMatrixFeedback && (
-            <p className={`risk-copy-feedback${copyError ? ' error' : ''}`} role={copyError ? 'alert' : 'status'}>
-              {copyError ? t('network.copyFailed') : t('risk.feedback.copied')}
-            </p>
-          )}
-
-          {showDesktopYamlPreview && (
-            <div className="risk-conf-preview-wrap">
-              <div className="risk-conf-preview-head">
-                <strong>{desktopYaml.filename}</strong>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  disabled={copyingId !== ''}
-                  leftIcon={copiedId === 'desktop-yaml' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                  onClick={() => void copyText('desktop-yaml', desktopYaml.configText)}
-                >
-                  {t('risk.action.copyDesktopYaml')}
-                </Button>
-              </div>
-              <pre className="risk-conf-preview">{desktopYaml.configText}</pre>
-            </div>
-          )}
-
-          {showCliSettingsPreview && (
-            <div className="risk-conf-preview-wrap">
-              <div className="risk-conf-preview-head">
-                <strong>{cliSettingsJson.filename}</strong>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  disabled={copyingId !== ''}
-                  leftIcon={copiedId === 'cli-settings-json' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                  onClick={() => void copyText('cli-settings-json', cliSettingsJson.configText)}
-                >
-                  {t('risk.action.copyCliSettingsJson')}
-                </Button>
-              </div>
-              <p className="risk-remediation-hint">{t('risk.audit.cliSettingsMergeHint')}</p>
-              <pre className="risk-conf-preview">{cliSettingsJson.configText}</pre>
-            </div>
-          )}
-        </section>
+        <RiskAuditMatrix
+          local={local}
+          probe={probe}
+          staticChecks={staticChecks}
+          probeChecks={probeChecks}
+          staticPassed={staticPassed}
+          probePassed={probePassed}
+          privacyMask={privacyMask}
+          onNavigate={onNavigate}
+          onOpenStrictRouteGuide={() => setStrictRouteGuideOpen(true)}
+          desktopYaml={desktopYaml}
+          cliSettingsJson={cliSettingsJson}
+          desktopFixPrompt={desktopFixPrompt}
+          showDesktopYamlPreview={showDesktopYamlPreview}
+          showCliSettingsPreview={showCliSettingsPreview}
+          onToggleDesktopYamlPreview={() => setShowDesktopYamlPreview(prev => !prev)}
+          onToggleCliSettingsPreview={() => setShowCliSettingsPreview(prev => !prev)}
+          copiedId={copiedId}
+          copyingId={copyingId}
+          showMatrixFeedback={showMatrixFeedback}
+          copyError={copyError}
+          onCopyText={copyText}
+        />
 
         {/* Module 3: Mobile KYC Residential Bridge */}
         <div className="settings-group-heading risk-group-heading">
@@ -1083,440 +879,61 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
           </div>
         </div>
 
-        <section className="settings-card risk-mobile-card">
-          <div className="risk-mobile-head">
-            <p className="risk-mobile-intro">{t('risk.mobile.whenWhyDesc')}</p>
-            <div className="risk-toolbar-row">
-              <div className="risk-pill-tabs" role="tablist" aria-label={t('risk.mobile.modeLabel')}>
-                <button
-                  type="button"
-                  role="tab"
-                  className="risk-pill-tab"
-                  aria-selected={bridgeMode === 'lan'}
-                  onClick={() => {
-                    setModeTouched(true);
-                    setBridgeMode('lan');
-                  }}
-                >
-                  {t('risk.mobile.modeLan')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="risk-pill-tab"
-                  aria-selected={bridgeMode === 'standalone'}
-                  onClick={() => {
-                    setModeTouched(true);
-                    setBridgeMode('standalone');
-                  }}
-                >
-                  {t('risk.mobile.modeStandalone')}
-                </button>
-              </div>
-
-              <div className="risk-pill-tabs" role="tablist" aria-label={t('risk.mobile.clientLabel')}>
-                {MOBILE_CLIENTS.map(item => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="tab"
-                    className="risk-pill-tab"
-                    aria-selected={client === item.id}
-                    onClick={() => setClient(item.id)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {publicOrNoLan && (
-            <div className="risk-callout risk-callout-flush" role="note">
-              <strong>{t('risk.mobile.publicWanBadge')}</strong>
-              <span>{t('risk.mobile.publicWanNotice')}</span>
-            </div>
-          )}
-
-          {bridgeMode === 'lan' ? (
-            <div className="risk-bridge-grid">
-              <div className="risk-bridge-form">
-                <div className="risk-field-row">
-                  <div className="risk-field">
-                    <label htmlFor={ipInputId}>{t('risk.mobile.lanIpLabel')}</label>
-                    <Input
-                      id={ipInputId}
-                      value={lanIp}
-                      placeholder="192.168.1.10"
-                      autoComplete="off"
-                      onChange={event => {
-                        setLanIpTouched(true);
-                        setLanIp(event.target.value);
-                      }}
-                    />
-                    {local && local.system.lan_ipv4_candidates.length > 0 && (
-                      <div className="risk-ip-candidates">
-                        {local.system.lan_ipv4_candidates.map(candidate => (
-                          <button
-                            key={candidate}
-                            type="button"
-                            className="risk-ip-chip"
-                            data-active={lanIp.trim() === candidate}
-                            onClick={() => {
-                              setLanIpTouched(true);
-                              setLanIp(candidate);
-                            }}
-                          >
-                            {maskIpAddress(candidate, privacyMask)}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {!validLanIp && (
-                      <span className="risk-field-error">{t('risk.mobile.invalidRfc1918')}</span>
-                    )}
-                  </div>
-
-                  <div className="risk-field">
-                    <label htmlFor={portInputId}>{t('risk.mobile.portLabel')}</label>
-                    <Input
-                      id={portInputId}
-                      value={portInput}
-                      placeholder="7899"
-                      autoComplete="off"
-                      onChange={event => {
-                        setPortTouched(true);
-                        setPortInput(event.target.value);
-                      }}
-                    />
-                    {!validPort && (
-                      <span className="risk-field-error">{t('risk.mobile.invalidPort')}</span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="risk-cred-box">
-                  <div className="risk-cred-tokens">
-                    <span>{t('risk.mobile.ephemeralCreds')}</span>
-                    <code>{creds?.username || '—'}</code>
-                    <code>{creds ? (privacyMask ? '••••••••••••' : creds.password) : '—'}</code>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    onClick={() => setCreds(tryBridgeCredentials())}
-                  >
-                    {t('risk.action.rotateCreds')}
-                  </Button>
-                </div>
-
-                {!creds && <p className="risk-field-error" role="alert">{t('risk_secure_random_unavailable')}</p>}
-
-                <div className="risk-step-actions">
-                  <div className="risk-step-line">
-                    <span className="risk-step-label">
-                      <span>{t('risk.mobile.lanStep1')}</span>
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      disabled={copyingId !== '' || !validPort || !creds}
-                      leftIcon={copiedId === 'open-bridge' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                      onClick={() => void copyText('open-bridge', openLanBridgePrompt)}
-                    >
-                      {t('risk.action.copyOpenBridgePrompt')}
-                    </Button>
-                  </div>
-
-                  <div className="risk-step-line">
-                    <span className="risk-step-label">
-                      <span>{t('risk.mobile.lanStep2')}</span>
-                    </span>
-                    <div className="risk-action-group">
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        disabled={!bridgeArtifact || copyingId !== ''}
-                        leftIcon={copiedId === 'socks-uri' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                        onClick={() => bridgeArtifact && void copyText('socks-uri', bridgeArtifact.qrUri)}
-                      >
-                        {t('risk.action.copySocksUri')}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        disabled={!bridgeArtifact || copyingId !== ''}
-                        leftIcon={copiedId === 'mobile-cfg' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                        onClick={() => bridgeArtifact && void copyText('mobile-cfg', bridgeArtifact.configText)}
-                      >
-                        {t('risk.action.copyMobileConfig')}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        disabled={!bridgeArtifact}
-                        onClick={() =>
-                          bridgeArtifact &&
-                          downloadTextFile(bridgeArtifact.filename, bridgeArtifact.configText)
-                        }
-                      >
-                        {t('risk.action.downloadMobileConfig')}
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="risk-step-line">
-                    <span className="risk-step-label">
-                      <span>{t('risk.mobile.lanStep3')}</span>
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      disabled={copyingId !== ''}
-                      leftIcon={copiedId === 'close-bridge' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                      onClick={() => void copyText('close-bridge', closeLanBridgePrompt)}
-                    >
-                      {t('risk.action.copyCloseBridgePrompt')}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              <aside className="risk-qr-panel" aria-label={t('risk.mobile.qrPanelLabel')}>
-                {qrSvg ? (
-                  <div className="risk-qr-frame">
-                    <svg
-                      viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-                      shapeRendering="crispEdges"
-                      role="img"
-                      aria-label={t('risk.mobile.qrAlt')}
-                    >
-                      <rect width={qrSvg.viewBoxSize} height={qrSvg.viewBoxSize} fill="#ffffff" />
-                      <path d={qrSvg.path} fill="#141413" />
-                    </svg>
-                  </div>
-                ) : (
-                  <div className="risk-qr-empty">{t('risk.mobile.qrNeedValidLan')}</div>
-                )}
-                <div className="settings-meta-pills risk-qr-pills">
-                  <span className="settings-meta-pill">{t('risk.security.pillMemoryToken')}</span>
-                  <span className="settings-meta-pill">{t('risk.security.pillOfflineQr')}</span>
-                </div>
-                <p className="risk-qr-caption">
-                  {t(
-                    client === 'shadowrocket'
-                      ? 'risk.mobile.qrHintShadowrocket'
-                      : 'risk.mobile.qrHintTunProfile',
-                  )}
-                </p>
-              </aside>
-            </div>
-          ) : client === 'shadowrocket' ? (
-            <div className="risk-standalone-box">
-              <p className="risk-standalone-intro">{t('risk.mobile.srChainIntro')}</p>
-              <div className="risk-standalone-grid">
-                <div className="risk-standalone-steps">
-                  <ol className="risk-sr-guide-list">
-                    {(['srStep1', 'srStep2', 'srStep3', 'srStep4'] as const).map(key => (
-                      <li key={key} className="risk-sr-guide-step">
-                        <div className="risk-sr-guide-copy">
-                          <strong>{t(`risk.mobile.${key}Title`)}</strong>
-                          <span>{t(`risk.mobile.${key}Desc`)}</span>
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                  <div className="risk-callout risk-callout-inline risk-standalone-note" role="note">
-                    <strong>{t('risk.mobile.srSwitchModeBadge')}</strong>
-                    <span>{t('risk.mobile.srSwitchModeNote')}</span>
-                  </div>
-                </div>
-
-                <aside className="risk-ephemeral-qr-card" aria-label={t('risk.mobile.srQrTitle')}>
-                  <div className="risk-ephemeral-qr-head">
-                    <strong>{t('risk.mobile.srQrTitle')}</strong>
-                    {(srHost || srPort || srUser || srPass) && (
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        onClick={() => {
-                          setSrHost('');
-                          setSrPort('');
-                          setSrUser('');
-                          setSrPass('');
-                        }}
-                      >
-                        {t('risk.action.clearMemoryInput')}
-                      </Button>
-                    )}
-                  </div>
-                  <div className="risk-mini-fields">
-                    <div className="risk-field">
-                      <label htmlFor={srHostId}>{t('risk.mobile.srHostLabel')}</label>
-                      <Input
-                        id={srHostId}
-                        value={srHost}
-                        placeholder="us.example.net"
-                        autoComplete="off"
-                        onChange={e => {
-                          const raw = e.target.value.trim();
-                          const urlMatch = raw.match(/^(?:socks5h?:\/\/)?([^:@\s]+):([^@\s]+)@([^:\s/]+):(\d{1,5})$/i);
-                          if (urlMatch) {
-                            setSrUser(urlMatch[1]);
-                            setSrPass(urlMatch[2]);
-                            setSrHost(urlMatch[3]);
-                            setSrPort(urlMatch[4]);
-                            return;
-                          }
-                          const quadMatch = raw.match(/^([^:\s]+):(\d{1,5}):([^:\s]+):(\S+)$/);
-                          if (quadMatch) {
-                            setSrHost(quadMatch[1]);
-                            setSrPort(quadMatch[2]);
-                            setSrUser(quadMatch[3]);
-                            setSrPass(quadMatch[4]);
-                            return;
-                          }
-                          const hostPortMatch = raw.match(/^([^:\s]+):(\d{1,5})$/);
-                          if (hostPortMatch) {
-                            setSrHost(hostPortMatch[1]);
-                            setSrPort(hostPortMatch[2]);
-                            return;
-                          }
-                          setSrHost(e.target.value);
-                        }}
-                      />
-                    </div>
-                    <div className="risk-field">
-                      <label htmlFor={srPortId}>{t('risk.mobile.srPortLabel')}</label>
-                      <Input
-                        id={srPortId}
-                        value={srPort}
-                        placeholder="1080"
-                        autoComplete="off"
-                        onChange={e => setSrPort(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="risk-mini-fields">
-                    <div className="risk-field">
-                      <label htmlFor={srUserId}>{t('risk.mobile.srUserLabel')}</label>
-                      <Input
-                        id={srUserId}
-                        value={srUser}
-                        placeholder="username"
-                        autoComplete="off"
-                        onChange={e => setSrUser(e.target.value)}
-                      />
-                    </div>
-                    <div className="risk-field">
-                      <label htmlFor={srPassId}>{t('risk.mobile.srPassLabel')}</label>
-                      <Input
-                        id={srPassId}
-                        type={privacyMask ? 'password' : 'text'}
-                        value={srPass}
-                        placeholder="password"
-                        autoComplete="off"
-                        onChange={e => setSrPass(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="risk-qr-center">
-                    {srStandaloneQrSvg ? (
-                      <div className="risk-qr-frame">
-                        <svg
-                          viewBox={`0 0 ${srStandaloneQrSvg.viewBoxSize} ${srStandaloneQrSvg.viewBoxSize}`}
-                          shapeRendering="crispEdges"
-                          role="img"
-                          aria-label={t('risk.mobile.qrAlt')}
-                        >
-                          <rect
-                            width={srStandaloneQrSvg.viewBoxSize}
-                            height={srStandaloneQrSvg.viewBoxSize}
-                            fill="#ffffff"
-                          />
-                          <path d={srStandaloneQrSvg.path} fill="#141413" />
-                        </svg>
-                      </div>
-                    ) : (
-                      <div className="risk-qr-empty">{t('risk.mobile.srQrPlaceholder')}</div>
-                    )}
-                    <div className="settings-meta-pills risk-qr-pills">
-                      <span className="settings-meta-pill">{t('risk.security.pillOfflineQr')}</span>
-                    </div>
-                    <p className="risk-qr-caption">{t('risk.mobile.srQrPrivacyHint')}</p>
-                  </div>
-                </aside>
-              </div>
-
-              <div className="risk-standalone-footer">
-                <div className="risk-standalone-footer-bar">
-                  <div className="risk-action-group">
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      aria-expanded={showSrConfText}
-                      onClick={() => setShowSrConfText(prev => !prev)}
-                    >
-                      {showSrConfText ? t('risk.action.hideSrConfText') : t('risk.action.showSrConfText')}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      disabled={copyingId !== ''}
-                      leftIcon={
-                        copiedId === 'standalone-mobile' ? <CheckTickCircle size={14} aria-hidden /> : undefined
-                      }
-                      onClick={() => void copyText('standalone-mobile', standaloneMobilePrompt)}
-                    >
-                      {t('risk.action.copyStandalonePrompt')}
-                    </Button>
-                  </div>
-                </div>
-                {showSrConfText && (
-                  <div className="risk-conf-preview-wrap">
-                    <div className="risk-conf-preview-head">
-                      <span>{srAntiLeakConf.filename}</span>
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        disabled={copyingId !== ''}
-                        leftIcon={copiedId === 'sr-antileak' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                        onClick={() => void copyText('sr-antileak', srAntiLeakConf.configText)}
-                      >
-                        {t('risk.action.copySrAntiLeakConf')}
-                      </Button>
-                    </div>
-                    <pre className="risk-conf-preview" tabIndex={0}>
-                      {srAntiLeakConf.configText}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="risk-standalone-box is-compact">
-              <p>{t('risk.mobile.standaloneDesc')}</p>
-              <div className="risk-standalone-compact-bar">
-                <p>{t('risk.mobile.standaloneRuleSummary')}</p>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  disabled={copyingId !== ''}
-                  leftIcon={copiedId === 'standalone-mobile' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                  onClick={() => void copyText('standalone-mobile', standaloneMobilePrompt)}
-                >
-                  {t('risk.action.copyStandalonePrompt')}
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {showMobileFeedback && (
-            <p className={`risk-copy-feedback${copyError ? ' error' : ''}`} role={copyError ? 'alert' : 'status'}>
-              {copyError ? t('network.copyFailed') : t('risk.feedback.copied')}
-            </p>
-          )}
-        </section>
+        <MobileBridgeCard
+          local={local}
+          privacyMask={privacyMask}
+          bridgeMode={bridgeMode}
+          onSelectMode={mode => {
+            setModeTouched(true);
+            setBridgeMode(mode);
+          }}
+          client={client}
+          onSelectClient={setClient}
+          publicOrNoLan={publicOrNoLan}
+          lanIp={lanIp}
+          onChangeLanIp={value => {
+            setLanIpTouched(true);
+            setLanIp(value);
+          }}
+          validLanIp={validLanIp}
+          portInput={portInput}
+          onChangePortInput={value => {
+            setPortTouched(true);
+            setPortInput(value);
+          }}
+          validPort={validPort}
+          creds={creds}
+          onRotateCreds={() => setCreds(tryBridgeCredentials())}
+          bridgeArtifact={bridgeArtifact}
+          qrSvg={qrSvg}
+          openLanBridgePrompt={openLanBridgePrompt}
+          closeLanBridgePrompt={closeLanBridgePrompt}
+          standaloneMobilePrompt={standaloneMobilePrompt}
+          srHost={srHost}
+          srPort={srPort}
+          srUser={srUser}
+          srPass={srPass}
+          onChangeSrHost={setSrHost}
+          onChangeSrPort={setSrPort}
+          onChangeSrUser={setSrUser}
+          onChangeSrPass={setSrPass}
+          onClearSrInputs={() => {
+            setSrHost('');
+            setSrPort('');
+            setSrUser('');
+            setSrPass('');
+          }}
+          srStandaloneQrSvg={srStandaloneQrSvg}
+          showSrConfText={showSrConfText}
+          onToggleSrConfText={() => setShowSrConfText(prev => !prev)}
+          srAntiLeakConf={srAntiLeakConf}
+          copiedId={copiedId}
+          copyingId={copyingId}
+          showMobileFeedback={showMobileFeedback}
+          copyError={copyError}
+          onCopyText={copyText}
+          onDownloadTextFile={downloadTextFile}
+        />
 
         {/* Module 4: 6-Step Pre-KYC Flight Checklist */}
         <div className="settings-group-heading risk-group-heading">
@@ -1536,74 +953,18 @@ export function RiskVerificationPanel({onNavigate}: {onNavigate?: (page: Page) =
           </div>
         </div>
 
-        <section className="settings-card risk-checklist-card">
-          <div className="risk-checklist-banners">
-            <div className="risk-checklist-banner-cell">
-              <div className="risk-checklist-banner-copy">
-                <strong>{t('risk.checklist.antiEmulatorBadge')}</strong>
-                <span>{t('risk.checklist.antiEmulatorNote')}</span>
-              </div>
-            </div>
-
-            <div className="risk-checklist-banner-cell is-action" data-paypal-cookie-helper>
-              <div className="risk-checklist-banner-copy">
-                <strong>{t('risk.checklist.paypalCookieBadge')}</strong>
-                <span>{t('risk.checklist.paypalCookieNote')}</span>
-              </div>
-              <Button
-                variant="secondary"
-                size="small"
-                data-copy-paypal-clear-url
-                disabled={copyingId !== ''}
-                leftIcon={copiedId === 'paypal-cookie-url' ? <CheckTickCircle size={14} aria-hidden /> : undefined}
-                onClick={() =>
-                  void copyText(
-                    'paypal-cookie-url',
-                    'chrome://settings/content/all?searchSubpage=paypal.com',
-                  )
-                }
-              >
-                {copiedId === 'paypal-cookie-url' ? t('已复制') : t('risk.action.copyPaypalClearUrl')}
-              </Button>
-            </div>
-          </div>
-
-          {showChecklistError && (
-            <p className="risk-copy-feedback error" role="alert">
-              {t('network.copyFailed')}
-            </p>
-          )}
-
-          <ol className="risk-checklist-list">
-            {CHECKLIST_STEP_IDS.map(stepId => {
-              const checked = Boolean(checkedSteps[stepId]);
-              const checkboxId = `${checklistIdPrefix}-${stepId}`;
-              return (
-                <li key={stepId} className="risk-checklist-item" data-checked={checked}>
-                  <label htmlFor={checkboxId} className="risk-checklist-label">
-                    <Checkbox
-                      id={checkboxId}
-                      className="risk-checklist-checkbox"
-                      checked={checked}
-                      onCheckedChange={next =>
-                        setCheckedSteps(prev => ({...prev, [stepId]: next === true}))
-                      }
-                    />
-                    <span className="risk-checklist-copy">
-                      <strong>{t(`risk.checklist.${stepId}Title`)}</strong>
-                      <span>
-                        {t(`risk.checklist.${stepId}Desc`, {
-                          timezone: targetTimezone,
-                          port: safePort,
-                        })}
-                      </span>
-                    </span>
-                  </label>
-                </li>
-              );
-            })}
-          </ol>
-        </section>
+        <PreKycChecklist
+          checkedSteps={checkedSteps}
+          onToggleStep={(stepId, checked) =>
+            setCheckedSteps(prev => ({...prev, [stepId]: checked}))
+          }
+          targetTimezone={targetTimezone}
+          safePort={safePort}
+          copiedId={copiedId}
+          copyingId={copyingId}
+          showChecklistError={showChecklistError}
+          onCopyText={copyText}
+        />
       </div>
 
       <AppDialog

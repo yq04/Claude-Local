@@ -375,15 +375,32 @@ pub(crate) fn read_store_checked(vault: &Path) -> Result<ManualSubscriptionsFile
     Ok(store)
 }
 
-pub fn remove_record_entry(vault: &Path, record_id: &str) {
-    if !super::valid_id(record_id) || !vault.join(FILE_NAME).exists() {
+pub(crate) fn remove_record_and_orphan_identity_entry(
+    vault: &Path,
+    record_id: &str,
+    orphan_quota_identity: Option<&str>,
+) {
+    if !vault.join(FILE_NAME).exists() {
+        return;
+    }
+    let valid_rec = super::valid_id(record_id);
+    let valid_qi = orphan_quota_identity.filter(|qi| super::valid_fingerprint(qi));
+    if !valid_rec && valid_qi.is_none() {
         return;
     }
     let mut store = read_store(vault);
-    let removed_date = store.by_record.remove(record_id).is_some();
-    let removed_plan = store.plan_by_record.remove(record_id).is_some();
-    let removed_resets = store.resets_by_record.remove(record_id).is_some();
-    if removed_date || removed_plan || removed_resets {
+    let mut changed = false;
+    if valid_rec {
+        changed |= store.by_record.remove(record_id).is_some();
+        changed |= store.plan_by_record.remove(record_id).is_some();
+        changed |= store.resets_by_record.remove(record_id).is_some();
+    }
+    if let Some(qi) = valid_qi {
+        changed |= store.by_identity.remove(qi).is_some();
+        changed |= store.plan_by_identity.remove(qi).is_some();
+        changed |= store.resets_by_identity.remove(qi).is_some();
+    }
+    if changed {
         let _ = write_store(vault, &store);
     }
 }

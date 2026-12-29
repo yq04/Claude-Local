@@ -4,8 +4,11 @@
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 pub(crate) mod config;
 pub(crate) mod kill_switch;
+pub(crate) mod kill_switch_fsm;
 mod launch;
+mod launcher;
 pub(crate) mod lifecycle;
+mod loopback_http;
 pub(crate) mod network;
 #[cfg(target_os = "windows")]
 mod oauth_route;
@@ -284,30 +287,66 @@ pub struct Browser {
 
 impl Browser {
     fn sessions(&self) -> std::sync::MutexGuard<'_, SessionRegistry> {
+        let mut evicted = Vec::new();
+        let sessions = {
+            let publication = self.session.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.reconcile_publication(publication.is_some(), &mut evicted);
+            sessions
+        };
+        if evicted.is_empty() {
+            return sessions;
+        }
+        drop(sessions);
+        drop(evicted);
         let publication = self.session.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
-        sessions.reconcile_publication(publication.is_some());
+        let mut tail = Vec::new();
+        sessions.reconcile_publication(publication.is_some(), &mut tail);
         sessions
     }
 
+    pub(crate) fn has_token(&self, token: &str) -> bool {
+        self.sessions().by_token.contains_key(token)
+    }
+
     fn publish_session(&self, token: String, session: Session) {
-        let mut publication = self.session.lock().unwrap();
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.reconcile_publication(publication.is_some());
-        sessions.published_slot = Some(session.slot.clone());
-        sessions.insert(token.clone(), session);
-        *publication = Some(token);
+        let mut evicted = Vec::new();
+        {
+            let mut publication = self.session.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.reconcile_publication(publication.is_some(), &mut evicted);
+            sessions.published_slot = Some(session.slot.clone());
+            sessions.insert(token.clone(), session, &mut evicted);
+            *publication = Some(token);
+        }
+        drop(evicted);
     }
 
     pub(crate) fn invalidate_slot_sessions(&self, slot: &str) {
-        let mut publication = self.session.lock().unwrap();
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.reconcile_publication(publication.is_some());
-        sessions.remove_slot(slot);
-        if sessions.published_slot.as_deref() == Some(slot) {
-            *publication = None;
-            sessions.published_slot = None;
+        let mut evicted = Vec::new();
+        {
+            let mut publication = self.session.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.reconcile_publication(publication.is_some(), &mut evicted);
+            sessions.remove_slot(slot, &mut evicted);
+            if sessions.published_slot.as_deref() == Some(slot) {
+                *publication = None;
+                sessions.published_slot = None;
+            }
         }
+        drop(evicted);
+    }
+
+    pub(crate) fn clear_published_session(&self) {
+        let mut evicted = Vec::new();
+        {
+            let mut publication = self.session.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            *publication = None;
+            sessions.reconcile_publication(false, &mut evicted);
+        }
+        drop(evicted);
     }
 
     fn has_slot_session(&self, slot: &str) -> bool {
@@ -490,6 +529,14 @@ pub(crate) fn load_config_ensured_seed(
 }
 const MAX_VERIFICATION_SESSIONS: usize = 16;
 
+struct SessionShutdownHandle(loopback_http::LoopbackShutdown);
+
+impl Drop for SessionShutdownHandle {
+    fn drop(&mut self) {
+        self.0.trigger();
+    }
+}
+
 #[derive(Default)]
 struct SessionRegistry {
     by_token: std::collections::HashMap<String, Session>,
@@ -498,25 +545,53 @@ struct SessionRegistry {
 }
 
 impl SessionRegistry {
-    fn remove_slot(&mut self, slot: &str) {
-        self.by_token.retain(|_, session| session.slot != slot);
-    }
-
-    fn reconcile_publication(&mut self, published: bool) {
-        if !published {
-            if let Some(slot) = self.published_slot.take() {
-                self.remove_slot(&slot);
+    fn remove_slot(&mut self, slot: &str, evicted: &mut Vec<SessionShutdownHandle>) {
+        let tokens: Vec<String> = self
+            .by_token
+            .iter()
+            .filter(|(_, session)| session.slot == slot)
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in tokens {
+            if let Some(mut session) = self.by_token.remove(&token) {
+                if let Some(handle) = session.shutdown.take() {
+                    evicted.push(handle);
+                }
             }
         }
     }
 
-    fn insert(&mut self, token: String, mut session: Session) {
-        self.remove_slot(&session.slot);
+    fn reconcile_publication(
+        &mut self,
+        published: bool,
+        evicted: &mut Vec<SessionShutdownHandle>,
+    ) {
+        if !published {
+            if let Some(slot) = self.published_slot.take() {
+                self.remove_slot(&slot, evicted);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        token: String,
+        mut session: Session,
+        evicted: &mut Vec<SessionShutdownHandle>,
+    ) {
+        self.remove_slot(&session.slot, evicted);
         if self.by_token.len() >= MAX_VERIFICATION_SESSIONS {
-            if let Some(oldest) = self.by_token.iter().min_by_key(|(_, session)| session.order)
+            if let Some(oldest) = self
+                .by_token
+                .iter()
+                .min_by_key(|(_, session)| session.order)
                 .map(|(token, _)| token.clone())
             {
-                self.by_token.remove(&oldest);
+                if let Some(mut removed) = self.by_token.remove(&oldest) {
+                    if let Some(handle) = removed.shutdown.take() {
+                        evicted.push(handle);
+                    }
+                }
             }
         }
         self.next_order += 1;
@@ -531,6 +606,7 @@ struct Session {
     config: Config,
     received_at: Option<u64>,
     report: Option<Report>,
+    shutdown: Option<SessionShutdownHandle>,
 }
 #[derive(Clone, Serialize)]
 pub struct Context {
@@ -861,7 +937,7 @@ fn open_session(
     let context = Context {
         identity,
         ui_language: crate::ui_language::ui_language_read(app.clone()),
-        exit_services: &network::SERVICES,
+        exit_services: network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
         exit_purity_path: Some("purity"),
         region: config.region(machine),
@@ -874,14 +950,19 @@ fn open_session(
     let slot = workspaces::database(&root)?.browser_slot()?;
     crate::identities::private::directory(&root)?;
     crate::identities::private::write(&root.join("start.url"), format!("{page}\n").as_bytes())?;
-    state.publish_session(token.clone(), Session {
-        order: 0,
-        slot,
-        config: config.clone(),
-        report: None,
-        received_at: None,
-    });
-    server::start(app.clone(), listener, token, web, context);
+    let shutdown = loopback_http::LoopbackShutdown::new(port);
+    state.publish_session(
+        token.clone(),
+        Session {
+            order: 0,
+            slot,
+            config: config.clone(),
+            report: None,
+            received_at: None,
+            shutdown: Some(SessionShutdownHandle(shutdown.clone())),
+        },
+    );
+    server::start(app.clone(), listener, token, web, context, shutdown);
     Ok(page)
 }
 
@@ -898,7 +979,7 @@ fn renew_session(app: &tauri::AppHandle) {
         Ok(())
     })();
     if let Err(error) = result {
-        *app.state::<Browser>().session.lock().unwrap() = None;
+        app.state::<Browser>().clear_published_session();
         forget_start_url(app);
         eprintln!("起始页会话未更新：{error}");
     }
@@ -934,13 +1015,15 @@ fn start_companion(app: &tauri::AppHandle) -> Result<(), String> {
             let machine = config::machine()?;
             config.validate(&machine)?;
             let running = profile::running(&profile)?;
-            kill_switch::ensure_launch_route_healthy_when_triggered(
+            let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification);
+            launcher::BrowserLauncher::preflight(
                 app,
                 Some(slot),
                 &config,
                 &machine,
+                !running,
+                options,
             )?;
-            config::preflight_browser_launch_policy(&config, &machine, !running)?;
             // 先刷新参数：浏览器已由 Claude-Local Browser 入口先行启动时，下一次启动也能沿用指纹参数。
             write_launch_args(&root, &config, &machine, &profile, &version(&browser))?;
             let page = open_session(app, &config, &machine, version(&browser))?;
@@ -1156,7 +1239,7 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
     let (cli_identity, cli_expected_identity) = lifecycle::snapshot_cli(app);
     Ok(Snapshot {
         ui_language: crate::ui_language::ui_language_read(app.clone()),
-        exit_services: &network::SERVICES,
+        exit_services: network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
         region: config.region(&machine),
         config,

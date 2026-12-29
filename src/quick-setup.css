@@ -2,6 +2,8 @@
  * [OUTPUT]: Quick page 2-line wrapping telemetry cells, 2-column workbench action grid, and container-responsive breakpoints without duplicate telemetry strip rules.
  * [POS]: Quick page only; imported after style.css and scoped under .quick-page.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes. */
+
+@layer features {
 .quick-page .sr-only {
   position: absolute;
   width: 1px;
@@ -146,4 +148,5 @@
     grid-column: 2 / -1;
     justify-self: start;
   }
+}
 }

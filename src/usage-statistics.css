@@ -4,7 +4,9 @@
  * [POS]: Usage page styles; respects neutral desktop utility chrome, dark theme, compact sidebar and shared margins while preserving capture layouts.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
-.usage-page { --usage-total: var(--local-accent); --usage-secondary: color-mix(in srgb, var(--foreground) 76%, var(--panel)); --usage-input: #6086cf; --usage-output: #ad7ad4; --usage-write: #d49b4e; --usage-read: #4ba995; }
+
+@layer features {
+.usage-page { --usage-total: var(--local-accent); }
 .usage-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; flex-shrink: 0; }
 .usage-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .usage-header-actions { display: flex; align-items: center; justify-content: flex-end; flex: 1 1 auto; gap: 6px 10px; flex-wrap: wrap; font-size: 12px; color: var(--usage-secondary); min-width: 0; }
@@ -13,7 +15,6 @@
 .usage-update-dot.is-busy { background: var(--local-accent); opacity: 1; animation: usage-pulse 1.2s ease-in-out infinite; }
 @keyframes usage-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 .usage-action-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.usage-snap-button svg { color: var(--muted-foreground); opacity: .9; }
 .usage-export-trigger { gap: 4px; }
 .usage-export-menu { min-width: 196px; }
 .usage-export-status { margin: -8px 0 0 auto; color: var(--usage-secondary); font-size: 11px; }
@@ -267,4 +268,5 @@
 @media (max-width: 620px) {
   .usage-header-actions { justify-content: flex-start; }
   .usage-action-group { justify-content: flex-start; }
+}
 }

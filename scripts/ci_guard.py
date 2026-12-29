@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# [INPUT]: Git-tracked workspace files, version manifests, Rust/TS/PS/Python source trees, and root/scripts docs.
-# [OUTPUT]: Deterministic L2 static guardrails (BOM/LF, 6-file version parity, anti-ban/arch invariants, privacy path check, Prose-Rot & budget gates) with exit code 0/1.
+# [INPUT]: Git-tracked and live workspace files, version manifests, spec/*.json + generators, Rust/TS/PS/Python source trees, and root/scripts docs.
+# [OUTPUT]: Deterministic L2 static guardrails (BOM/LF, 6-file version parity, 3-generator zero-drift --check, anti-ban/arch/IPC/DB invariants, privacy path check, Prose-Rot & budget gates) with exit code 0/1.
 # [POS]: Offline CI & pre-flight static guardrail script; pure Python stdlib, read-only, zero system mutations.
 # [PROTOCOL]: Update this header and scripts/CLAUDE.md when adding or tightening rules.
 """L2 static engineering guardrails for Claude-Local (The Poteto Pyramid)."""
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -86,10 +87,36 @@ DOC_LINK_ROOT_PREFIXES = (
     "browser-runtime/",
     "docs/",
     "scripts/",
+    "skills/",
+    "spec/",
     "src-tauri/",
     "src/",
     "tests/",
     "vendor/",
+)
+
+GENERATOR_SCRIPTS: tuple[str, ...] = (
+    "scripts/gen_specs.py",
+    "scripts/gen_ipc_bindings.py",
+    "scripts/gen_i18n_types.py",
+)
+
+SOURCE_SCAN_ROOTS: tuple[str, ...] = ("src", "src-tauri/src", "scripts")
+SOURCE_SCAN_EXTS: frozenset[str] = frozenset(
+    {".rs", ".ts", ".tsx", ".js", ".mjs", ".py", ".ps1", ".sh"}
+)
+SKIP_DIR_NAMES: frozenset[str] = frozenset(
+    {".git", ".local", "node_modules", "target", "__pycache__", "dist"}
+)
+
+SILENT_CATCH_BODY_RE = re.compile(
+    r"^(?:"
+    r"(?:\(\s*(?:[A-Za-z_$][\w$]*(?:\s*:\s*[^,)]+)?)?\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*"
+    r"(?:null|undefined|void\s+0|\{\s*(?:return(?:\s+(?:null|undefined|void\s+0))?\s*;?\s*)?\})"
+    r"|"
+    r"function\s*\(\s*(?:[A-Za-z_$][\w$]*(?:\s*:\s*[^,)]+)?)?\s*\)\s*"
+    r"\{\s*(?:return(?:\s+(?:null|undefined|void\s+0))?\s*;?\s*)?\}"
+    r")$"
 )
 
 # Runtime / ignored / build output paths that are legitimately documented in prose
@@ -121,6 +148,139 @@ def run_git(args: list[str]) -> bytes:
 def git_tracked_files() -> list[str]:
     raw = run_git(["ls-files", "-z"])
     return [entry.decode("utf-8") for entry in raw.split(b"\x00") if entry]
+
+
+def collect_live_source_files(tracked: list[str]) -> list[str]:
+    """Return sorted repo-relative live files on disk (tracked existing union untracked sources)."""
+    seen: set[str] = set()
+    for rel in tracked:
+        if (ROOT / rel).is_file():
+            seen.add(rel)
+    for root_rel in SOURCE_SCAN_ROOTS:
+        base = ROOT / root_rel
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if any(part in SKIP_DIR_NAMES for part in path.parts):
+                continue
+            if path.is_file() and path.suffix.lower() in SOURCE_SCAN_EXTS:
+                seen.add(path.relative_to(ROOT).as_posix())
+    return sorted(seen)
+
+
+def collect_extra_repo_text_files() -> list[str]:
+    """Discover newly created repo guardrail/spec/skill/formal files even before git add."""
+    found: list[str] = []
+    for rel in (
+        "feature-map.json",
+        "scripts/ci_guard.py",
+        "scripts/gen_specs.py",
+        "scripts/gen_ipc_bindings.py",
+        "scripts/gen_i18n_types.py",
+        "docs/archive/HANDOFF_v0.1_v0.4.19.md",
+    ):
+        if (ROOT / rel).is_file():
+            found.append(rel)
+    spec_dir = ROOT / "spec"
+    if spec_dir.is_dir():
+        for path in sorted(spec_dir.glob("*.json")):
+            if path.is_file():
+                found.append(path.relative_to(ROOT).as_posix())
+    skills_dir = ROOT / "skills"
+    if skills_dir.is_dir():
+        for path in sorted(skills_dir.rglob("SKILL.md")):
+            if any(part in SKIP_DIR_NAMES for part in path.parts):
+                continue
+            if path.is_file():
+                found.append(path.relative_to(ROOT).as_posix())
+    formal_dir = ROOT / "docs/formal"
+    if formal_dir.is_dir():
+        for path in sorted(formal_dir.iterdir()):
+            if path.is_file() and path.suffix.lower() in (".tla", ".cfg", ".md"):
+                found.append(path.relative_to(ROOT).as_posix())
+    return found
+
+
+def find_silent_invoke_catches(cleaned: str) -> list[int]:
+    """Find line numbers of `invokeCommand(...).catch(() => null | undefined | {})` in comment-stripped TS/JS."""
+    hits: list[int] = []
+    n = len(cleaned)
+    i = 0
+
+    def skip_string(pos: int) -> int:
+        quote = cleaned[pos]
+        pos += 1
+        while pos < n:
+            ch = cleaned[pos]
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == quote:
+                return pos + 1
+            pos += 1
+        return pos
+
+    def skip_balanced(pos: int, open_ch: str, close_ch: str, ignore_arrow: bool = False) -> int:
+        depth = 0
+        while pos < n:
+            ch = cleaned[pos]
+            if ch in ('"', "'", "`"):
+                pos = skip_string(pos)
+                continue
+            if ignore_arrow and ch == "=" and pos + 1 < n and cleaned[pos + 1] == ">":
+                pos += 2
+                continue
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return pos
+            pos += 1
+        return -1
+
+    while i < n:
+        ch = cleaned[i]
+        if ch in ('"', "'", "`"):
+            i = skip_string(i)
+            continue
+        if cleaned.startswith("invokeCommand", i):
+            prev_ch = cleaned[i - 1] if i > 0 else ""
+            next_idx = i + len("invokeCommand")
+            next_ch = cleaned[next_idx] if next_idx < n else ""
+            is_word = not (prev_ch.isalnum() or prev_ch in ("_", "$")) and not (
+                next_ch.isalnum() or next_ch in ("_", "$")
+            )
+            if is_word:
+                pos = next_idx
+                while pos < n and cleaned[pos].isspace():
+                    pos += 1
+                if pos < n and cleaned[pos] == "<":
+                    gt = skip_balanced(pos, "<", ">", ignore_arrow=True)
+                    if gt != -1:
+                        pos = gt + 1
+                        while pos < n and cleaned[pos].isspace():
+                            pos += 1
+                if pos < n and cleaned[pos] == "(":
+                    call_end = skip_balanced(pos, "(", ")")
+                    if call_end != -1:
+                        after = call_end + 1
+                        while after < n and cleaned[after].isspace():
+                            after += 1
+                        m_catch = re.match(r"\.\s*catch\s*\(", cleaned[after:])
+                        if m_catch:
+                            catch_open = after + m_catch.end() - 1
+                            catch_close = skip_balanced(catch_open, "(", ")")
+                            if catch_close != -1:
+                                inner = cleaned[catch_open + 1 : catch_close].strip()
+                                if inner.endswith(","):
+                                    inner = inner[:-1].strip()
+                                if SILENT_CATCH_BODY_RE.match(inner):
+                                    hits.append(cleaned.count("\n", 0, i) + 1)
+                i = next_idx
+                continue
+        i += 1
+    return hits
 
 
 def is_binary_path(rel_path: str) -> bool:
@@ -391,16 +551,17 @@ def check_encoding_and_eol(tracked: list[str], eol_mode: str) -> list[str]:
         if meta.startswith("i/crlf "):
             errors.append(f"[eol-index] Git index contains CRLF: {path}")
 
-    # Also scan untracked non-ignored files we should know about (e.g. scripts/ci_guard.py before git add)
-    extra_candidates = ["scripts/ci_guard.py", "docs/archive/HANDOFF_v0.1_v0.4.19.md"]
+    # Also scan untracked guardrail/spec/skill files before git add without mutating `tracked`
+    candidates = list(tracked)
     tracked_set = set(tracked)
-    for rel in extra_candidates:
-        if rel not in tracked_set and (ROOT / rel).is_file():
-            tracked.append(rel)
+    for rel in collect_extra_repo_text_files():
+        if rel not in tracked_set:
+            candidates.append(rel)
+            tracked_set.add(rel)
 
     # Check disk bytes for BOM & CRLF
     disk_crlf_files: list[str] = []
-    for rel in tracked:
+    for rel in candidates:
         if is_binary_path(rel):
             continue
         full = ROOT / rel
@@ -485,14 +646,46 @@ def check_version_parity() -> list[str]:
     return errors
 
 
+def check_generators() -> list[str]:
+    """Verify zero drift across all 3 spec/IPC/i18n codegen pipelines."""
+    errors: list[str] = []
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    for rel in GENERATOR_SCRIPTS:
+        script_path = ROOT / rel
+        if not script_path.is_file():
+            errors.append(f"[gen-drift] Missing generator script: {rel}")
+            continue
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--check"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            combined = "\n".join(
+                part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
+            )
+            preview = " | ".join(line.strip() for line in combined.splitlines()[:4])
+            errors.append(
+                f"[gen-drift] `{rel} --check` failed (rc={proc.returncode}): {preview or '<no output>'}"
+            )
+    return errors
+
+
 def check_arch_invariants(tracked: list[str]) -> list[str]:
     errors: list[str] = []
+    live_sources = collect_live_source_files(tracked)
 
     # 3a. Banned cancelled / upstream features in production source
     banned_prod_re = re.compile(
         r"\bCLPACK01\b|\.bagapack\b|\bTaskHandoff\b|\btauri_plugin_updater\b|\btauri_plugin_process\b"
     )
-    for rel in tracked:
+    for rel in live_sources:
         if is_test_source_path(rel):
             continue
         if not (
@@ -519,20 +712,21 @@ def check_arch_invariants(tracked: list[str]) -> list[str]:
                     f"[arch-banned] Forbidden symbol `{m.group(0)}` in production source {rel}:{idx}"
                 )
 
-    # 3b. Zero PROCESS_VM_READ / ReadProcessMemory in windows_process.rs & src-tauri/src/browser/**
+    # 3b. Zero PROCESS_VM_READ / ReadProcessMemory in any production Rust source
     vm_read_re = re.compile(r"\b(?:PROCESS_VM_READ|ReadProcessMemory)\b")
-    for rel in tracked:
-        if is_test_source_path(rel) or not rel.endswith(".rs"):
+    for rel in live_sources:
+        if is_test_source_path(rel) or not (rel.startswith("src-tauri/src/") and rel.endswith(".rs")):
             continue
-        if rel != "src-tauri/src/windows_process.rs" and not rel.startswith("src-tauri/src/browser/"):
+        full = ROOT / rel
+        if not full.is_file():
             continue
-        raw = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        raw = full.read_text(encoding="utf-8", errors="replace")
         cleaned = strip_rust_comments_and_cfg_test(raw)
         for idx, line in enumerate(cleaned.splitlines(), start=1):
             m = vm_read_re.search(line)
             if m:
                 errors.append(
-                    f"[arch-vm-read] Forbidden `{m.group(0)}` in {rel}:{idx}"
+                    f"[arch-vm-read] Forbidden `{m.group(0)}` in production Rust {rel}:{idx}"
                 )
 
     # 3c. Zero injection of CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC or CLAUDE_LOCAL_RELAY_*
@@ -554,7 +748,7 @@ def check_arch_invariants(tracked: list[str]) -> list[str]:
         r"""os\.environ\s*\[\s*['"](?:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC|CLAUDE_LOCAL_RELAY_[A-Z0-9_]*)['"]\s*\]\s*="""
     )
 
-    for rel in tracked:
+    for rel in live_sources:
         if is_test_source_path(rel):
             continue
         if not rel.startswith(("src/", "src-tauri/src/", "scripts/")):
@@ -603,12 +797,15 @@ def check_arch_invariants(tracked: list[str]) -> list[str]:
                     f"[arch-browser] ssl.ech_enabled must never be set false in src-tauri/src/browser/config.rs:{idx}"
                 )
 
-    # Also ensure no browser/*.rs file sets ssl.ech_enabled = false
+    # Also ensure no browser/**/*.rs file sets ssl.ech_enabled = false
     ech_set_false_re = re.compile(r'ech_enabled["\']\s*\]\s*=\s*json!\s*\(\s*false\s*\)|"ech_enabled"\s*:\s*false')
-    for rel in tracked:
+    for rel in live_sources:
         if not rel.startswith("src-tauri/src/browser/") or not rel.endswith(".rs") or is_test_source_path(rel):
             continue
-        cleaned = strip_rust_comments_and_cfg_test((ROOT / rel).read_text(encoding="utf-8", errors="replace"))
+        full = ROOT / rel
+        if not full.is_file():
+            continue
+        cleaned = strip_rust_comments_and_cfg_test(full.read_text(encoding="utf-8", errors="replace"))
         for idx, line in enumerate(cleaned.splitlines(), start=1):
             if ech_set_false_re.search(line):
                 errors.append(f"[arch-browser] ssl.ech_enabled=false forbidden in {rel}:{idx}")
@@ -643,8 +840,9 @@ def check_arch_invariants(tracked: list[str]) -> list[str]:
                 )
 
     # 3e. Anchored workstation privacy path check (exclude docs/archive/)
+    privacy_targets = sorted(set(live_sources) | set(collect_extra_repo_text_files()))
     user_path_re = re.compile(r"[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._-]+)", flags=re.IGNORECASE)
-    for rel in tracked:
+    for rel in privacy_targets:
         if is_binary_path(rel) or rel.startswith("docs/archive/") or rel == "scripts/ci_guard.py":
             continue
         full = ROOT / rel
@@ -658,6 +856,51 @@ def check_arch_invariants(tracked: list[str]) -> list[str]:
                     errors.append(
                         f"[privacy] Non-placeholder Windows user path `{m.group(0)}` in {rel}:{idx}"
                     )
+
+    # 3f. Forbid bare `.transaction()` in SQLite vault modules (must use TransactionBehavior::Immediate / write_tx())
+    bare_tx_re = re.compile(r"\.\s*transaction\s*\(")
+    for rel in (
+        "src-tauri/src/identities/database.rs",
+        "src-tauri/src/identities/browser_link.rs",
+    ):
+        full = ROOT / rel
+        if not full.is_file():
+            continue
+        cleaned = strip_rust_comments_and_cfg_test(full.read_text(encoding="utf-8", errors="replace"))
+        for idx, line in enumerate(cleaned.splitlines(), start=1):
+            if bare_tx_re.search(line):
+                errors.append(
+                    f"[arch-db-tx] Bare `.transaction()` forbidden in {rel}:{idx}; use `write_tx()` / `TransactionBehavior::Immediate`"
+                )
+
+    # 3g. Frontend single-IPC-gateway boundary: only src/ipc/client.ts may import @tauri-apps/api/*
+    tauri_api_import_re = re.compile(
+        r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|(?<![\w.$])import\s+)['"]@tauri-apps/api(?:/[^'"]*)?['"]"""
+    )
+    for rel in live_sources:
+        if (
+            not rel.startswith("src/")
+            or not rel.endswith((".ts", ".tsx", ".js", ".mjs"))
+            or rel.endswith(".d.ts")
+            or is_test_source_path(rel)
+            or rel == "src/ipc/client.ts"
+        ):
+            continue
+        full = ROOT / rel
+        if not full.is_file():
+            continue
+        cleaned = strip_c_style_comments(full.read_text(encoding="utf-8", errors="replace"))
+        for m in tauri_api_import_re.finditer(cleaned):
+            line_no = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"[arch-ipc-boundary] Direct `@tauri-apps/api/*` import forbidden in {rel}:{line_no}; route through `src/ipc/client.ts`"
+            )
+
+        # 3h. Forbid direct silent `.catch(() => null | undefined | {})` on `invokeCommand(...)`
+        for line_no in find_silent_invoke_catches(cleaned):
+            errors.append(
+                f"[arch-ipc-swallow] Silent `.catch(...)` directly on `invokeCommand(...)` forbidden in {rel}:{line_no}; use explicit `safeIgnoreIpc(...)`"
+            )
 
     return errors
 
@@ -684,7 +927,7 @@ def extract_doc_repo_paths(doc_rel: str, text: str) -> list[tuple[int, str]]:
     md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     # 2. Backticked explicit repo paths starting with known root prefixes
     bt_path_re = re.compile(
-        r"`((?:\.github|assets|browser-runtime|docs|scripts|src-tauri|src|tests|vendor)/[A-Za-z0-9_.\-/]+)`"
+        r"`((?:\.github|assets|browser-runtime|docs|scripts|skills|spec|src-tauri|src|tests|vendor)/[A-Za-z0-9_.\-/]+)`"
     )
     # 3. CLAUDE.md `<directory>` map lines: `dir/a.ts / b.ts / c.tsx - ...`
     in_directory_block = False
@@ -728,10 +971,143 @@ def extract_doc_repo_paths(doc_rel: str, text: str) -> list[tuple[int, str]]:
                     current_dir = Path(cand).parent
                 elif current_dir is not None and "." in cand:
                     found.append((idx, (current_dir / cand).as_posix()))
-                elif cand.endswith(".md"):
+                elif cand.endswith((".md", ".json")):
                     found.append((idx, cand))
 
     return found
+
+
+def parse_main_rs_registered_commands() -> list[str]:
+    """Extract ordered command names registered in src-tauri/src/main.rs generate_handler![...]."""
+    main_rs = ROOT / "src-tauri/src/main.rs"
+    if not main_rs.is_file():
+        return []
+    src = main_rs.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"generate_handler!\s*\[([\s\S]*?)\]", src)
+    if not m:
+        return []
+    commands: list[str] = []
+    for raw in m.group(1).split(","):
+        cleaned = re.sub(r"//[^\n]*", "", raw).strip()
+        if cleaned:
+            commands.append(cleaned.split("::")[-1])
+    return commands
+
+
+def check_feature_map() -> list[str]:
+    """Verify feature-map.json covers 100% of main.rs #[tauri::command] entries with valid paths."""
+    errors: list[str] = []
+    fm_path = ROOT / "feature-map.json"
+    if not fm_path.is_file():
+        return ["[feature-map] Missing root feature-map.json"]
+
+    try:
+        data = json.loads(fm_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"[feature-map] Failed to parse feature-map.json: {exc}"]
+
+    features = data.get("features")
+    if not isinstance(features, list) or not features:
+        return ["[feature-map] `features` must be a non-empty list"]
+
+    registered = parse_main_rs_registered_commands()
+    if not registered:
+        return ["[feature-map] Could not locate generate_handler![...] in src-tauri/src/main.rs"]
+    registered_set = set(registered)
+
+    seen_ids: set[str] = set()
+    seen_commands: dict[str, str] = {}
+    seen_routes: set[str] = set()
+    legacy_node_ok = False
+
+    for idx, feat in enumerate(features):
+        if not isinstance(feat, dict):
+            errors.append(f"[feature-map] features[{idx}] must be an object")
+            continue
+        fid = feat.get("id")
+        if not isinstance(fid, str) or not fid.strip():
+            errors.append(f"[feature-map] features[{idx}] missing non-empty `id`")
+            continue
+        if fid in seen_ids:
+            errors.append(f"[feature-map] Duplicate feature id `{fid}`")
+        seen_ids.add(fid)
+
+        for req_key in ("uiRoute", "ownerFiles", "ipcCommands", "specRefs", "invariants", "verifyCmds"):
+            if req_key not in feat:
+                errors.append(f"[feature-map] Feature `{fid}` missing required key `{req_key}`")
+
+        route = feat.get("uiRoute")
+        if isinstance(route, str) and route:
+            seen_routes.add(route)
+        if fid == "FM-LEGACY-COMPAT" and feat.get("deprecated") is True:
+            legacy_node_ok = True
+
+        for field_name in ("ownerFiles", "specRefs"):
+            entries = feat.get(field_name)
+            if not isinstance(entries, list):
+                errors.append(f"[feature-map] Feature `{fid}`.`{field_name}` must be a list")
+                continue
+            for rel in entries:
+                if not isinstance(rel, str) or not rel.strip():
+                    errors.append(f"[feature-map] Feature `{fid}`.`{field_name}` contains invalid entry")
+                    continue
+                if not (ROOT / rel.rstrip("/")).exists():
+                    errors.append(f"[feature-map] Missing `{field_name}` path `{rel}` in feature `{fid}`")
+
+        cmds = feat.get("ipcCommands")
+        if not isinstance(cmds, list):
+            errors.append(f"[feature-map] Feature `{fid}`.`ipcCommands` must be a list")
+            continue
+        for cmd in cmds:
+            if not isinstance(cmd, str) or not cmd.strip():
+                errors.append(f"[feature-map] Feature `{fid}`.`ipcCommands` contains invalid command")
+                continue
+            if cmd in seen_commands:
+                errors.append(
+                    f"[feature-map] Duplicate command `{cmd}` mapped in both `{seen_commands[cmd]}` and `{fid}`"
+                )
+            else:
+                seen_commands[cmd] = fid
+            if cmd not in registered_set:
+                errors.append(
+                    f"[feature-map] Ghost command `{cmd}` in feature `{fid}` is not registered in src-tauri/src/main.rs"
+                )
+
+    missing_cmds = [cmd for cmd in registered if cmd not in seen_commands]
+    for cmd in missing_cmds:
+        errors.append(f"[feature-map] Unmapped main.rs command `{cmd}` missing from feature-map.json")
+
+    expected_routes = {
+        "quick",
+        "browser",
+        "system",
+        "vps",
+        "risk",
+        "cleaner",
+        "usage",
+        "logs",
+        "help",
+        "settings",
+        "monitor",
+    }
+    missing_routes = sorted(expected_routes - seen_routes)
+    if missing_routes:
+        errors.append(
+            f"[feature-map] Missing UI/HUD route domain(s): {', '.join(missing_routes)}"
+        )
+
+    if not legacy_node_ok:
+        errors.append(
+            "[feature-map] Required `FM-LEGACY-COMPAT` node with `deprecated: true` is missing"
+        )
+
+    declared_count = data.get("commandCount")
+    if isinstance(declared_count, int) and declared_count != len(registered):
+        errors.append(
+            f"[feature-map] `commandCount` ({declared_count}) does not match main.rs ({len(registered)})"
+        )
+
+    return errors
 
 
 def check_prose_rot_and_budget() -> list[str]:
@@ -798,12 +1174,17 @@ def check_prose_rot_and_budget() -> list[str]:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Claude-Local L2 static engineering guardrails (BOM/LF, version parity, arch invariants, prose rot)."
+        description="Claude-Local L2 static engineering guardrails (BOM/LF, version parity, spec/IPC/i18n zero-drift, arch invariants, prose rot)."
     )
     parser.add_argument(
         "--skip-rust-arch",
         action="store_true",
         help="Skip Section 3 static architecture & privacy source checks.",
+    )
+    parser.add_argument(
+        "--skip-gen-check",
+        action="store_true",
+        help="Skip generator zero-drift checks (gen_specs, gen_ipc_bindings, gen_i18n_types); temporary local debug only.",
     )
     parser.add_argument(
         "--eol-mode",
@@ -820,8 +1201,11 @@ def main(argv: list[str]) -> int:
         ("encoding-and-eol", check_encoding_and_eol(tracked, args.eol_mode)),
         ("version-parity", check_version_parity()),
     ]
+    if not args.skip_gen_check:
+        checks.append(("spec-codegen-drift", check_generators()))
     if not args.skip_rust_arch:
         checks.append(("arch-invariants", check_arch_invariants(tracked)))
+    checks.append(("feature-map", check_feature_map()))
     checks.append(("prose-rot-and-budget", check_prose_rot_and_budget()))
 
     for name, errs in checks:

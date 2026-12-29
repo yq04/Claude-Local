@@ -61,7 +61,7 @@ try{
     args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,'--no-first-run','--no-default-browser-check']
   });
   const workers=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker',{timeout:15000});
-  assert.ok(workers.url().endsWith('/background.v2.js'),`expected versioned background.v2.js worker, got ${workers.url()}`);
+  assert.ok(workers.url().endsWith('/background.v3.js'),`expected versioned background.v3.js worker, got ${workers.url()}`);
   const localUrl=`http://127.0.0.1:${port}/${nonce}/browser.html#quota-sync=${nonce}&quota_identity=${quotaIdentity}`;
   const claudeUrl='https://claude.ai/settings/usage';
   let outbound;
@@ -588,7 +588,7 @@ try{
   assert.equal(cfUsageHits,2,'usage-stage cf-mitigated challenge must recover on bounded recheck without burning ticket');
   assert.equal(cfUsageOutbound?.snapshot?.usage?.five_hour?.utilization,29);
 
-  console.log('Synthetic MV3 quota bridge passed: background.v2.js + protocolVersion=2 handshake/mismatch diagnostic, duplicate pairing rejected, SPA /new#settings/usage + challenge reload/recheck + jsd non-swallow + v2 fallback + bounded network retry verified, and filtered snapshot delivered once.');
+  console.log('Synthetic MV3 quota bridge passed: background.v3.js + protocolVersion=2 handshake/mismatch diagnostic, duplicate pairing rejected, SPA /new#settings/usage + challenge reload/recheck + jsd non-swallow + v2 fallback + bounded network retry verified, and filtered snapshot delivered once.');
 }finally{
   if(context)await context.close();
   await new Promise(resolveClose=>server.close(resolveClose));

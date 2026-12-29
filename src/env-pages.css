@@ -6,6 +6,8 @@
 /* ==========================================================================
    1. Shared Page Containers & 4-Column Hairline Telemetry Strip
    ========================================================================== */
+
+@layer features {
 .browser-page .browser-sections {
   display: grid;
   gap: 14px;
@@ -1218,4 +1220,5 @@
   .network-page .domain-diagnostics-list .domain-diagnostics-item + .domain-diagnostics-item {
     border-top: 1px solid var(--landing-line);
   }
+}
 }

@@ -4,6 +4,8 @@
  * [POS]: Scoped stylesheet for src/request-logs.tsx; zero horizontal overflow at 1040x820 and narrow widths in light/dark themes and zh/en locales.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
+
+@layer features {
 .logs-page,
 .logs-detail-grid {
   --logs-secondary: color-mix(in srgb, var(--foreground) 76%, var(--panel));
@@ -1007,4 +1009,5 @@
   .logs-detail-tokens-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
 }

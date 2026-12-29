@@ -4,6 +4,8 @@
  * [POS]: Pure usage presentation helpers; no identity files, credentials or network access.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
+import {SPEC_MODEL_PRICING} from './generated/specs';
+
 export type UsagePeriod = 'all' | 'today' | 'yesterday' | 'week' | 'month';
 export type UsageTotals = {
   input_tokens: number;
@@ -188,91 +190,39 @@ export function sortUsageEfforts(efforts: readonly UsageEffort[]): UsageEffort[]
   });
 }
 
+function findPricingTier(model: string | null | undefined, totalInputTokens?: number) {
+  const lower = (model ?? '').toLowerCase();
+  const isLongInput =
+    typeof totalInputTokens === 'number' &&
+    totalInputTokens > SPEC_MODEL_PRICING.haiku_5_5_long_context_threshold_tokens;
+  for (const tier of SPEC_MODEL_PRICING.tiers) {
+    if ('min_total_input_tokens_exclusive' in tier && !isLongInput) continue;
+    if ('max_total_input_tokens' in tier && isLongInput) continue;
+    if (tier.match_substrings.length === 0) return tier;
+    if (tier.match_substrings.some(sub => lower.includes(sub))) return tier;
+  }
+  return SPEC_MODEL_PRICING.tiers[SPEC_MODEL_PRICING.tiers.length - 1];
+}
+
 /**
- * Resolves official Anthropic API per-1M-token USD pricing aligned with the Claude Code qHr catalog.
+ * Resolves official Anthropic API per-1M-token USD pricing from the single-source spec/models.json catalog.
  */
 export function resolveModelPricing(model?: string | null): ModelApiPricing {
-  const lower = (model ?? '').toLowerCase();
-  if (lower.includes('haiku')) {
-    if (lower.includes('haiku-5-5') || lower.includes('haiku-5.5')) {
-      return {inputPerM: 0.10, outputPerM: 0.50, cacheWritePerM: 0.125, cacheReadPerM: 0.01};
-    }
-    if (lower.includes('3-5-haiku') || lower.includes('3.5-haiku')) {
-      return {inputPerM: 0.80, outputPerM: 4.00, cacheWritePerM: 1.00, cacheReadPerM: 0.08};
-    }
-    return {inputPerM: 1.00, outputPerM: 5.00, cacheWritePerM: 1.25, cacheReadPerM: 0.10};
-  }
-  if (lower.includes('opus')) {
-    if (
-      lower.includes('opus-5-6') || lower.includes('opus-5.6') ||
-      lower.includes('opus-5-5') || lower.includes('opus-5.5')
-    ) {
-      return {inputPerM: 4.00, outputPerM: 20.00, cacheWritePerM: 5.00, cacheReadPerM: 0.20};
-    }
-    if (
-      lower.includes('opus-4-5') || lower.includes('opus-4.5') ||
-      lower.includes('opus-4-6') || lower.includes('opus-4.6') ||
-      lower.includes('opus-4-7') || lower.includes('opus-4.7') ||
-      lower.includes('opus-4-8') || lower.includes('opus-4.8') ||
-      lower.includes('opus-5')
-    ) {
-      return {inputPerM: 5.00, outputPerM: 25.00, cacheWritePerM: 6.25, cacheReadPerM: 0.50};
-    }
-    return {inputPerM: 15.00, outputPerM: 75.00, cacheWritePerM: 18.75, cacheReadPerM: 1.50};
-  }
-  if (lower.includes('fable') || lower.includes('mythos')) {
-    if (lower.includes('mythos-preview')) {
-      return {inputPerM: 25.00, outputPerM: 125.00, cacheWritePerM: 31.25, cacheReadPerM: 2.50};
-    }
-    if (
-      lower.includes('fable-5-2') || lower.includes('fable-5.2') ||
-      lower.includes('mythos-5-2') || lower.includes('mythos-5.2')
-    ) {
-      return {inputPerM: 8.00, outputPerM: 40.00, cacheWritePerM: 10.00, cacheReadPerM: 0.20};
-    }
-    if (
-      lower.includes('fable-5-1') || lower.includes('fable-5.1') ||
-      lower.includes('mythos-5-1') || lower.includes('mythos-5.1')
-    ) {
-      return {inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50, cacheReadPerM: 0.25};
-    }
-    return {inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50, cacheReadPerM: 1.00};
-  }
-  if (
-    lower.includes('sonnet-5-6') || lower.includes('sonnet-5.6') ||
-    lower.includes('sonnet-5-5') || lower.includes('sonnet-5.5')
-  ) {
-    return {inputPerM: 2.00, outputPerM: 10.00, cacheWritePerM: 2.50, cacheReadPerM: 0.10};
-  }
-  if (lower.includes('sonnet-5')) {
-    return {inputPerM: 2.00, outputPerM: 10.00, cacheWritePerM: 2.50, cacheReadPerM: 0.20};
-  }
-  return {inputPerM: 3.00, outputPerM: 15.00, cacheWritePerM: 3.75, cacheReadPerM: 0.30};
+  const tier = findPricingTier(model, 0);
+  return {
+    inputPerM: tier.input_per_m,
+    outputPerM: tier.output_per_m,
+    cacheWritePerM: tier.cache_write_5m_per_m,
+    cacheReadPerM: tier.cache_read_per_m,
+  };
 }
 
 export function resolveSpeedCostMultiplier(model?: string | null, speed?: string | null): number {
   const m = (model ?? '').toLowerCase();
   const sp = (speed ?? '').trim().toLowerCase();
-  if (sp === 'ultrafast' && (m.includes('fable-5-2') || m.includes('fable-5.2') || m.includes('mythos-5-2') || m.includes('mythos-5.2'))) {
-    return 4;
-  }
-  if (sp === 'fast') {
-    if (
-      m.includes('fable-5-2') ||
-      m.includes('fable-5.2') ||
-      m.includes('opus-4-8') ||
-      m.includes('opus-4.8') ||
-      m.includes('opus-5')
-    ) {
-      return 2;
-    }
-    if (
-      m.includes('opus-4-6') ||
-      m.includes('opus-4.6') ||
-      m.includes('opus-4-7') ||
-      m.includes('opus-4.7')
-    ) {
-      return 6;
+  for (const entry of SPEC_MODEL_PRICING.speed_multipliers) {
+    if (entry.speed === sp && entry.match_substrings.some(sub => m.includes(sub))) {
+      return entry.multiplier;
     }
   }
   return 1;
@@ -283,7 +233,6 @@ export function estimateTotalsCostUsd(
   model?: string | null,
   options?: UsagePricingOptions,
 ): UsageCostEstimate {
-  const lower = (model ?? '').toLowerCase();
   const cw1hRaw = options?.cacheCreation1hTokens ?? totals.cache_creation_1h_tokens ?? 0;
   const cw5mRaw = options?.cacheCreation5mTokens ?? totals.cache_creation_5m_tokens ?? 0;
   const cw1h = Number.isFinite(cw1hRaw) && cw1hRaw > 0 ? cw1hRaw : 0;
@@ -295,19 +244,23 @@ export function estimateTotalsCostUsd(
         : Math.max(0, totals.cache_creation_tokens - cw1h)
       : totals.cache_creation_tokens;
   const totalIn = totals.input_tokens + totals.cache_read_tokens + cw1h + cw5m;
-  const baseRate = resolveModelPricing(model);
-  const isHaiku55Long =
-    (lower.includes('haiku-5-5') || lower.includes('haiku-5.5')) && totalIn > 100_000;
-  const rate = isHaiku55Long
-    ? {inputPerM: 0.50, outputPerM: 2.50, cacheWritePerM: 0.625, cacheReadPerM: 0.05}
-    : baseRate;
-  const cacheWrite1hPerM = rate.cacheWritePerM * 1.6;
+  const tier = findPricingTier(model, totalIn);
+  const rate: ModelApiPricing = {
+    inputPerM: tier.input_per_m,
+    outputPerM: tier.output_per_m,
+    cacheWritePerM: tier.cache_write_5m_per_m,
+    cacheReadPerM: tier.cache_read_per_m,
+  };
+  const cacheWrite1hPerM = tier.cache_write_1h_per_m;
   const speed = options?.speed ?? totals.speed;
   const inferenceGeo = options?.inferenceGeo ?? totals.inference_geo;
   const webSearchRaw = options?.webSearchRequests ?? totals.web_search_requests ?? 0;
   const webSearchCount = Number.isFinite(webSearchRaw) && webSearchRaw > 0 ? webSearchRaw : 0;
   const speedMult = resolveSpeedCostMultiplier(model, speed);
-  const geoMult = typeof inferenceGeo === 'string' && inferenceGeo.trim().toLowerCase() === 'us' ? 1.1 : 1;
+  const geoMult =
+    typeof inferenceGeo === 'string' && inferenceGeo.trim().toLowerCase() === 'us'
+      ? SPEC_MODEL_PRICING.inference_geo_us_multiplier
+      : 1;
   const mult = speedMult * geoMult;
   const inputCostUsd = ((totals.input_tokens * rate.inputPerM) / 1_000_000) * mult;
   const outputCostUsd = ((totals.output_tokens * rate.outputPerM) / 1_000_000) * mult;

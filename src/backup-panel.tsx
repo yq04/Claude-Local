@@ -7,7 +7,7 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {Button, Input, Switch} from 'cromma-ui';
 import {CheckTickCircle} from 'cromma-ui/pika';
-import {invoke} from '@tauri-apps/api/core';
+import {getAppTransport, invokeCommand} from './ipc/client';
 import {translate, type Locale} from './i18n';
 import {canRestoreInspection, inspectionPresentation, inspectBackupRequest, restoreBackupRequest, type BackupInspection as Inspection, type BackupReceipt as Receipt} from './backup-panel-workflow';
 import './backup-panel.css';
@@ -123,10 +123,10 @@ export function BackupPanel({locale}: {locale: Locale}) {
   async function refresh() {
     setError('');
     try {
-      const raw = await invoke<Location | string>('identities_backup_location');
+      const raw = await invokeCommand<'identities_backup_location', Location | string>('identities_backup_location');
       const found: Location = typeof raw === 'string' ? {app_data_dir: raw, vault_available: false} : raw;
       setLocation(found);
-      if (found.vault_available) setPreview(await invoke<Preview>('identities_backup_preview'));
+      if (found.vault_available) setPreview(await invokeCommand<'identities_backup_preview', Preview>('identities_backup_preview'));
       else setPreview(null);
     } catch (cause) { setError(translate(String(cause), {}, locale)); }
   }
@@ -136,7 +136,7 @@ export function BackupPanel({locale}: {locale: Locale}) {
     if (!exportPath.trim() || exportPass.length < 12 || exportPass !== confirmPass) return;
     setBusy(true); setError(''); setReceipt(null); setNotice('');
     try {
-      const saved = await invoke<Receipt>('identities_backup_export', {path: exportPath.trim(), passphrase: exportPass, confirmation: confirmPass, rescueMode});
+      const saved = await invokeCommand<'identities_backup_export', Receipt>('identities_backup_export', {path: exportPath.trim(), passphrase: exportPass, confirmation: confirmPass, rescueMode});
       setReceipt(saved); setNotice(text('result')); await refresh();
     } catch (cause) { setError(`${text('error')} ${translate(String(cause), {}, locale)}`); }
     finally { setExportPass(''); setConfirmPass(''); setBusy(false); }
@@ -148,7 +148,7 @@ export function BackupPanel({locale}: {locale: Locale}) {
     setBusy(true); setError(''); setInspection(null); setReceipt(null); setNotice(''); setRestoreConfirmed(false);
     setInspectionPath('');
     try {
-      const result = await inspectBackupRequest(requestedPath, inspectPass, () => revision === inspectionRevision.current, invoke);
+      const result = await inspectBackupRequest(requestedPath, inspectPass, () => revision === inspectionRevision.current, (cmd, args) => getAppTransport().invoke(cmd, args));
       if (!result) return;
       setInspection(result.inspection); setInspectionPath(result.path); setNotice(text(inspectionPresentation(result.inspection).noticeKey));
     } catch (cause) {
@@ -161,7 +161,7 @@ export function BackupPanel({locale}: {locale: Locale}) {
     if (!canRestoreInspection(inspection, inspectionPath, inputPath, restoreConfirmed, restorePass)) return;
     setBusy(true); setError(''); setReceipt(null); setNotice('');
     try {
-      const restored = await restoreBackupRequest(inspection, inspectionPath, inputPath, restoreConfirmed, restorePass, invoke);
+      const restored = await restoreBackupRequest(inspection, inspectionPath, inputPath, restoreConfirmed, restorePass, (cmd, args) => getAppTransport().invoke(cmd, args));
       if (!restored) return;
       setReceipt(restored); setNotice(text('result'));
     } catch (cause) { setError(`${text('error')} ${translate(String(cause), {}, locale)}`); }
@@ -185,7 +185,7 @@ export function BackupPanel({locale}: {locale: Locale}) {
                 variant="secondary"
                 disabled={busy}
                 onClick={() =>
-                  void invoke('identities_backup_open_location').catch(cause =>
+                  void invokeCommand('identities_backup_open_location').catch(cause =>
                     setError(translate(String(cause), {}, locale)),
                   )
                 }
@@ -198,7 +198,7 @@ export function BackupPanel({locale}: {locale: Locale}) {
                 disabled={busy}
                 leftIcon={copiedLocation ? <CheckTickCircle size={14} aria-hidden="true" /> : undefined}
                 onClick={() =>
-                  void invoke('copy_result', {text: location.app_data_dir})
+                  void invokeCommand('copy_result', {text: location.app_data_dir})
                     .then(() => {
                       setNotice(text('copied'));
                       setCopiedLocation(true);

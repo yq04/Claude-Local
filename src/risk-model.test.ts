@@ -1749,13 +1749,15 @@ test('cross-end 30-domain NO_PROXY protection list stays 1:1 identical across TS
     ? fromModule
     : process.cwd();
   const rustStoreSrc = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/identities/store.rs'), 'utf8');
+  const rustSpecsSrc = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/generated_specs.rs'), 'utf8');
   const psRelaySrc = fs.readFileSync(path.join(repoRoot, 'scripts/claude-relay.ps1'), 'utf8');
 
-  const rustMatch = rustStoreSrc.match(/pub\(crate\)\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
+  expect(rustStoreSrc).toMatch(/pub\(crate\)\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*\s*crate::generated_specs::PROTECTED_NO_PROXY_DOMAINS;/);
+  const rustMatch = rustSpecsSrc.match(/pub\s+const\s+PROTECTED_NO_PROXY_DOMAINS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
   expect(rustMatch).not.toBeNull();
   const rustDomains = [...rustMatch![1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
 
-  const psMatch = psRelaySrc.match(/\$script:RelayProtectedNoProxyDomains\s*=\s*@\(([\s\S]*?)\)/);
+  const psMatch = psRelaySrc.match(/\$script:(?:Relay)?ProtectedNoProxyDomains\s*=\s*@\(([\s\S]*?)\)/);
   expect(psMatch).not.toBeNull();
   const psDomains = [...psMatch![1].matchAll(/'([^']+)'/g)].map(m => m[1]);
 

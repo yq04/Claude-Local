@@ -35,24 +35,10 @@ pub(crate) fn credential_keys(policy: &Policy) -> Vec<String> {
     }
     keys
 }
-pub(crate) const SETTINGS_IDENTITY_KEYS: &[&str] = &[
-    "env.CLAUDE_CODE_OAUTH_TOKEN",
-    "env.ANTHROPIC_API_KEY",
-    "env.ANTHROPIC_AUTH_TOKEN",
-    "apiKeyHelper",
-];
-pub(crate) const LEGACY_SETTINGS_ARCHIVE_KEYS: &[&str] = &[
-    "env.HTTP_PROXY",
-    "env.HTTPS_PROXY",
-    "env.ALL_PROXY",
-    "env.GRPC_PROXY",
-    "env.NO_PROXY",
-    "env.http_proxy",
-    "env.https_proxy",
-    "env.all_proxy",
-    "env.grpc_proxy",
-    "env.no_proxy",
-];
+pub(crate) const SETTINGS_IDENTITY_KEYS: &[&str] =
+    crate::generated_specs::CLEANROOM_SETTINGS_IDENTITY_KEYS;
+pub(crate) const LEGACY_SETTINGS_ARCHIVE_KEYS: &[&str] =
+    crate::generated_specs::CLEANROOM_LEGACY_SETTINGS_ARCHIVE_KEYS;
 fn allowed_settings_key(key: &str) -> bool {
     SETTINGS_IDENTITY_KEYS.contains(&key) || LEGACY_SETTINGS_ARCHIVE_KEYS.contains(&key)
 }

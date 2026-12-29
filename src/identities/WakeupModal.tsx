@@ -22,7 +22,16 @@ import {
 import {evaluateQuota, formatResetClock} from '../identity-quota';
 import {maskDisplayName} from '../settings-model';
 import {formatWakeupWait, presentWakeupAccount, type WakeupAnchorVerificationResult} from '../wakeup-presentation';
+import type {I18nKeyNoParams} from '../i18n';
 import type {TranslateFn} from './IdentityCardPrimitives';
+
+const WAKEUP_CAPABILITY_KEYS: Record<'http_connect' | 'auth_required' | 'route_required' | 'transport_unsupported' | 'unknown', I18nKeyNoParams> = {
+  http_connect: 'wakeup.capability.http_connect',
+  auth_required: 'wakeup.capability.auth_required',
+  route_required: 'wakeup.capability.route_required',
+  transport_unsupported: 'wakeup.capability.transport_unsupported',
+  unknown: 'wakeup.capability.unknown',
+};
 
 export interface WakeupModalProps {
   open: boolean;
@@ -351,7 +360,7 @@ export function WakeupModal({
                           {view.scheduledAtMs && !view.waitUntilMs && <> {t('wakeup.nextPlanAt', {time: formatResetClock(Math.floor(view.scheduledAtMs / 1000), false)})}</>}
                         </p>
                         <div className="identity-wakeup-account-meta">
-                          <span>{t(`wakeup.capability.${runtime?.capability || 'unknown'}`)}</span>
+                          <span>{t(WAKEUP_CAPABILITY_KEYS[runtime?.capability as keyof typeof WAKEUP_CAPABILITY_KEYS] ?? 'wakeup.capability.unknown')}</span>
                           {runtime?.lastAttemptAtMs && <span>{t('wakeup.lastAttemptAt', {time: formatResetClock(Math.floor(runtime.lastAttemptAtMs / 1000), false)})}</span>}
                           {(runtime?.unusedStreak ?? 0) > 0 && <span>{t('wakeup.streakBadge', {count: runtime!.unusedStreak})}</span>}
                         </div>

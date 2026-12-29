@@ -8,9 +8,9 @@ use serde_json::Value;
 use std::{net::TcpListener, time::Duration};
 use tauri::{Emitter, Manager};
 
-const SYNC_WAIT: Duration = Duration::from_secs(45);
-const MAX_GRANTS: usize = 100;
-const ZERO_VALIDITY_SECS: i64 = 6 * 60 * 60;
+const SYNC_WAIT: Duration = Duration::from_secs(crate::generated_specs::MV3_SYNC_WAIT_SEC);
+const MAX_GRANTS: usize = crate::generated_specs::MV3_MAX_GRANTS;
+const ZERO_VALIDITY_SECS: i64 = crate::generated_specs::MV3_ZERO_VALIDITY_SECS;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

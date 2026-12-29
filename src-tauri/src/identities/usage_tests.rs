@@ -3428,3 +3428,72 @@ fn snapshot_cache_key_changes_when_quota_and_slot_side_files_change() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn oversized_3mib_assistant_line_streams_without_loss_or_damage() {
+    let dir = temp_dir("oversized-stream");
+    let path = dir.join("big.jsonl");
+    let giant_b64 = "A".repeat(3 * 1024 * 1024 + 1024);
+    let rec1 = format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"u-big-1\",\"timestamp\":\"2026-12-28T10:00:00.500Z\",\"sessionId\":\"sess-big\",\"requestId\":\"req_big_01\",\"isSidechain\":false,\"message\":{{\"id\":\"msg_big_01\",\"model\":\"claude-opus-5-6\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_big_1\",\"name\":\"Read\",\"input\":{{\"file_path\":\"x\"}}}}],\"usage\":{{\"input_tokens\":120,\"output_tokens\":45,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":900,\"speed\":\"fast\"}}}}}}\n",
+        giant_b64
+    );
+    let rec2 = "{\"type\":\"assistant\",\"uuid\":\"u-after\",\"parentUuid\":\"u-big-1\",\"timestamp\":\"2026-12-28T10:00:02.500Z\",\"sessionId\":\"sess-big\",\"requestId\":\"req_big_02\",\"message\":{\"id\":\"msg_big_02\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n";
+    let mut payload = Vec::with_capacity(rec1.len() + rec2.len());
+    payload.extend_from_slice(rec1.as_bytes());
+    payload.extend_from_slice(rec2.as_bytes());
+    fs::write(&path, &payload).unwrap();
+
+    let mut events = HashMap::new();
+    let mut warnings = Vec::new();
+    let (size, _mtime, complete) =
+        usage::parse_file(&path, "big-tag", &mut events, &mut warnings).expect("parse ok");
+    assert!(complete, "oversized line must not set damaged=true");
+    assert_eq!(size, payload.len() as u64);
+    assert!(
+        !warnings.iter().any(|w| w == "invalid_records"),
+        "unexpected warnings: {warnings:?}"
+    );
+    assert_eq!(events.len(), 2, "both oversized and trailing records must be parsed");
+    let big_ev = events
+        .values()
+        .find(|e| e.model == "claude-opus-5-6")
+        .expect("oversized event missing");
+    assert_eq!(big_ev.counts.input, 120);
+    assert_eq!(big_ev.counts.output, 45);
+    assert_eq!(big_ev.counts.creation, 30);
+    assert_eq!(big_ev.counts.read, 900);
+    assert_eq!(big_ev.tool_count, 1);
+    assert_eq!(big_ev.stop_reason, "tool_use");
+    assert_eq!(big_ev.speed, "fast");
+    let after_ev = events
+        .values()
+        .find(|e| e.model == "claude-sonnet-5-6")
+        .expect("trailing event missing");
+    assert_eq!(after_ev.duration_ms, Some(2000));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mark_external_gap_ignores_transient_missing_live_key() {
+    let dir = temp_dir("gap-transient");
+    let vault = dir.join("identity-vault");
+    let home = dir.join("home");
+    super::private::directory(&vault).unwrap();
+    super::private::directory(&home).unwrap();
+    let conn = usage::open_ledger(&vault.join("usage.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO boundaries(ts, account_key) VALUES(?1, ?2)",
+        rusqlite::params![1_700_000_000i64, "acct_prev_key"],
+    )
+    .unwrap();
+    // Home has no `.claude.json` so `live_account_key` returns `None` (simulates transient read failure).
+    usage::mark_external_gap(&conn, &vault, &home);
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM boundaries WHERE account_key IS NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "transient missing live key must not insert NULL boundary");
+
+    let _ = fs::remove_dir_all(dir);
+}

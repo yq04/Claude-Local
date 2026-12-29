@@ -178,8 +178,8 @@ export function setCustomWallpaper(record: CustomWallpaperRecord): CustomWallpap
   if (hasNativeWallpaperHost()) {
     wallpaperQueue = wallpaperQueue.then(async () => {
       try {
-        const {invoke} = await import('@tauri-apps/api/core');
-        await invoke('ui_wallpaper_write', {wallpaper: sanitized});
+        const {invokeCommand} = await import('./ipc/client');
+        await invokeCommand('ui_wallpaper_write', {wallpaper: sanitized});
       } catch {
         // Keep in-memory wallpaper if native write is unavailable.
       }
@@ -211,8 +211,8 @@ export function clearCustomWallpaper(): void {
   if (hasNativeWallpaperHost()) {
     wallpaperQueue = wallpaperQueue.then(async () => {
       try {
-        const {invoke} = await import('@tauri-apps/api/core');
-        await invoke('ui_wallpaper_clear');
+        const {invokeCommand} = await import('./ipc/client');
+        await invokeCommand('ui_wallpaper_clear');
       } catch {
         // Ignore native removal errors.
       }
@@ -236,8 +236,8 @@ export function initializeCustomWallpaper(): Promise<CustomWallpaperRecord | nul
   if (wallpaperInitialization) return wallpaperInitialization;
   wallpaperQueue = wallpaperQueue.then(async () => {
     try {
-      const {invoke} = await import('@tauri-apps/api/core');
-      const native = await invoke<CustomWallpaperRecord | null>('ui_wallpaper_read');
+      const {invokeCommand} = await import('./ipc/client');
+      const native = await invokeCommand<'ui_wallpaper_read', CustomWallpaperRecord | null>('ui_wallpaper_read');
       const sanitized = sanitizeWallpaperRecord(native);
       if (sanitized) {
         currentWallpaper = sanitized;
@@ -249,7 +249,7 @@ export function initializeCustomWallpaper(): Promise<CustomWallpaperRecord | nul
         syncCustomWallpaperToDom(currentWallpaper);
         listeners.forEach(listener => listener());
       } else if (currentWallpaper) {
-        await invoke('ui_wallpaper_write', {wallpaper: currentWallpaper});
+        await invokeCommand('ui_wallpaper_write', {wallpaper: currentWallpaper});
       }
     } catch {
       // Keep localStorage / in-memory wallpaper if native read is unavailable.

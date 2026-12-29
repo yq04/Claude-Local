@@ -5,6 +5,11 @@
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
 import {useSyncExternalStore} from 'react';
+import {
+  SPEC_CANONICAL_CLI_MODELS,
+  SPEC_MODEL_ALIAS_MAP,
+  SPEC_VALID_DEFAULT_CLI_EFFORTS,
+} from './generated/specs';
 import type {IdentitySubscriptionMetadata, ManualResetGrant} from './identity-model';
 import {evaluateQuota, type QuotaInput} from './identity-quota';
 
@@ -16,14 +21,11 @@ export const RELAY_MAX_SAME_EXIT_CONCURRENCIES = [1, 2, 3, 4, 5] as const;
 export type RelayMaxSameExitConcurrency = (typeof RELAY_MAX_SAME_EXIT_CONCURRENCIES)[number];
 export const RELAY_CLI_MODELS = [
   '',
-  'claude-opus-5-6',
-  'claude-fable-5-2',
-  'claude-sonnet-5-6',
-  'claude-haiku-5-5',
+  ...SPEC_CANONICAL_CLI_MODELS,
   'opusplan',
 ] as const;
 export type RelayCliModel = (typeof RELAY_CLI_MODELS)[number];
-export const RELAY_CLI_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const RELAY_CLI_EFFORTS = SPEC_VALID_DEFAULT_CLI_EFFORTS;
 export type RelayCliEffort = (typeof RELAY_CLI_EFFORTS)[number];
 export type WindowPaceStatus = 'ahead' | 'on_track' | 'behind' | 'unknown';
 
@@ -653,36 +655,10 @@ export function sanitizeRelayCliModel(raw: unknown): RelayCliModel {
   if ((RELAY_CLI_MODELS as readonly string[]).includes(norm)) {
     return norm as RelayCliModel;
   }
-  switch (norm) {
-    case 'opus':
-    case 'opus[1m]':
-    case 'best':
-    case 'claude-opus-5-5':
-    case 'opus-5-5':
-    case 'opus-5.5':
-    case 'opus-5-6':
-    case 'opus-5.6':
-      return 'claude-opus-5-6';
-    case 'fable':
-    case 'fable[1m]':
-    case 'fable-5-2':
-    case 'fable-5.2':
-      return 'claude-fable-5-2';
-    case 'sonnet':
-    case 'sonnet[1m]':
-    case 'claude-sonnet-5-5':
-    case 'sonnet-5-5':
-    case 'sonnet-5.5':
-    case 'sonnet-5-6':
-    case 'sonnet-5.6':
-      return 'claude-sonnet-5-6';
-    case 'haiku':
-    case 'haiku-5-5':
-    case 'haiku-5.5':
-      return 'claude-haiku-5-5';
-    default:
-      return '';
-  }
+  const mapped = Object.prototype.hasOwnProperty.call(SPEC_MODEL_ALIAS_MAP, norm)
+    ? SPEC_MODEL_ALIAS_MAP[norm]
+    : '';
+  return (RELAY_CLI_MODELS as readonly string[]).includes(mapped) ? (mapped as RelayCliModel) : '';
 }
 
 export function sanitizeRelayCliEffort(raw: unknown): RelayCliEffort {
@@ -1035,8 +1011,8 @@ function enqueueNativeRelayWrite(
       if (prevWrite) {
         await prevWrite.catch(() => {});
       }
-      const {invoke} = await import('@tauri-apps/api/core');
-      const res = await runner(invoke as (cmd: string, args?: Record<string, unknown>) => Promise<unknown>);
+      const {invokeCommand} = await import('./ipc/client');
+      const res = await runner(invokeCommand as (cmd: string, args?: Record<string, unknown>) => Promise<unknown>);
       if (!res || typeof res !== 'object' || writeEpoch !== relayWriteEpoch) return;
       const payload = res as OrchestratorStateView;
       syncCliDefaultProxyFromView(payload);
@@ -1112,9 +1088,9 @@ export function syncNativeSmartRelayConfigIfLive(): Promise<SmartRelayConfig | n
   if (inflightRelayWrites > 0) return Promise.resolve(getSmartRelayConfig());
   if (inflightNativeSync) return inflightNativeSync;
   const syncStartEpoch = relayWriteEpoch;
-  inflightNativeSync = import('@tauri-apps/api/core')
-    .then(async ({invoke}) => {
-      const res = await invoke<unknown>('identities_orchestrator_state');
+  inflightNativeSync = import('./ipc/client')
+    .then(async ({invokeCommand, safeIgnoreIpc}) => {
+      const res = await invokeCommand<'identities_orchestrator_state', unknown>('identities_orchestrator_state');
       if (syncStartEpoch !== relayWriteEpoch || inflightRelayWrites > 0) {
         return getSmartRelayConfig();
       }
@@ -1131,8 +1107,10 @@ export function syncNativeSmartRelayConfigIfLive(): Promise<SmartRelayConfig | n
       if (payload.config_persisted === false) {
         const localCfg = getSmartRelayConfig();
         if (JSON.stringify(localCfg) !== JSON.stringify(sanitizeSmartRelayConfig(null))) {
-          const configured = await invoke<unknown>('identities_orchestrator_configure', {config: localCfg}).catch(
-            () => null,
+          const configured = await safeIgnoreIpc(
+            invokeCommand('identities_orchestrator_configure', {config: localCfg}),
+            'smart_relay.initial_configure',
+            null,
           );
           if (configured) syncCliDefaultProxyFromView(configured);
         }

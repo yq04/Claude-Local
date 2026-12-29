@@ -962,7 +962,7 @@ fn refreshed_context_recomputes_target_from_effective_machine_country() {
             cli_proxy: None,
         },
         ui_language: "zh".into(),
-        exit_services: &network::SERVICES,
+        exit_services: network::SERVICES,
         exit_classification_service: Some(network::CLASSIFICATION_SERVICE),
         exit_purity_path: None,
         config: Config::default(),
@@ -2697,10 +2697,10 @@ fn quota_bridge_revision_hash_is_deterministic_and_triggers_drift_on_change_or_l
     let dir = sample();
     fs::write(
         dir.join("manifest.json"),
-        br#"{"manifest_version":3,"version":"2.0.0","background":{"service_worker":"background.v2.js"},"content_scripts":[{"js":["content.js"]}]}"#,
+        br#"{"manifest_version":3,"version":"3.0.0","background":{"service_worker":"background.v3.js"},"content_scripts":[{"js":["content.js"]}]}"#,
     )
     .unwrap();
-    fs::write(dir.join("background.v2.js"), b"const PROTOCOL_VERSION = 2;").unwrap();
+    fs::write(dir.join("background.v3.js"), b"const PROTOCOL_VERSION = 2;").unwrap();
     fs::write(dir.join("content.js"), b"const EXPECTED_PROTOCOL_VERSION = 2;").unwrap();
 
     let rev1 = config::compute_quota_bridge_revision_at(&dir);
@@ -2719,13 +2719,13 @@ fn quota_bridge_revision_hash_is_deterministic_and_triggers_drift_on_change_or_l
     assert_ne!(rev1, rev2);
 
     // A missing referenced worker fails safe to empty digest.
-    fs::remove_file(dir.join("background.v2.js")).unwrap();
+    fs::remove_file(dir.join("background.v3.js")).unwrap();
     assert_eq!(config::compute_quota_bridge_revision_at(&dir), "");
 
     // Path traversal inside manifest.json fails closed instead of silently skipping.
     fs::write(
         dir.join("manifest.json"),
-        br#"{"manifest_version":3,"version":"2.0.0","background":{"service_worker":"../escape.js"},"content_scripts":[{"js":["content.js"]}]}"#,
+        br#"{"manifest_version":3,"version":"3.0.0","background":{"service_worker":"../escape.js"},"content_scripts":[{"js":["content.js"]}]}"#,
     )
     .unwrap();
     assert_eq!(config::compute_quota_bridge_revision_at(&dir), "");
@@ -3201,6 +3201,7 @@ fn verification_tokens_isolate_slots_and_evict_the_oldest() {
         config: Config::default(),
         report: None,
         received_at: None,
+        shutdown: None,
     };
     for i in 0..=MAX_VERIFICATION_SESSIONS {
         browser.publish_session(format!("test-token-{i}"), make_session(format!("slot-{i}")));
@@ -3214,6 +3215,87 @@ fn verification_tokens_isolate_slots_and_evict_the_oldest() {
     *browser.session.lock().unwrap() = None;
     assert!(!browser.has_slot_session("slot-1"));
     assert!(browser.has_slot_session("slot-2"));
+}
+
+#[test]
+fn session_invalidation_and_clear_wake_blocking_loopback_listener_immediately() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let spawn_parked = || {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(false).unwrap();
+        let shutdown = loopback_http::LoopbackShutdown::new(port);
+        let shutdown_bg = shutdown.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let handle = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::Release);
+            loop {
+                if shutdown_bg.is_stopped() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if shutdown_bg.is_stopped() {
+                            drop(stream);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        (shutdown, handle)
+    };
+
+    let browser = Browser::default();
+
+    // 1. invalidate_slot_sessions wakes blocking listener outside mutexes.
+    let (shutdown_a, thread_a) = spawn_parked();
+    browser.publish_session(
+        "tok-slot-a".into(),
+        Session {
+            order: 0,
+            slot: "slot-a".into(),
+            config: Config::default(),
+            report: None,
+            received_at: None,
+            shutdown: Some(SessionShutdownHandle(shutdown_a)),
+        },
+    );
+    let t0 = Instant::now();
+    browser.invalidate_slot_sessions("slot-a");
+    thread_a.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    // 2. clear_published_session wakes blocking listener outside mutexes.
+    let (shutdown_b, thread_b) = spawn_parked();
+    browser.publish_session(
+        "tok-slot-b".into(),
+        Session {
+            order: 0,
+            slot: "slot-b".into(),
+            config: Config::default(),
+            report: None,
+            received_at: None,
+            shutdown: Some(SessionShutdownHandle(shutdown_b)),
+        },
+    );
+    let t1 = Instant::now();
+    browser.clear_published_session();
+    thread_b.join().unwrap();
+    assert!(t1.elapsed() < Duration::from_millis(500));
+    assert!(!browser.has_token("tok-slot-b"));
 }
 
 #[test]

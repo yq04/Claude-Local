@@ -5,38 +5,30 @@
  * [PROTOCOL]: Update this header and `src/identities/CLAUDE.md` when changing Smart Relay modal props or DOM structure.
  */
 import {useEffect, useRef, useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand, safeIgnoreIpc} from '../ipc/client';
 import {Button, Checkbox, Switch} from 'cromma-ui';
 import {AppDialog} from '../dialog';
 import {formatCompactEta} from '../identity-quota';
 import type {Identity, IdentityState} from '../identity-model';
 import type {QuotaBatchTarget} from '../identity-online-quota';
-import {toCliHttpProxy} from '../risk-model';
 import {maskDisplayName} from '../settings-model';
+import {RelayAccountList} from './RelayAccountList';
+import {RelayStrategyForm} from './RelayStrategyForm';
 import {
   browserProxyToSlotHttpProxy,
   buildSubagentMarkdownTemplate,
   canSyncNativeSmartRelay,
-  clearAccountCooldown,
   collectBrowserProxyLockCandidates,
-  computeResetCardExpiryUrgency,
   findSameExitClusterWarning,
   findSharedRelayExitPair,
   flushNativeSmartRelaySync,
-  formatCompactProxyEndpoint,
   formatLaunchDirChip,
-  formatTruthfulPercent,
   getLastNativeSmartRelaySyncError,
   isSlotBrowserProxyAligned,
-  normalizePlanSlug,
-  RELAY_AFFINITY_MODES,
   RELAY_CLI_EFFORTS,
   RELAY_CLI_MODELS,
   RELAY_HANDOFF_MODES,
   RELAY_MAX_SAME_EXIT_CONCURRENCIES,
-  RELAY_RATE_LIMIT_MODES,
-  RELAY_SPENT_THRESHOLDS,
-  RELAY_STRATEGIES,
   relayCliModelDisplayLabel,
   removeRelayLaunchDir,
   resetSmartRelayConfig,
@@ -185,13 +177,15 @@ export function SmartRelayModal({
     setExpandedProxyIds({});
     void syncNativeSmartRelayConfigIfLive();
     if (canSyncNativeSmartRelay()) {
-      void invoke<HandoffSummary | null>('identities_latest_handoff')
-        .then(res => {
-          if (mountedRef.current && handoffSeqRef.current === seq && res && typeof res === 'object') {
-            setLatestHandoff(res);
-          }
-        })
-        .catch(() => {});
+      void safeIgnoreIpc(
+        invokeCommand<'identities_latest_handoff', HandoffSummary | null>('identities_latest_handoff'),
+        'relay.latest_handoff',
+        null,
+      ).then(res => {
+        if (mountedRef.current && handoffSeqRef.current === seq && res && typeof res === 'object') {
+          setLatestHandoff(res);
+        }
+      });
     }
     return () => {
       handoffSeqRef.current += 1;
@@ -344,7 +338,7 @@ export function SmartRelayModal({
       if (syncErr) {
         throw new Error(syncErr);
       }
-      const nextState = await invoke<IdentityState>('identities_apply_active_slot_proxy');
+      const nextState = await invokeCommand<'identities_apply_active_slot_proxy', IdentityState>('identities_apply_active_slot_proxy');
       if (mountedRef.current && nextState && typeof nextState === 'object') {
         onCommitRelayBrowserState(nextState);
         await syncNativeSmartRelayConfigIfLive();
@@ -387,7 +381,7 @@ export function SmartRelayModal({
       if (syncErr) {
         throw new Error(syncErr);
       }
-      const nextState = await invoke<IdentityState>('identities_sync_browser_proxy', {id: accountId});
+      const nextState = await invokeCommand<'identities_sync_browser_proxy', IdentityState>('identities_sync_browser_proxy', {id: accountId});
       if (mountedRef.current && nextState && typeof nextState === 'object') {
         onCommitRelayBrowserState(nextState);
         setBrowserProxySyncFeedback(prev => ({
@@ -419,7 +413,7 @@ export function SmartRelayModal({
     setCliWrappersBusy(true);
     setCliWrappersFeedback(null);
     try {
-      await invoke<{agent_path?: string | null} | null>('identities_install_cli_wrappers');
+      await invokeCommand<'identities_install_cli_wrappers', {agent_path?: string | null} | null>('identities_install_cli_wrappers');
       if (mountedRef.current) {
         setCliWrappersFeedback({text: tRef.current('relay.deployCliAndAgentOk')});
       }
@@ -585,688 +579,56 @@ export function SmartRelayModal({
             </div>
           )}
 
-          <section className="identity-relay-section" aria-label={t('relay.accountsLabel')}>
-            <div className="identity-relay-section-head">
-              <h3>{t('relay.accountsLabel')}</h3>
-              <div className="identity-relay-preferred-controls">
-                {browserLockCandidates.length > 0 && (
-                  <button
-                    type="button"
-                    className="identity-relay-set-preferred identity-relay-lock-browser-btn"
-                    data-relay-lock-browser-proxies=""
-                    title={t('relay.lockBrowserProxiesHint', {count: browserLockCandidates.length})}
-                    onClick={lockProxiesFromBrowser}
-                  >
-                    {t('relay.lockBrowserProxiesBtn', {count: browserLockCandidates.length})}
-                  </button>
-                )}
-                <label className="identity-relay-return-preferred">
-                  <Checkbox
-                    label={t('settings.relayPreferredReturnLabel')}
-                    checked={smartRelay.returnToPreferred}
-                    onCheckedChange={v => updateSmartRelayConfig({returnToPreferred: v === true})}
-                  />
-                </label>
-                {smartRelay.returnToPreferred && (
-                  <div
-                    className="identity-wakeup-presets identity-relay-return-thresh"
-                    role="group"
-                    aria-label={t('relay.preferredReturnThresholdLabel')}
-                  >
-                    {([80, 85, 90] as const).map(pct => (
-                      <button
-                        key={pct}
-                        type="button"
-                        data-relay-return-threshold={pct}
-                        className={`wakeup-preset-chip${smartRelay.preferredReturnThresholdPct === pct ? ' active' : ''}`}
-                        onClick={() => updateSmartRelayConfig({preferredReturnThresholdPct: pct})}
-                      >
-                        ≤{pct}%
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-            {sameExitCluster && (
-              <div className="identity-unsaved-pool-hint identity-relay-cluster-hint" role="note" data-relay-exit-cluster-hint>
-                <span>
-                  {sameExitCluster.clusterCount && sameExitCluster.clusterCount > 1 && sameExitCluster.clusters
-                    ? t('relay.sameExitMultiClusterHint', {
-                        clusterCount: sameExitCluster.clusterCount,
-                        count: sameExitCluster.count,
-                        endpoint: sameExitCluster.endpoint,
-                        endpoints: sameExitCluster.clusters.map(c => `${c.endpoint} (${c.count})`).join(', '),
-                      })
-                    : t('relay.sameExitClusterHint', {count: sameExitCluster.count, endpoint: sameExitCluster.endpoint})}
-                </span>
-              </div>
-            )}
-            <div className="identity-relay-account-list">
-              {[...relayEval.candidates]
-                .sort((a, b) => a.listIndex - b.listIndex)
-                .map(acc => {
-                  const isExcluded = !acc.isIncluded;
-                  const isPreferred = smartRelay.preferredAccountId === acc.id;
-                  const isRecommendedNext = !acc.isCurrent && relayEval.recommended?.id === acc.id;
-                  const used5h = acc.known5h && !acc.no5hLimit ? acc.used5h : 0;
-                  const used7d = acc.known7d ? acc.used7d : 0;
-                  const shown5hPct = quotaDisplay === 'used' ? acc.used5h : acc.rem5h;
-                  const shown7dPct = quotaDisplay === 'used' ? acc.used7d : acc.rem7d;
-                  const bar5hWidth = acc.no5hLimit ? 100 : acc.known5h ? Math.min(100, Math.max(4, shown5hPct)) : 0;
-                  const bar7dWidth = acc.known7d ? Math.min(100, Math.max(4, shown7dPct)) : 0;
-                  const fill5hClass = acc.no5hLimit
-                    ? ' is-unlimited'
-                    : used5h >= 95
-                      ? ' is-empty'
-                      : used5h >= 80
-                        ? ' is-warn'
-                        : '';
-                  const fill7dClass = used7d >= 95 ? ' is-empty' : used7d >= 80 ? ' is-warn' : '';
-                  const quotaPrefix = t(quotaDisplay === 'used' ? 'identityCard.used' : 'identityCard.remaining');
-                  const syncKey = acc.isCurrent ? 'current' : acc.id;
-                  const isSyncingAcc = Boolean(syncingAccountIds[syncKey]);
-                  const displayLabel = maskDisplayName(acc.name, acc.email, privacyMask);
-                  const accSlotSessions = state?.slot_sessions?.[acc.id] ?? [];
-                  const accSummary = acc.isCurrent ? current : state?.summaries?.[acc.id];
-                  const accIdentity = accSummary?.quota_identity;
-                  const isUnsavedCurrent = acc.id === 'current';
-                  const cliFallbackHttp = cliDefaultProxy ? toCliHttpProxy(cliDefaultProxy) : '';
-                  const summaryHttpProxy = accSummary?.proxy ? toCliHttpProxy(accSummary.proxy) : '';
-                  const inheritedCliHttp =
-                    cliDefaultProxy !== undefined ? cliFallbackHttp : summaryHttpProxy;
-                  const proxyPlaceholder = inheritedCliHttp || 'http://127.0.0.1:7899';
-                  const savedSlotProxy = isUnsavedCurrent ? '' : (smartRelay.slotProxies[acc.id] ?? '');
-                  const effectiveCliProxy = resolveEffectiveSlotCliProxy(
-                    acc.id,
-                    accSummary?.proxy,
-                    smartRelay.slotProxies,
-                    cliDefaultProxy,
-                  );
-                  const slotBrowserProxy =
-                    acc.id && !isUnsavedCurrent ? state?.slot_browser_proxies?.[acc.id] : undefined;
-                  const browserHttpProxy = slotBrowserProxy
-                    ? browserProxyToSlotHttpProxy(slotBrowserProxy.proxy)
-                    : '';
-                  const browserEndpointShort = formatCompactProxyEndpoint(browserHttpProxy);
-                  const hasBrowserProxyMismatch = Boolean(
-                    slotBrowserProxy && !isSlotBrowserProxyAligned(slotBrowserProxy.proxy, effectiveCliProxy),
-                  );
-                  const browserSyncFeedback = browserProxySyncFeedback[acc.id];
-                  const slotProxyDraft = isUnsavedCurrent ? '' : (slotProxyDrafts[acc.id] ?? savedSlotProxy);
-                  const slotProxyError = slotProxyErrors[acc.id];
-                  const draftValidation = validateSlotHttpProxy(slotProxyDraft);
-                  const explicitValidCliProxy = !isUnsavedCurrent && draftValidation.ok ? draftValidation.normalized : '';
-                  const explicitCliEndpointShort = formatCompactProxyEndpoint(explicitValidCliProxy);
-                  const draftEffectiveCliProxy = !isUnsavedCurrent && draftValidation.ok
-                    ? resolveEffectiveSlotCliProxy(
-                        acc.id,
-                        accSummary?.proxy,
-                        draftValidation.normalized ? {[acc.id]: draftValidation.normalized} : {},
-                        cliDefaultProxy,
-                      )
-                    : effectiveCliProxy;
-                  const hasDraftBrowserProxyMismatch = Boolean(
-                    slotBrowserProxy && !isSlotBrowserProxyAligned(slotBrowserProxy.proxy, draftEffectiveCliProxy),
-                  );
-                  const liveCurrentCliDiffers = Boolean(
-                    acc.isCurrent &&
-                      !isUnsavedCurrent &&
-                      !isSlotBrowserProxyAligned(current?.proxy, effectiveCliProxy),
-                  );
-                  const liveCurrentCliDraftDiffers = Boolean(
-                    acc.isCurrent &&
-                      !isUnsavedCurrent &&
-                      !isSlotBrowserProxyAligned(current?.proxy, draftEffectiveCliProxy),
-                  );
-                  const cliRunningForApply = Boolean(state?.running || state?.cli_running);
-                  const isProxyExpanded = !isUnsavedCurrent && Boolean(expandedProxyIds[acc.id] || slotProxyError);
-                  const customEndpointShort = savedSlotProxy
-                    ? formatCompactProxyEndpoint(savedSlotProxy)
-                    : '';
-                  const inheritedPort = inheritedCliHttp.match(/:(\d+)$/)?.[1] ?? '7899';
-                  const maskedProxyText = t('identities.ban.proxyMasked');
-                  const proxyPillLabel = savedSlotProxy
-                    ? t('relay.proxyCustomPill', {endpoint: privacyMask ? maskedProxyText : customEndpointShort})
-                    : inheritedCliHttp
-                      ? privacyMask
-                        ? maskedProxyText
-                        : t('relay.proxyInheritedPill', {port: inheritedPort})
-                      : cliDefaultProxy === null
-                        ? t('relay.proxyDirectPill')
-                        : t('relay.proxyDefaultPill');
-                  const resetTier = computeResetCardExpiryUrgency(
-                    acc.earliestResetGrantEndsAt,
-                    acc.manualResetsRemaining,
-                    nowSec,
-                  );
-                  const resetGrantEta =
-                    acc.earliestResetGrantEndsAt && acc.earliestResetGrantEndsAt > nowSec
-                      ? formatCompactEta(acc.earliestResetGrantEndsAt, nowSec)
-                      : '';
-                  const isNoReturnLocked =
-                    !acc.isCurrent &&
-                    !acc.inCooldown &&
-                    smartRelay.noReturnAccountId === acc.id &&
-                    smartRelay.noReturnUntilSec > nowSec;
-                  const isAuthQuarantined =
-                    !acc.isCurrent &&
-                    acc.id !== 'current' &&
-                    (acc.reasonKey === 'relay.reason.authExpired' ||
-                      (acc.inCooldown && latestHandoff?.handoffReason === 'auth_failure_quarantined'));
-                  return (
-                    <div
-                      className={`identity-relay-account-row${isExcluded ? ' is-excluded' : ''}${acc.isCurrent ? ' is-current' : ''}`}
-                      key={acc.id}
-                    >
-                      <div className="identity-relay-account-top">
-                        <div className="identity-relay-account-left">
-                          <Checkbox
-                            label={displayLabel}
-                            checked={!isExcluded}
-                            onCheckedChange={checked => {
-                              const nextExcluded = checked
-                                ? smartRelay.excludedAccountIds.filter(id => id !== acc.id)
-                                : [...smartRelay.excludedAccountIds, acc.id];
-                              updateSmartRelayConfig({excludedAccountIds: nextExcluded});
-                            }}
-                          />
-                          {acc.plan && (
-                            <span className="identity-plan-pill" data-plan-tier={normalizePlanSlug(acc.plan)}>
-                              {acc.plan}
-                            </span>
-                          )}
-                          {acc.isCurrent && <span className="identity-relay-current-badge">{t('relay.currentBadge')}</span>}
-                          {isRecommendedNext && (
-                            <span className="identity-relay-recommended-pill">{t('relay.recommendedBadge')}</span>
-                          )}
-                          {accSlotSessions.length > 0 && (
-                            <span
-                              className="identity-relay-slot-pill"
-                              title={accSlotSessions
-                                .map(s => `${s.entrypoint}${s.workspace ? ` · ${s.workspace}` : ''} (PID ${s.pid})`)
-                                .join('\n')}
-                            >
-                              <i className="slot-live-dot" aria-hidden="true" />
-                              {accSlotSessions.length > 1
-                                ? t('relay.slotLiveCount', {count: accSlotSessions.length})
-                                : t('relay.slotLiveBadge')}
-                            </span>
-                          )}
-                        </div>
-                        <div className="identity-relay-account-right">
-                          {acc.awaitingManualReset && (
-                            <>
-                              <button
-                                type="button"
-                                className="identity-relay-quick-reset-btn"
-                                disabled={busy || batchBusy || loading || !!state?.recovery || !accIdentity}
-                                onClick={() => void openRelayAccountUsage(acc)}
-                              >
-                                {t('relay.goResetBtn')}
-                              </button>
-                              <button
-                                type="button"
-                                className="identity-relay-verify-reset-btn"
-                                data-relay-verify-reset={acc.id}
-                                disabled={busy || batchBusy || loading || !!state?.recovery || !state?.browser.enabled || !accIdentity || isSyncingAcc}
-                                onClick={() =>
-                                  void onVerifyReset(
-                                    acc.isCurrent ? undefined : acc.id,
-                                    accIdentity || undefined,
-                                    fb => {
-                                      if (mountedRef.current) setCliWrappersFeedback(fb);
-                                    },
-                                  )
-                                }
-                              >
-                                {t('relay.verifyResetBtn')}
-                              </button>
-                            </>
-                          )}
-                          {acc.inCooldown && (
-                            <button
-                              type="button"
-                              className="identity-relay-set-preferred"
-                              onClick={() => clearAccountCooldown(acc.id, true)}
-                            >
-                              {t('relay.clearCooldown')}
-                            </button>
-                          )}
-                          {isNoReturnLocked && (
-                            <button
-                              type="button"
-                              className="identity-relay-set-preferred"
-                              data-relay-clear-noreturn={acc.id}
-                              onClick={() => clearAccountCooldown(acc.id, true)}
-                            >
-                              {t('relay.clearNoReturn')}
-                            </button>
-                          )}
-                          {isAuthQuarantined && onRequestBanAccount && (
-                            <button
-                              type="button"
-                              className="identity-relay-set-preferred identity-relay-ban-btn"
-                              data-relay-ban-account={acc.id}
-                              disabled={blocked}
-                              onClick={() => {
-                                flushPendingSlotProxies();
-                                onOpenChange(false);
-                                onRequestBanAccount(acc.id, acc.name, acc.email, 'auth_failure');
-                              }}
-                            >
-                              {t('identities.ban.moveShortBtn')}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className={`identity-relay-proxy-pill${savedSlotProxy ? ' is-custom' : ''}${slotProxyError ? ' is-invalid' : ''}${hasBrowserProxyMismatch || liveCurrentCliDiffers ? ' is-mismatch' : ''}`}
-                            data-relay-proxy-toggle={acc.id}
-                            data-relay-proxy-mismatch={hasBrowserProxyMismatch || liveCurrentCliDiffers ? 'true' : undefined}
-                            disabled={isUnsavedCurrent}
-                            title={
-                              isUnsavedCurrent
-                                ? t('relay.proxyUnsavedCurrentHint')
-                                : privacyMask
-                                  ? `${t('relay.slotProxyLabel')}: ${maskedProxyText}`
-                                  : hasBrowserProxyMismatch && slotBrowserProxy
-                                    ? `${t('relay.slotProxyLabel')}: ${effectiveCliProxy || t('relay.browserSlotDirect')} · ${t('relay.browserSlotMismatchHint', {browserProxy: slotBrowserProxy.proxy || t('relay.browserSlotDirect')})}`
-                                    : `${t('relay.slotProxyLabel')}: ${savedSlotProxy || proxyPlaceholder}`
-                            }
-                            onClick={() => {
-                              if (isUnsavedCurrent) return;
-                              setExpandedProxyIds(prev => ({
-                                ...prev,
-                                [acc.id]: !isProxyExpanded,
-                              }));
-                            }}
-                          >
-                            {proxyPillLabel}
-                            {(hasBrowserProxyMismatch || liveCurrentCliDiffers) && (
-                              <span
-                                className="identity-relay-proxy-warn-dot"
-                                aria-label={t('relay.browserSlotMismatchBadge')}
-                              >
-                                !
-                              </span>
-                            )}
-                          </button>
-                          {isPreferred ? (
-                            <button
-                              type="button"
-                              className="identity-relay-preferred-pill is-clickable"
-                              title={t('relay.unsetPreferredTooltip')}
-                              aria-label={t('relay.unsetPreferredTooltip')}
-                              data-relay-unset-preferred={acc.id}
-                              onClick={() => updateSmartRelayConfig({preferredAccountId: null})}
-                            >
-                              {t('relay.preferredBadge')}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="identity-relay-set-preferred"
-                              data-relay-set-preferred={acc.id}
-                              onClick={() => updateSmartRelayConfig({preferredAccountId: acc.id})}
-                            >
-                              {t('relay.setPreferred')}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      <div className="identity-relay-account-bars">
-                        <div className="identity-relay-bars-tracks">
-                          <div className="identity-relay-mini-quota">
-                            <span>{t('relay.window5hShort')}</span>
-                            <div className="identity-relay-mini-track">
-                              <div
-                                className={`identity-relay-mini-fill${fill5hClass}`}
-                                style={{width: `${bar5hWidth}%`}}
-                              />
-                            </div>
-                            <strong>
-                              {acc.no5hLimit
-                                ? t('identityCard.unlimited')
-                                : acc.known5h
-                                  ? `${quotaPrefix} ${formatTruthfulPercent(shown5hPct)}`
-                                  : '—'}
-                            </strong>
-                          </div>
-                          <div className="identity-relay-account-bars-sep" />
-                          <div className="identity-relay-mini-quota">
-                            <span>{t('relay.window7dShort')}</span>
-                            <div className="identity-relay-mini-track">
-                              <div
-                                className={`identity-relay-mini-fill${fill7dClass}`}
-                                style={{width: `${bar7dWidth}%`}}
-                              />
-                            </div>
-                            <strong>
-                              {acc.known7d ? `${quotaPrefix} ${formatTruthfulPercent(shown7dPct)}` : '—'}
-                            </strong>
-                          </div>
-                        </div>
-                        {(acc.manualResetsRemaining > 0 ||
-                          acc.awaitingManualReset ||
-                          acc.inCooldown ||
-                          isNoReturnLocked ||
-                          (acc.known5h && !acc.no5hLimit && Math.abs(acc.pace5hDeltaPct) >= 10)) && (
-                          <div className="identity-relay-bars-badges">
-                            {acc.manualResetsRemaining > 0 && (
-                              <span
-                                className={`identity-relay-reset-pill${resetTier && resetTier !== 'normal' ? ` tier-${resetTier}` : ''}`}
-                                data-reset-tier={resetTier || undefined}
-                                title={resetGrantEta ? t('relay.resetCardExpiringTitle', {eta: resetGrantEta}) : undefined}
-                              >
-                                {t('relay.resetCardBadge', {count: acc.manualResetsRemaining})}
-                                {resetTier && resetTier !== 'normal' && resetGrantEta ? ` · ${resetGrantEta}` : ''}
-                              </span>
-                            )}
-                            {acc.awaitingManualReset && (
-                              <span className="identity-relay-awaiting-pill">{t('relay.awaitingResetBadge')}</span>
-                            )}
-                            {acc.inCooldown && (
-                              <span className="identity-relay-cooling-pill">{t('relay.coolingBadge')}</span>
-                            )}
-                            {isNoReturnLocked && (
-                              <span className="identity-relay-cooling-pill" data-relay-noreturn-badge={acc.id}>
-                                {t('relay.noReturnBadge')}
-                              </span>
-                            )}
-                            {acc.known5h && !acc.no5hLimit && Math.abs(acc.pace5hDeltaPct) >= 10 && (
-                              <span className={`identity-relay-pace-pill${acc.pace5hDeltaPct >= 10 ? ' is-ahead' : ' is-safe'}`}>
-                                {t(acc.pace5hDeltaPct >= 10 ? 'relay.paceAheadBadge' : 'relay.paceSafeBadge', {
-                                  delta: Math.abs(Math.round(acc.pace5hDeltaPct)),
-                                })}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      {isProxyExpanded && (
-                        <div className="identity-relay-account-proxy">
-                          <label htmlFor={`relay-slot-proxy-${acc.id}`}>{t('relay.slotProxyLabel')}</label>
-                          <input
-                            id={`relay-slot-proxy-${acc.id}`}
-                            type="text"
-                            className={`identity-relay-proxy-input${slotProxyError ? ' is-invalid' : ''}`}
-                            placeholder={proxyPlaceholder}
-                            value={slotProxyDraft}
-                            aria-invalid={slotProxyError ? true : undefined}
-                            onChange={e => {
-                              const val = e.target.value;
-                              slotProxyDraftsRef.current = {...slotProxyDraftsRef.current, [acc.id]: val};
-                              setSlotProxyDrafts(prev => ({...prev, [acc.id]: val}));
-                              if (acc.isCurrent) {
-                                setActiveCliApplyFeedback(null);
-                              }
-                              const res = validateSlotHttpProxy(val);
-                              if (res.ok) {
-                                setSlotProxyErrors(prev => {
-                                  if (!(acc.id in prev)) return prev;
-                                  const next = {...prev};
-                                  delete next[acc.id];
-                                  return next;
-                                });
-                                if (!res.normalized && latestSlotProxiesRef.current[acc.id]) {
-                                  const nextSlotProxies = {...latestSlotProxiesRef.current};
-                                  delete nextSlotProxies[acc.id];
-                                  latestSlotProxiesRef.current = nextSlotProxies;
-                                  updateSmartRelayConfig({slotProxies: nextSlotProxies});
-                                }
-                              } else if (/^socks/i.test(val.trim()) || /[\u0000-\u001f\u007f]/.test(val)) {
-                                setSlotProxyErrors(prev => ({
-                                  ...prev,
-                                  [acc.id]: res.errorKey || 'relay.proxy.invalidHttp',
-                                }));
-                              }
-                            }}
-                            onFocus={() => {
-                              focusedSlotProxyIdRef.current = acc.id;
-                            }}
-                            onBlur={e => {
-                              if (focusedSlotProxyIdRef.current === acc.id) {
-                                focusedSlotProxyIdRef.current = null;
-                              }
-                              commitSlotProxy(acc.id, e.currentTarget.value);
-                            }}
-                            onKeyDown={e => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                commitSlotProxy(acc.id, e.currentTarget.value);
-                              }
-                            }}
-                          />
-                          {!slotProxyError && (
-                            <button
-                              type="button"
-                              className="identity-relay-set-preferred"
-                              onClick={() => {
-                                commitSlotProxy(acc.id, slotProxyDraft);
-                                setExpandedProxyIds(prev => ({...prev, [acc.id]: false}));
-                              }}
-                            >
-                              {t('relay.proxyHideBtn')}
-                            </button>
-                          )}
-                          {slotProxyError && (
-                            <span className="identity-relay-proxy-error" role="alert">
-                              {t(slotProxyError)}
-                            </span>
-                          )}
-                          {acc.isCurrent && !isUnsavedCurrent && (liveCurrentCliDraftDiffers || activeCliApplyFeedback) && (
-                            <div className="identity-relay-browser-slot-row" data-relay-apply-active-cli-row={acc.id}>
-                              <span className="identity-relay-browser-slot-label">
-                                {t('relay.applyActiveCliLabel', {
-                                  proxy: current?.proxy
-                                    ? (privacyMask ? maskedProxyText : current.proxy)
-                                    : t('relay.browserSlotDirect'),
-                                })}
-                              </span>
-                              {liveCurrentCliDraftDiffers && (
-                                <button
-                                  type="button"
-                                  className="identity-relay-set-preferred identity-relay-browser-sync-btn"
-                                  data-relay-apply-active-cli={acc.id}
-                                  disabled={
-                                    cliRunningForApply ||
-                                    applyingActiveCliProxy ||
-                                    Boolean(slotProxyError) ||
-                                    !draftValidation.ok
-                                  }
-                                  title={cliRunningForApply ? t('relay.applyActiveCliRunningHint') : undefined}
-                                  onClick={() => void applyActiveSlotProxyToCli(acc.id, slotProxyDraft)}
-                                >
-                                  {applyingActiveCliProxy
-                                    ? t('relay.applyActiveCliApplyingBtn')
-                                    : draftEffectiveCliProxy
-                                      ? t('relay.applyActiveCliBtn', {
-                                          endpoint: privacyMask
-                                            ? maskedProxyText
-                                            : (formatCompactProxyEndpoint(draftEffectiveCliProxy) || draftEffectiveCliProxy),
-                                        })
-                                      : t('relay.applyActiveCliRestoreBtn')}
-                                </button>
-                              )}
-                              {liveCurrentCliDraftDiffers && cliRunningForApply && (
-                                <span className="identity-relay-browser-running-hint">
-                                  {t('relay.applyActiveCliRunningHint')}
-                                </span>
-                              )}
-                              {activeCliApplyFeedback && (
-                                <span
-                                  className={
-                                    activeCliApplyFeedback.isError
-                                      ? 'identity-relay-proxy-error'
-                                      : 'identity-relay-browser-synced-hint'
-                                  }
-                                  role={activeCliApplyFeedback.isError ? 'alert' : 'status'}
-                                >
-                                  {activeCliApplyFeedback.text}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          {slotBrowserProxy && (
-                            <div className="identity-relay-browser-slot-row" data-relay-browser-slot={acc.id}>
-                              <span className="identity-relay-browser-slot-label">
-                                {t('relay.browserSlotLabel', {
-                                  proxy: slotBrowserProxy.proxy
-                                    ? (privacyMask ? maskedProxyText : slotBrowserProxy.proxy)
-                                    : t('relay.browserSlotDirect'),
-                                })}
-                              </span>
-                              {hasDraftBrowserProxyMismatch && browserHttpProxy && (
-                                <button
-                                  type="button"
-                                  className="identity-relay-set-preferred identity-relay-browser-adopt-btn"
-                                  data-relay-adopt-browser-proxy={acc.id}
-                                  onClick={() => adoptBrowserSlotProxy(acc.id, browserHttpProxy)}
-                                >
-                                  {t('relay.browserSlotAdoptBtn', {
-                                    endpoint: privacyMask ? maskedProxyText : (browserEndpointShort || browserHttpProxy),
-                                  })}
-                                </button>
-                              )}
-                              {hasDraftBrowserProxyMismatch && (
-                                <button
-                                  type="button"
-                                  className="identity-relay-set-preferred identity-relay-browser-sync-btn"
-                                  data-relay-sync-browser-proxy={acc.id}
-                                  disabled={
-                                    !explicitValidCliProxy ||
-                                    Boolean(slotProxyError) ||
-                                    !draftValidation.ok ||
-                                    slotBrowserProxy.running ||
-                                    Boolean(syncingBrowserProxyIds[acc.id])
-                                  }
-                                  title={
-                                    slotBrowserProxy.running
-                                      ? t('relay.browserSlotRunningHint')
-                                      : !explicitValidCliProxy
-                                        ? t('relay.browserSlotSyncNeedsExplicitHint')
-                                        : undefined
-                                  }
-                                  onClick={() => void syncSlotBrowserProxy(acc.id, slotProxyDraft)}
-                                >
-                                  {syncingBrowserProxyIds[acc.id]
-                                    ? t('relay.browserSlotSyncingBtn')
-                                    : explicitCliEndpointShort
-                                      ? t('relay.browserSlotSyncWithPortBtn', {
-                                          endpoint: privacyMask ? maskedProxyText : explicitCliEndpointShort,
-                                        })
-                                      : t('relay.browserSlotSyncBtn')}
-                                </button>
-                              )}
-                              {slotBrowserProxy.running && hasDraftBrowserProxyMismatch && (
-                                <span className="identity-relay-browser-running-hint">
-                                  {t('relay.browserSlotRunningHint')}
-                                </span>
-                              )}
-                              {browserSyncFeedback && (
-                                <span
-                                  className={
-                                    browserSyncFeedback.isError
-                                      ? 'identity-relay-proxy-error'
-                                      : 'identity-relay-browser-synced-hint'
-                                  }
-                                  role={browserSyncFeedback.isError ? 'alert' : 'status'}
-                                >
-                                  {browserSyncFeedback.text}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-            </div>
-          </section>
+          <RelayAccountList
+            relayEval={relayEval}
+            smartRelay={smartRelay}
+            state={state}
+            current={current}
+            cliDefaultProxy={cliDefaultProxy}
+            latestHandoff={latestHandoff}
+            sameExitCluster={sameExitCluster}
+            browserLockCandidatesCount={browserLockCandidates.length}
+            nowSec={nowSec}
+            privacyMask={privacyMask}
+            quotaDisplay={quotaDisplay}
+            busy={busy}
+            batchBusy={batchBusy}
+            loading={loading}
+            blocked={blocked}
+            syncingAccountIds={syncingAccountIds}
+            slotProxyDrafts={slotProxyDrafts}
+            slotProxyErrors={slotProxyErrors}
+            expandedProxyIds={expandedProxyIds}
+            browserProxySyncFeedback={browserProxySyncFeedback}
+            syncingBrowserProxyIds={syncingBrowserProxyIds}
+            activeCliApplyFeedback={activeCliApplyFeedback}
+            applyingActiveCliProxy={applyingActiveCliProxy}
+            mountedRef={mountedRef}
+            slotProxyDraftsRef={slotProxyDraftsRef}
+            latestSlotProxiesRef={latestSlotProxiesRef}
+            focusedSlotProxyIdRef={focusedSlotProxyIdRef}
+            setSlotProxyDrafts={setSlotProxyDrafts}
+            setSlotProxyErrors={setSlotProxyErrors}
+            setExpandedProxyIds={setExpandedProxyIds}
+            setActiveCliApplyFeedback={setActiveCliApplyFeedback}
+            setCliWrappersFeedback={setCliWrappersFeedback}
+            lockProxiesFromBrowser={lockProxiesFromBrowser}
+            openRelayAccountUsage={openRelayAccountUsage}
+            onVerifyReset={onVerifyReset}
+            flushPendingSlotProxies={flushPendingSlotProxies}
+            commitSlotProxy={commitSlotProxy}
+            applyActiveSlotProxyToCli={applyActiveSlotProxyToCli}
+            adoptBrowserSlotProxy={adoptBrowserSlotProxy}
+            syncSlotBrowserProxy={syncSlotBrowserProxy}
+            onCloseModal={() => onOpenChange(false)}
+            onRequestBanAccount={onRequestBanAccount}
+          />
 
-          <section className="identity-relay-section" aria-label={t('relay.routingSectionTitle')}>
-            <div className="identity-relay-section-head">
-              <h3>{t('relay.routingSectionTitle')}</h3>
-            </div>
-            <div className="identity-relay-form-rows identity-relay-cli-rows">
-              <div className="identity-relay-form-row">
-                <span className="identity-relay-form-label">{t('relay.routeLabel')}</span>
-                <div className="identity-relay-form-body">
-                  <div className="identity-wakeup-presets">
-                    {RELAY_STRATEGIES.map(strategy => (
-                      <button
-                        key={strategy}
-                        type="button"
-                        className={`wakeup-preset-chip${smartRelay.strategy === strategy ? ' active' : ''}`}
-                        onClick={() => updateSmartRelayConfig({strategy})}
-                      >
-                        {t(`relay.strategy.${strategy}`)}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="identity-relay-form-desc">{t(`relay.strategyDesc.${smartRelay.strategy}`)}</p>
-                </div>
-              </div>
-
-              <div className="identity-relay-form-row">
-                <span className="identity-relay-form-label">{t('relay.rateLimitLabel')}</span>
-                <div className="identity-relay-form-body">
-                  <div className="identity-wakeup-presets">
-                    {RELAY_RATE_LIMIT_MODES.map(mode => (
-                      <button
-                        key={mode}
-                        type="button"
-                        className={`wakeup-preset-chip${smartRelay.rateLimitMode === mode ? ' active' : ''}`}
-                        onClick={() => updateSmartRelayConfig({rateLimitMode: mode})}
-                      >
-                        {t(`relay.rateLimit.${mode}`)}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="identity-relay-form-desc">{t(`relay.rateLimitDesc.${smartRelay.rateLimitMode}`)}</p>
-                </div>
-              </div>
-
-              <div className="identity-relay-form-row">
-                <span className="identity-relay-form-label">{t('relay.affinityLabel')}</span>
-                <div className="identity-relay-form-body">
-                  <div className="identity-wakeup-presets">
-                    {RELAY_AFFINITY_MODES.map(mode => (
-                      <button
-                        key={mode}
-                        type="button"
-                        className={`wakeup-preset-chip${smartRelay.affinityMode === mode ? ' active' : ''}`}
-                        onClick={() => updateSmartRelayConfig({affinityMode: mode})}
-                      >
-                        {t(`relay.affinity.${mode}`)}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="identity-relay-form-desc">{t(`relay.affinityDesc.${smartRelay.affinityMode}`)}</p>
-                </div>
-              </div>
-
-              <div className="identity-relay-form-row">
-                <span className="identity-relay-form-label">{t('relay.thresholdLabel')}</span>
-                <div className="identity-relay-form-body">
-                  <div className="identity-wakeup-presets identity-relay-threshold-chips">
-                    {RELAY_SPENT_THRESHOLDS.map(pct => (
-                      <button
-                        key={pct}
-                        type="button"
-                        className={`wakeup-preset-chip${smartRelay.spentThresholdPct === pct ? ' active' : ''}`}
-                        onClick={() => updateSmartRelayConfig({spentThresholdPct: pct})}
-                      >
-                        {pct}%
-                      </button>
-                    ))}
-                  </div>
-                  <p className="identity-relay-form-desc">{t('relay.thresholdDesc', {pct: smartRelay.spentThresholdPct})}</p>
-                </div>
-              </div>
-            </div>
-          </section>
+          <RelayStrategyForm
+            variant="chips"
+            config={smartRelay}
+            onUpdate={patch => updateSmartRelayConfig(patch)}
+          />
 
           <section className="identity-relay-section identity-relay-cli-section" aria-label={t('relay.cliSectionTitle')}>
             <div className="identity-relay-section-head">

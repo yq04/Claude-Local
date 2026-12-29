@@ -5,6 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import {classifyBrowserExitIsp, extractCanonicalAsn, getExitPurityRiskReason, type Exit, type ExitPurityFields} from './browser-model';
+import {SPEC_CLI_SHIELD, SPEC_FULL_SAFE_NO_PROXY} from './generated/specs';
 import type {Locale} from './i18n';
 import {
   ANTHROPIC_CORE_DOMAINS,
@@ -1368,7 +1369,7 @@ export function buildClaudeCliAntiLeakSettingsJson(port = DEFAULT_DEDICATED_LIST
 } {
   const safePort = isValidBridgePort(port) ? port : DEFAULT_DEDICATED_LISTENER_PORT;
   const proxyUrl = `http://127.0.0.1:${safePort}`;
-  const noProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
+  const noProxy = SPEC_FULL_SAFE_NO_PROXY;
   const obj = {
     env: {
       HTTP_PROXY: proxyUrl,
@@ -1381,11 +1382,7 @@ export function buildClaudeCliAntiLeakSettingsJson(port = DEFAULT_DEDICATED_LIST
       grpc_proxy: proxyUrl,
       NO_PROXY: noProxy,
       no_proxy: noProxy,
-      DISABLE_TELEMETRY: '1',
-      DISABLE_ERROR_REPORTING: '1',
-      DO_NOT_TRACK: '1',
-      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
-      DISABLE_FEEDBACK_COMMAND: '1',
+      ...SPEC_CLI_SHIELD.shield_default_env,
     },
   };
   return {
@@ -1544,17 +1541,15 @@ export function auditClaudeCliSecurityBoundary(input: {
     }
     return false;
   };
+  const otelTruthySet = new Set<string>(SPEC_CLI_SHIELD.otel_exposure_truthy_keys);
+  const otelNonemptySet = new Set<string>(SPEC_CLI_SHIELD.otel_exposure_nonempty_keys);
   const hasOtelExposureInEnv = (envObj: Record<string, unknown>) =>
     Object.entries(envObj).some(([k, v]) => {
       const upper = k.toUpperCase();
-      if (
-        upper === 'CLAUDE_CODE_ENABLE_TELEMETRY' ||
-        upper === 'OTEL_LOG_USER_PROMPTS' ||
-        upper === 'OTEL_LOG_TOOL_CONTENT'
-      ) {
+      if (otelTruthySet.has(upper)) {
         return truthy(v);
       }
-      if (upper === 'OTEL_EXPORTER_OTLP_ENDPOINT') {
+      if (otelNonemptySet.has(upper)) {
         return typeof v === 'string' && v.trim().length > 0;
       }
       return false;
@@ -1972,40 +1967,8 @@ export function auditClaudeCliSecurityBoundary(input: {
   };
 }
 
-const PROMPT_SELF_INCRIMINATION_ASCII_MARKERS = [
-  'clash verge',
-  'clash-verge',
-  'clash.meta',
-  'mihomo',
-  'shadowrocket',
-  'v2ray',
-  'sing-box',
-  'hysteria2',
-  'residential ip',
-  'residential proxy',
-  'residential listener',
-  'residential exit',
-  'anti-ban',
-  'claude-local',
-  'ai.local.claude-local',
-  'ccbaga',
-  'claude-relay',
-  'smart_relay_v1',
-  '127.0.0.1:789',
-  '127.0.0.1:790',
-] as const;
-
-const PROMPT_SELF_INCRIMINATION_CJK_MARKERS = [
-  '家宽',
-  '住宅ip',
-  '住宅代理',
-  '原生ip',
-  '防封',
-  '养号',
-  '切号',
-  '换号',
-  '小火箭',
-] as const;
+const PROMPT_SELF_INCRIMINATION_ASCII_MARKERS = SPEC_CLI_SHIELD.prompt_self_incrimination_ascii_markers;
+const PROMPT_SELF_INCRIMINATION_CJK_MARKERS = SPEC_CLI_SHIELD.prompt_self_incrimination_cjk_markers;
 
 /**
  * Parity with `src-tauri/src/risk_check/cli.rs::has_prompt_self_incrimination_markers`:

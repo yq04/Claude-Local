@@ -5,11 +5,11 @@
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
 import {useEffect, useRef, useState, type ReactNode} from 'react';
-import {invoke} from '@tauri-apps/api/core';
+import {invokeCommand} from './ipc/client';
 import {DropdownMenu} from 'radix-ui';
 import {Button, Disclosure, Select, Tabs} from 'cromma-ui';
 import {Refresh} from 'cromma-ui/pika';
-import {useI18n} from './i18n';
+import {useI18n, tNativeError, type I18nKeyNoParams} from './i18n';
 import {usePageRefresh} from './app-events';
 import {maskDisplayName, maskEmailAddress, usePreferences} from './settings-model';
 import {normalizePlanSlug} from './smart-relay-model';
@@ -40,8 +40,8 @@ import {buildUsageTsv, formatUsageMarkdownSummary} from './usage-export';
 import {captureUsageScreenshot, type UsageScreenshotAction, type UsageScreenshotMode} from './usage-screenshot';
 import {formatTimezoneContext, getDstDayType, maskAccountLabel} from './usage-attribution';
 
-const periods: readonly [UsagePeriod, string][] = [['today', 'usage.today'], ['yesterday', 'usage.yesterday'], ['week', 'usage.week'], ['month', 'usage.month'], ['all', 'usage.allTime']];
-const warningKeys: Record<string, string> = {
+const periods: readonly [UsagePeriod, I18nKeyNoParams][] = [['today', 'usage.today'], ['yesterday', 'usage.yesterday'], ['week', 'usage.week'], ['month', 'usage.month'], ['all', 'usage.allTime']];
+const warningKeys: Record<string, I18nKeyNoParams> = {
   partial_scan: 'usage.warning.partial', invalid_records: 'usage.warning.invalid',
   weak_ids: 'usage.warning.weak',
 };
@@ -107,7 +107,13 @@ function TokenComposition({
         cacheRead: costSummary.cacheReadCostUsd,
       }
     : {};
-  const description = parts.map(part => `${t(`usage.${part.kind}`)}: ${number(part.tokens)} (${share(part.tokens, part.share)})`).join(' · ');
+  const tokenKindKeys: Record<typeof parts[number]['kind'], 'usage.input' | 'usage.output' | 'usage.cacheWrite' | 'usage.cacheRead'> = {
+    input: 'usage.input',
+    output: 'usage.output',
+    cacheWrite: 'usage.cacheWrite',
+    cacheRead: 'usage.cacheRead',
+  };
+  const description = parts.map(part => `${t(tokenKindKeys[part.kind])}: ${number(part.tokens)} (${share(part.tokens, part.share)})`).join(' · ');
   return <div className={`usage-composition${details ? ' has-details' : ''}`}>
     <div className="usage-composition-track" role="img" aria-label={`${t('usage.composition')}: ${description}`} title={description}>
       {parts.map(part => <span key={part.kind} data-token-kind={part.kind} style={{width: `${Math.min(100, part.share * 100)}%`}} />)}
@@ -115,7 +121,7 @@ function TokenComposition({
     {details && <dl className="usage-composition-details">{parts.map(part => {
       const partCost = bucketCostUsd[part.kind];
       return <div key={part.kind} data-token-kind={part.kind}>
-        <dt><span className="usage-comp-label"><i aria-hidden="true" />{t(`usage.${part.kind}`)}</span><em className="usage-comp-share">{share(part.tokens, part.share)}</em></dt>
+        <dt><span className="usage-comp-label"><i aria-hidden="true" />{t(tokenKindKeys[part.kind])}</span><em className="usage-comp-share">{share(part.tokens, part.share)}</em></dt>
         <dd title={number(part.tokens)}><strong>{number(part.tokens, true)}</strong>{partCost != null && <small className="usage-comp-cost" title={formatUsdCost(partCost)}>≈ {formatUsdCost(partCost, true)}</small>}</dd>
       </div>;
     })}</dl>}
@@ -167,7 +173,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
       setStatus({key: queryKey, busy: true, error: ''});
       try {
         const args = {period, accountId: account === 'all' ? null : account, offsetMinutes: -new Date().getTimezoneOffset(), ...(timezone ? {timezone} : {})};
-        const value = await invoke<UsageSnapshot>('usage_statistics_read', args);
+        const value = await invokeCommand<'usage_statistics_read', UsageSnapshot>('usage_statistics_read', args);
         if (value) rememberSnapshot(queryKey, value);
         if (live) {setResult({key: queryKey, value}); setStatus({key: queryKey, busy: false, error: ''});}
       } catch (reason) {
@@ -309,7 +315,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setExportStatus(t('usage.exportDownloaded')); return;
     }
-    try { await invoke('copy_result', {text: contents}); }
+    try { await invokeCommand('copy_result', {text: contents}); }
     catch { if (!navigator.clipboard?.writeText) {setExportStatus(t('usage.exportFailed')); return;} try {await navigator.clipboard.writeText(contents);} catch {setExportStatus(t('usage.exportFailed')); return;} }
     setExportStatus(t('usage.exportCopied'));
   };
@@ -332,7 +338,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
       cacheHitPct: totals ? rate(totals) : '—',
       cacheMultiplier: costSummary.cacheReuseRatio != null ? `${costSummary.cacheReuseRatio.toFixed(1)}×` : undefined,
     });
-    try { await invoke('copy_result', {text: contents}); }
+    try { await invokeCommand('copy_result', {text: contents}); }
     catch { if (!navigator.clipboard?.writeText) {setExportStatus(t('usage.exportFailed')); return;} try {await navigator.clipboard.writeText(contents);} catch {setExportStatus(t('usage.exportFailed')); return;} }
     setExportStatus(t('usage.markdownCopied'));
   };
@@ -468,7 +474,7 @@ export function UsageStatisticsPanel({onFocusAccount}: {onFocusAccount?: (accoun
           </div>
         </div>
 
-        {error && <p role="alert" className="system-feedback error usage-error">{t('usage.readFailed')} {t(error)}</p>}
+        {error && <p role="alert" className="system-feedback error usage-error">{t('usage.readFailed')} {tNativeError(error)}</p>}
 
         <div className="usage-overview" aria-busy={busy}>
           <section data-usage-metric="total" className="settings-card usage-total-card">

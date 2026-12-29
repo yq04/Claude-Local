@@ -1,10 +1,13 @@
-// [INPUT]: 只读有界身份摘要、打包起始页、随机会话令牌与机器上下文。
-// [OUTPUT]: 仅 `127.0.0.1:{port}` 精确 Host/Origin 的起始页、同源 `/purity?ip=<ip>` 多源验纯与观测接口（`POST /report` 首次落盘洁净出口基线）；严格校验唯一 Host/Origin/Content-Type/Content-Length、拒绝冒号前空白与 Transfer-Encoding，有界并发及时限，静态资源限定在打包目录。
+// [INPUT]: 只读有界身份摘要、打包起始页、随机会话令牌、机器上下文与统一 `loopback_http` 协议原语。
+// [OUTPUT]: 仅 `127.0.0.1:{port}` 精确 Host/Origin 的起始页、同源 `/purity?ip=<ip>` 多源验纯与观测接口（`POST /report` 首次落盘洁净出口基线）；复用 `loopback_http` 严格 RFC 9112 解析与响应写入，锁内拷贝响应字节、锁外写 socket，并以事件驱动阻塞 `accept()` + `LoopbackShutdown` 自连接轻戳替代 40ms 忙轮询，有界并发及时限，静态资源限定在打包目录。
 // [POS]: 伴生浏览器起始页与回环自检观测服务；不开放 `localhost` 或 `port == 0` 宽松匹配，不包含额度回传路由。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-use super::{network::Report, Browser, Context};
+use super::{
+    loopback_http::{self, is_json_content_type, parse_request_headers, LoopbackShutdown, Response},
+    network::Report,
+    Browser, Context,
+};
 use std::{
-    io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Component, Path},
     sync::{
@@ -17,6 +20,7 @@ use tauri::{Emitter, Manager};
 const MAX_REQUESTS: usize = 32;
 static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const SERVER_CSP: &str = "default-src 'self'; frame-ancestors 'none'; connect-src 'self' https://api.ipquery.io https://ipinfo.io https://api.ip.sb https://get.geojs.io https://ipwho.is; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; script-src 'self'";
 struct RequestPermit<'a>(&'a AtomicUsize);
 impl<'a> RequestPermit<'a> {
     fn acquire(active: &'a AtomicUsize) -> Option<Self> {
@@ -33,105 +37,33 @@ impl Drop for RequestPermit<'_> {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+#[cfg(test)]
 fn read_before(
     stream: &mut TcpStream,
-    mut buffer: &mut [u8],
+    buffer: &mut [u8],
     deadline: Instant,
 ) -> std::io::Result<()> {
-    while !buffer.is_empty() {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(std::io::ErrorKind::TimedOut)?;
-        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(500))))?;
-        match stream.read(buffer) {
-            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => buffer = &mut buffer[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    loopback_http::read_exact_before(stream, buffer, deadline, &|| false)
 }
 
 fn answer(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
-    let header = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; connect-src 'self' https://api.ipquery.io https://ipinfo.io https://api.ip.sb https://get.geojs.io https://ipwho.is; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; script-src 'self'\r\n\r\n", body.len());
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
-}
-struct RequestHeaders {
-    valid: bool,
-    content_type: Option<String>,
-    origin: Option<String>,
-}
-
-fn parse_request_headers(header: &str, port: u16) -> RequestHeaders {
-    let mut host_count = 0;
-    let mut host_valid = false;
-    let mut content_length_count = 0;
-    let mut content_length_valid = true;
-    let mut content_type_count = 0;
-    let mut content_type = None;
-    let mut origin_count = 0;
-    let mut origin = None;
-    let mut has_transfer_encoding = false;
-    let mut has_invalid_header_name = false;
-
-    for line in header.lines().skip(1) {
-        if let Some((raw_key, value)) = line.split_once(':') {
-            if raw_key.is_empty() || raw_key.bytes().any(|b| b.is_ascii_whitespace()) {
-                has_invalid_header_name = true;
-                continue;
-            }
-            let key = raw_key.to_ascii_lowercase();
-            let value = value.trim();
-            match key.as_str() {
-                "host" => {
-                    host_count += 1;
-                    if port > 0 && value == format!("127.0.0.1:{port}") {
-                        host_valid = true;
-                    }
-                }
-                "content-length" => {
-                    content_length_count += 1;
-                    if value.parse::<usize>().is_err() {
-                        content_length_valid = false;
-                    }
-                }
-                "content-type" => {
-                    content_type_count += 1;
-                    if content_type.is_none() {
-                        content_type = Some(value.to_ascii_lowercase());
-                    }
-                }
-                "origin" => {
-                    origin_count += 1;
-                    if origin.is_none() {
-                        origin = Some(value.to_string());
-                    }
-                }
-                "transfer-encoding" => has_transfer_encoding = true,
-                _ => {}
-            }
-        }
-    }
-
-    RequestHeaders {
-        valid: host_count == 1
-            && host_valid
-            && content_length_count <= 1
-            && content_length_valid
-            && content_type_count <= 1
-            && origin_count <= 1
-            && !has_transfer_encoding
-            && !has_invalid_header_name,
-        content_type,
-        origin,
-    }
+    loopback_http::write_response(
+        stream,
+        &Response {
+            status,
+            content_type: kind,
+            csp: SERVER_CSP,
+            extra_headers: "",
+            body,
+            write_timeout: Duration::from_secs(2),
+        },
+    );
 }
 pub fn nonce() -> Result<String, String> {
     #[cfg(unix)]
     {
+        use std::io::Read;
         let mut bytes = [0u8; 24];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut bytes))
@@ -180,23 +112,31 @@ pub fn resource(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
     }
     Some(target)
 }
-pub fn start(
+pub(super) fn start(
     app: tauri::AppHandle,
     listener: TcpListener,
     token: String,
     root: std::path::PathBuf,
     context: Context,
+    shutdown: LoopbackShutdown,
 ) {
     let port = listener.local_addr().ok().map(|a| a.port()).unwrap_or(0);
+    // 切换为阻塞 accept，空闲会话在内核态休眠（零忙轮询、零锁争用）；会话失效/淘汰时由
+    // `LoopbackShutdown::trigger()` 自连接回环轻戳立即唤醒退出。
+    let _ = listener.set_nonblocking(false);
     let context = Arc::new(context);
     std::thread::spawn(move || {
         // 生命周期跟随会话令牌：令牌被替换或清空即退出；宿主运行期间保持可用，供 Claude-Local Browser 每次全新启动打开。
         loop {
-            if !app.state::<Browser>().sessions().by_token.contains_key(&token) {
+            if shutdown.is_stopped() || !app.state::<Browser>().has_token(&token) {
                 break;
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    if shutdown.is_stopped() || !app.state::<Browser>().has_token(&token) {
+                        drop(stream);
+                        break;
+                    }
                     let Some(permit) = RequestPermit::acquire(&ACTIVE_REQUESTS) else {
                         continue;
                     };
@@ -208,7 +148,6 @@ pub fn start(
                     let _ = std::thread::Builder::new().spawn(move || {
                         let _permit = permit;
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         handle(
                             &app_clone,
                             &mut stream,
@@ -219,9 +158,7 @@ pub fn start(
                         );
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(40))
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -236,30 +173,24 @@ fn handle(
     port: u16,
 ) {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut data = Vec::new();
-    let mut byte = [0u8; 1];
-    while data.len() < 8192 && !data.ends_with(b"\r\n\r\n") {
-        if read_before(stream, &mut byte, deadline).is_err() {
-            return;
-        }
-        data.push(byte[0]);
-    }
-    if !data.ends_with(b"\r\n\r\n") {
+    let Some((data, _)) = loopback_http::read_header_bytes(stream, deadline, None, None, &|| false)
+    else {
         return;
-    }
-    let header = String::from_utf8_lossy(&data);
+    };
+    let Ok(header) = std::str::from_utf8(&data) else {
+        answer(stream, "400 Bad Request", "text/plain", b"Bad request");
+        return;
+    };
 
-    let parsed = parse_request_headers(&header, port);
+    let parsed = parse_request_headers(header, port);
     if !parsed.valid {
         answer(stream, "400 Bad Request", "text/plain", b"Bad request");
         return;
     }
 
-    let mut words = header.lines().next().unwrap_or("").split_whitespace();
-    let method = words.next().unwrap_or("");
-    let url = words.next().unwrap_or("");
+    let method = parsed.method.as_str();
     let prefix = format!("/{token}/");
-    let Some(path) = url.strip_prefix(&prefix) else {
+    let Some(path) = parsed.path.strip_prefix(&prefix) else {
         answer(stream, "404 Not Found", "text/plain", b"Not found");
         return;
     };
@@ -270,7 +201,7 @@ fn handle(
             return;
         }
     }
-    if !app.state::<Browser>().sessions().by_token.contains_key(token) {
+    if !app.state::<Browser>().has_token(token) {
         answer(stream, "410 Gone", "text/plain", b"Session expired");
         return;
     }
@@ -296,36 +227,38 @@ fn handle(
                 return;
             }
         }
-        let browser = app.state::<Browser>();
-        let sessions = browser.sessions();
-        if !sessions.by_token.contains_key(token) {
-            answer(stream, "410 Gone", "text/plain", b"Session expired");
-            return;
+        // 锁内仅核验令牌并拷贝序列化字节，立即释锁后再写 socket，避免慢客户端阻塞全局会话锁。
+        let payload = {
+            let browser = app.state::<Browser>();
+            let sessions = browser.sessions();
+            sessions
+                .by_token
+                .contains_key(token)
+                .then(|| serde_json::to_vec(&current).ok())
+                .flatten()
+        };
+        match payload {
+            Some(bytes) => answer(stream, "200 OK", "application/json", &bytes),
+            None => answer(stream, "410 Gone", "text/plain", b"Session expired"),
         }
-        // 持有令牌锁直至写完摘要，换身份先使旧会话失效，旧请求不得取得新身份。
-        answer(
-            stream,
-            "200 OK",
-            "application/json",
-            &serde_json::to_vec(&current).unwrap(),
-        );
         return;
     }
     if method == "GET" && path == "report" {
-        let browser = app.state::<Browser>();
-        let sessions = browser.sessions();
-        if !sessions.by_token.contains_key(token) {
-            answer(stream, "410 Gone", "text/plain", b"Session expired");
-            return;
+        let payload = {
+            let browser = app.state::<Browser>();
+            let sessions = browser.sessions();
+            sessions.by_token.get(token).and_then(|observed| {
+                let body = serde_json::json!({
+                    "report": observed.report.as_ref(),
+                    "received_at": observed.received_at,
+                });
+                serde_json::to_vec(&body).ok()
+            })
+        };
+        match payload {
+            Some(bytes) => answer(stream, "200 OK", "application/json", &bytes),
+            None => answer(stream, "410 Gone", "text/plain", b"Session expired"),
         }
-        let observed = sessions.by_token.get(token);
-        let body = serde_json::json!({"report": observed.and_then(|s| s.report.as_ref()), "received_at": observed.and_then(|s| s.received_at)});
-        answer(
-            stream,
-            "200 OK",
-            "application/json",
-            &serde_json::to_vec(&body).unwrap(),
-        );
         return;
     }
     if method == "GET" && path.starts_with("purity?ip=") {
@@ -352,26 +285,23 @@ fn handle(
             .await
             .unwrap_or_default()
         });
-        let browser = app.state::<Browser>();
-        let sessions = browser.sessions();
-        if !sessions.by_token.contains_key(token) {
-            answer(stream, "410 Gone", "text/plain", b"Session expired");
-            return;
+        let payload = {
+            let browser = app.state::<Browser>();
+            let sessions = browser.sessions();
+            sessions
+                .by_token
+                .contains_key(token)
+                .then(|| serde_json::to_vec(&signals).ok())
+                .flatten()
+        };
+        match payload {
+            Some(bytes) => answer(stream, "200 OK", "application/json", &bytes),
+            None => answer(stream, "410 Gone", "text/plain", b"Session expired"),
         }
-        answer(
-            stream,
-            "200 OK",
-            "application/json",
-            &serde_json::to_vec(&signals).unwrap(),
-        );
         return;
     }
     if method == "POST" && path == "report" {
-        let is_json = parsed
-            .content_type
-            .as_deref()
-            .is_some_and(|c| c.starts_with("application/json"));
-        if !is_json {
+        if !is_json_content_type(parsed.content_type.as_deref()) {
             answer(
                 stream,
                 "415 Unsupported Media Type",
@@ -384,18 +314,15 @@ fn handle(
             answer(stream, "403 Forbidden", "text/plain", b"Missing origin");
             return;
         }
-        let length = header
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0 && *n <= 16_384);
-        let Some(length) = length else {
+        let Some(length) = parsed
+            .content_length
+            .filter(|n| *n > 0 && *n <= loopback_http::MAX_BODY_BYTES)
+        else {
             answer(stream, "400 Bad Request", "text/plain", b"Invalid length");
             return;
         };
         let mut body = vec![0u8; length];
-        if read_before(stream, &mut body, deadline).is_err() {
+        if loopback_http::read_exact_before(stream, &mut body, deadline, &|| false).is_err() {
             return;
         }
         let report = serde_json::from_slice::<Report>(&body)
@@ -491,6 +418,7 @@ fn serve_resource(stream: &mut TcpStream, root: &Path, relative: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     #[test]
     fn request_capacity_is_bounded_and_released_on_completion_or_spawn_failure() {
         let active = Arc::new(AtomicUsize::new(0));

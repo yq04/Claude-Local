@@ -611,8 +611,89 @@ function Show-RelayExhaustion {
     }
 }
 
+$script:NativeRelayEngineSupportCache = @{}
+
+function Invoke-NativeRelayEngine {
+    param(
+        [string]$ClaudeLocalExe,
+        $Payload,
+        [int]$TimeoutMs = 15000
+    )
+    if (-not $ClaudeLocalExe -or ($ClaudeLocalExe -notmatch '\.exe$') -or (-not (Test-Path -LiteralPath $ClaudeLocalExe -PathType Leaf))) {
+        return $null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ClaudeLocalExe
+    $psi.Arguments = '--relay-engine'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.StandardErrorEncoding = $utf8NoBom
+    $proc = $null
+    try {
+        $json = ($Payload | ConvertTo-Json -Depth 12 -Compress) + "`n"
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) { return $null }
+        $bytes = $utf8NoBom.GetBytes($json)
+        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.Close()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            return $null
+        }
+        $stdout = $outTask.GetAwaiter().GetResult()
+        $null = $errTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0 -or (-not $stdout)) { return $null }
+        $parsed = $stdout.Trim() | ConvertFrom-Json
+        if ($null -ne $parsed -and [bool](Get-SafeProp $parsed @('ok') $false)) {
+            return $parsed
+        }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
+    }
+}
+
+function Test-SupportsNativeRelayEngine {
+    param([string]$ClaudeLocalExe)
+    if ($env:CLAUDE_RELAY_DISABLE_NATIVE_HOOK -eq '1') { return $false }
+    if (-not $ClaudeLocalExe -or ($ClaudeLocalExe -notmatch '\.exe$') -or (-not (Test-Path -LiteralPath $ClaudeLocalExe -PathType Leaf))) {
+        return $false
+    }
+    try {
+        $fi = Get-Item -LiteralPath $ClaudeLocalExe -Force -ErrorAction Stop
+        $stamp = "$ClaudeLocalExe|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+        if ($script:NativeRelayEngineSupportCache.ContainsKey($stamp)) {
+            return [bool]$script:NativeRelayEngineSupportCache[$stamp]
+        }
+        $probe = Invoke-NativeRelayEngine -ClaudeLocalExe $ClaudeLocalExe -Payload @{ op = 'classify_tail'; lines = @() } -TimeoutMs 3000
+        $ok = ($null -ne $probe) -and (([string](Get-SafeProp $probe @('op') '')) -eq 'classify_tail')
+        $script:NativeRelayEngineSupportCache[$stamp] = $ok
+        return $ok
+    } catch {
+        return $false
+    }
+}
+
+function Format-RelayHookEventCommand {
+    param([string]$BaseCmd, [string]$EventName)
+    if ($BaseCmd.Contains('{EVENT}')) {
+        return $BaseCmd.Replace('{EVENT}', $EventName)
+    }
+    return ($BaseCmd + ' ' + $EventName)
+}
+
 function Show-RelayStatus {
-    param($StatusResp)
+    param($StatusResp, [string]$ClaudeLocalExe = '')
     $active = Get-SafeProp $StatusResp @('active', 'active_account') $null
     $activeName = [string](Get-SafeProp $StatusResp @('active_name') '')
     if (-not $activeName) {
@@ -674,6 +755,39 @@ function Show-RelayStatus {
         }
     }
     Show-AwaitingResetReminders $StatusResp
+    if ($ClaudeLocalExe -and (Test-SupportsNativeRelayEngine $ClaudeLocalExe)) {
+        $nowSec = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $dashRows = New-Object System.Collections.Generic.List[object]
+        $acctsRaw = Get-SafeProp $StatusResp @('accounts') $null
+        if ($null -ne $acctsRaw) {
+            foreach ($a in @($acctsRaw)) {
+                $r5 = Get-SafeProp $a @('rem_5h', 'rem5h') $null
+                $r7 = Get-SafeProp $a @('rem_7d', 'rem7d') $null
+                $cdUntil = Get-SafeProp $a @('cooldown_until_sec', 'cooldownUntilSec') $null
+                $cdRem = if ($null -ne $cdUntil -and [int64]$cdUntil -gt $nowSec) { [int64]$cdUntil - $nowSec } else { [int64]0 }
+                $dashRows.Add([ordered]@{
+                    label = [string](Get-SafeProp $a @('name', 'display_name', 'id') 'account')
+                    is_current = [bool](Get-SafeProp $a @('is_current', 'isCurrent') $false)
+                    used_5h = if ($null -ne $r5) { [int][Math]::Max(0, 100 - [int]$r5) } else { $null }
+                    used_7d = if ($null -ne $r7) { [int][Math]::Max(0, 100 - [int]$r7) } else { $null }
+                    cooldown_remaining_sec = $cdRem
+                    banned = [bool](Get-SafeProp $a @('banned') $false)
+                })
+            }
+        }
+        $richReq = [ordered]@{
+            op = 'rich_status'
+            now_sec = $nowSec
+            accounts = @($dashRows.ToArray())
+        }
+        $richResp = Invoke-NativeRelayEngine -ClaudeLocalExe $ClaudeLocalExe -Payload $richReq -TimeoutMs 3000
+        if ($null -ne $richResp) {
+            $cacheLine = [string](Get-SafeProp $richResp @('prompt_cache') '')
+            if ($cacheLine) {
+                Write-Host (" Prompt Cache    : {0}" -f $cacheLine)
+            }
+        }
+    }
     Write-Host '=========================================================================='
 }
 
@@ -1680,7 +1794,10 @@ function Split-RelayClaudeArgs {
     }
 }
 
-$script:RelayFullNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+# === BEGIN GENERATED SPEC:full_safe_no_proxy ===
+$script:FullSafeNoProxy = 'localhost,127.0.0.1,::1,*.local,.local,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+# === END GENERATED SPEC:full_safe_no_proxy ===
+$script:RelayFullNoProxy = $script:FullSafeNoProxy
 
 function Remove-SettingsFlagFromArgs {
     param([string[]]$ArgList)
@@ -1729,24 +1846,55 @@ function ConvertTo-RelayOrderedObject {
     return $Node
 }
 
-$script:RelayProtectedNoProxyDomains = @(
-    'claude.ai', 'anthropic.com', 'claude.com', 'claudeusercontent.com',
-    'claudemcpclient.com', 'claudemcpcontent.com', 'claudepages.dev',
-    'claude.site', 'claude.app', 'claude.dev', 'claude.new',
-    'claudestudio.com', 'claudeacademy.com', 'chatbotclaude.com',
-    'claude-media.com', 'servd-anthropic-website.b-cdn.net',
-    'anthropic-com.ghost.io', 'anthropic.auth0.com',
-    'anthropic.com.cdn.cloudflare.net', 'claude.ai.cdn.cloudflare.net',
-    'claude.com.cdn.cloudflare.net', 'ant.dev', 'antspace.dev',
-    'anthropic.dev', 'anthropic.team', 'clau.de', 'datadoghq.com',
-    'segment.com', 'anthropic-api.com', 'a-cdn.claude.ai'
+# === BEGIN GENERATED SPEC:protected_no_proxy_domains ===
+$script:ProtectedNoProxyDomains = @(
+    'claude.ai'
+    'a-cdn.claude.ai'
+    'claude.com'
+    'anthropic.com'
+    'anthropic-api.com'
+    'segment.com'
+    'clau.de'
+    'ant.dev'
+    'antspace.dev'
+    'anthropic.dev'
+    'anthropic.team'
+    'claude.app'
+    'claude.dev'
+    'claude.new'
+    'claude.site'
+    'claudeusercontent.com'
+    'claudemcpclient.com'
+    'claudemcpcontent.com'
+    'claudepages.dev'
+    'claudestudio.com'
+    'claudeacademy.com'
+    'chatbotclaude.com'
+    'claude-media.com'
+    'servd-anthropic-website.b-cdn.net'
+    'anthropic-com.ghost.io'
+    'anthropic.auth0.com'
+    'anthropic.com.cdn.cloudflare.net'
+    'claude.ai.cdn.cloudflare.net'
+    'claude.com.cdn.cloudflare.net'
+    'datadoghq.com'
 )
+# === END GENERATED SPEC:protected_no_proxy_domains ===
+$script:RelayProtectedNoProxyDomains = $script:ProtectedNoProxyDomains
 
 # Official Anthropic AS399358 IPv4 egress ranges: a NO_PROXY entry overlapping them is a direct-IP bypass.
+# === BEGIN GENERATED SPEC:anthropic_official_ipv4_cidrs ===
+$script:AnthropicOfficialIpv4Cidrs = @(
+    '160.79.104.0/21'
+    '153.61.208.0/20'
+    '153.61.224.0/22'
+)
+# === END GENERATED SPEC:anthropic_official_ipv4_cidrs ===
 $script:RelayProtectedIpv4Ranges = @(
-    @('160.79.104.0', 21),
-    @('153.61.208.0', 20),
-    @('153.61.224.0', 22)
+    foreach ($cidr in $script:AnthropicOfficialIpv4Cidrs) {
+        $parts = $cidr -split '/'
+        ,@([string]$parts[0], [int]$parts[1])
+    }
 )
 
 function Test-RelayProtectedIpToken {
@@ -2028,7 +2176,7 @@ function Write-EphemeralHookSettings {
             hooks = @(
                 @{
                     type    = 'command'
-                    command = ($HookCommand + ' StopFailure')
+                    command = (Format-RelayHookEventCommand -BaseCmd $HookCommand -EventName 'StopFailure')
                 }
             )
         }
@@ -2043,7 +2191,7 @@ function Write-EphemeralHookSettings {
                 hooks = @(
                     @{
                         type    = 'command'
-                        command = ($HookCommand + ' Stop')
+                        command = (Format-RelayHookEventCommand -BaseCmd $HookCommand -EventName 'Stop')
                     }
                 )
             }
@@ -2051,7 +2199,7 @@ function Write-EphemeralHookSettings {
                 hooks = @(
                     @{
                         type    = 'command'
-                        command = ($HookCommand + ' PostToolUse')
+                        command = (Format-RelayHookEventCommand -BaseCmd $HookCommand -EventName 'PostToolUse')
                     }
                 )
             }
@@ -2139,6 +2287,7 @@ function Initialize-EphemeralRelayArtifacts {
         [string]$TempDir,
         [string]$ClaudeDir,
         [string]$UserHome,
+        [string]$ClaudeLocalExe = '',
         [bool]$InjectSettings,
         [bool]$InjectAgents,
         [bool]$RegisterStopHook = $false
@@ -2484,10 +2633,13 @@ except Exception:
 '@
         [System.IO.File]::WriteAllText($pySentinel, ($pyCode -replace "`r`n", "`n"), $utf8NoBom)
 
-        $pySource = Resolve-WorkingPythonPath
-        if ($pySource) {
-            $hookCommand = (Format-HookPathArg $pySource) + ' -E -s ' + (Format-HookPathArg $pySentinel) + ' ' + (Format-HookPathArg $triggerPath) + ' ' + (Format-HookPathArg $turnEndPath) + ' ' + (Format-HookPathArg $proactiveStatePath) + ' ' + (Format-HookPathArg $thresholdArmedPath)
+        if ($ClaudeLocalExe -and (Test-SupportsNativeRelayEngine $ClaudeLocalExe)) {
+            $hookCommand = (Format-HookPathArg $ClaudeLocalExe) + ' --sentinel-hook {EVENT} ' + (Format-HookPathArg $TempDir)
         } else {
+            $pySource = Resolve-WorkingPythonPath
+            if ($pySource) {
+                $hookCommand = (Format-HookPathArg $pySource) + ' -E -s ' + (Format-HookPathArg $pySentinel) + ' ' + (Format-HookPathArg $triggerPath) + ' ' + (Format-HookPathArg $turnEndPath) + ' ' + (Format-HookPathArg $proactiveStatePath) + ' ' + (Format-HookPathArg $thresholdArmedPath)
+            } else {
             $psSentinel = Join-Path $TempDir 'sentinel_hook.ps1'
             $psCode = @'
 param([string]$TriggerPath, [string]$TurnEndPath, [string]$ProactiveStatePath, [string]$ThresholdArmedPath, [string]$ExpectedEvent = '')
@@ -2820,6 +2972,7 @@ if ($effectiveEvent -eq 'Stop') {
             $psExe = (Get-Process -Id $PID).Path
             if (-not $psExe) { $psExe = 'powershell.exe' }
             $hookCommand = (Format-HookPathArg $psExe) + ' -NoProfile -ExecutionPolicy Bypass -File ' + (Format-HookPathArg $psSentinel) + ' ' + (Format-HookPathArg $triggerPath) + ' ' + (Format-HookPathArg $turnEndPath) + ' ' + (Format-HookPathArg $proactiveStatePath) + ' ' + (Format-HookPathArg $thresholdArmedPath)
+            }
         }
 
         $settingsPath = Join-Path $TempDir 'ephemeral-settings.json'
@@ -6086,7 +6239,7 @@ function Build-CleanHandoffArgs {
 $claudeLocalExe = Resolve-ClaudeLocalExe
 if ($Status) {
     $statusResp = Invoke-Orchestrate $claudeLocalExe (Build-StatusRequest $Strategy $ThresholdPct)
-    Show-RelayStatus $statusResp
+    Show-RelayStatus $statusResp $claudeLocalExe
     exit 0
 }
 
@@ -6153,6 +6306,7 @@ try {
             -TempDir $relayTempDir `
             -ClaudeDir $claudeDir `
             -UserHome $userHome `
+            -ClaudeLocalExe $claudeLocalExe `
             -InjectSettings (-not [bool]$cliSplit.HasSettings) `
             -InjectAgents (-not [bool]$cliSplit.HasAgents) `
             -RegisterStopHook $effectiveAutoContinue

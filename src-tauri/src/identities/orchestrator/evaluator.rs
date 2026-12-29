@@ -1,5 +1,5 @@
 // [INPUT]: vault（records/summaries/web_metadata/manual_subscriptions/banned_identities）、SmartRelayConfig、cli-slots 实时会话与当前时间锚点。
-// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（无条件硬排除封禁归档账号、Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影）、槽位锁 > 全局 `proxy_baseline` > 历史身份代理的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
+// [OUTPUT]: 与前端 src/smart-relay-model.ts 1:1 对齐的 6 策略评估器（无条件硬排除封禁归档账号、Magpie 3-Tier 含 0% 余量 Tier 2 spent + WeekLow 提拔 + 10% pace 分带 + 24h SoonReset + Strategy A1 Reset-Card 计数 + 阈值感知 awaiting_manual_reset + 单向防回跳锁 + current_spent 优先于 preferred_recovered 且含 inferred_5h/inferred_7d 首选滞回守卫 + affinity_mode 守卫 + background_only/child_shells 状态投影 + 可选 `pace_5h_delta_pct`/`pace_band_index`/`better_candidate_id`/`better_candidate_reason` 前端 DTO 投影）、槽位锁 > 全局 `proxy_baseline` > 历史身份代理的 `cli_default_proxy`/`resolve_slot_proxy` 及单次评估共享上下文的 HUD 轻量遥测快照（monitor_relay_snapshot_with_context）。
 // [POS]: orchestrator 纯计算与状态投影层；只读聚合身份与配额状态，不修改归档或槽位凭据。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use super::{
@@ -80,6 +80,10 @@ pub struct AccountView {
     pub proxy: Option<String>,
     pub slot_pids: Vec<i32>,
     pub drifted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_5h_delta_pct: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_band_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +143,10 @@ pub struct OrchestratorStateView {
     pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_default_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub better_candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub better_candidate_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,6 +184,8 @@ pub(super) struct EvaluatedPool {
     pub child_shells: Vec<String>,
     pub recovery: Option<String>,
     pub global_default_proxy: Option<String>,
+    pub better_candidate_id: Option<String>,
+    pub better_candidate_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -593,6 +603,11 @@ fn compute_account_and_meta(
     .ok()
     .flatten();
     let drifted = slot_dir.join(SLOT_DRIFTED_FILE).exists();
+    let pace_5h_delta_pct = if known_5h && !no_5h_limit {
+        used_5h.and_then(|u5| compute_window_pace_delta_pct(u5, reset_5h, now_sec, 5))
+    } else {
+        None
+    };
 
     let view = AccountView {
         id: rec.id.clone(),
@@ -620,6 +635,8 @@ fn compute_account_and_meta(
         proxy,
         slot_pids,
         drifted,
+        pace_5h_delta_pct,
+        pace_band_index: None,
     };
 
     let meta = CandidateMeta {
@@ -639,6 +656,59 @@ fn compute_account_and_meta(
     };
 
     (view, meta)
+}
+
+fn compute_window_pace_delta_pct(
+    used_pct: u8,
+    reset_sec: Option<u64>,
+    now_sec: u64,
+    window_hours: u64,
+) -> Option<i16> {
+    let reset = reset_sec.filter(|&r| r > now_sec)?;
+    let window_sec = window_hours.saturating_mul(3600);
+    if window_sec == 0 {
+        return None;
+    }
+    let remaining_sec = (reset - now_sec).min(window_sec);
+    let elapsed_sec = window_sec - remaining_sec;
+    let elapsed_pct = ((elapsed_sec as f64) / (window_sec as f64) * 100.0).clamp(0.0, 100.0);
+    let clamped_used = f64::from(used_pct.min(100));
+    Some((clamped_used - elapsed_pct).round() as i16)
+}
+
+fn compute_dynamic_switch_margin_pct(active_rem_pct: u8) -> u8 {
+    let clamped = active_rem_pct.min(100);
+    clamped
+        .saturating_mul(2)
+        .min(clamped.saturating_add(3))
+        .min(100)
+}
+
+fn evaluate_better_candidate(
+    candidate: &AccountView,
+    active: &AccountView,
+) -> Option<&'static str> {
+    let cand_5h = if candidate.no_5h_limit {
+        100
+    } else {
+        candidate.rem_5h.unwrap_or(100)
+    };
+    let cand_7d = candidate.rem_7d.unwrap_or(0);
+    let act_5h = if active.no_5h_limit {
+        100
+    } else {
+        active.rem_5h.unwrap_or(100)
+    };
+    let act_7d = active.rem_7d.unwrap_or(0);
+    if cand_5h >= compute_dynamic_switch_margin_pct(act_5h)
+        && cand_7d >= compute_dynamic_switch_margin_pct(act_7d)
+    {
+        return Some("dynamic_switch_margin");
+    }
+    if act_5h < 10 && cand_5h >= act_5h.saturating_add(20) && cand_7d >= act_7d {
+        return Some("starving_5h_rescue");
+    }
+    None
 }
 
 fn assign_pace_bands(metas: &mut [CandidateMeta]) {
@@ -1053,6 +1123,11 @@ fn evaluate_pool_with_context(
         metas.push(meta);
     }
     assign_pace_bands(&mut metas);
+    for (account, meta) in accounts.iter_mut().zip(&metas) {
+        if meta.magpie_tier <= 1 {
+            account.pace_band_index = Some(meta.pace_band_index);
+        }
+    }
 
     let active_name = accounts
         .iter()
@@ -1252,6 +1327,18 @@ fn evaluate_pool_with_context(
         (false, None)
     };
     let should_relay_now = !manual_affinity && raw_should_relay;
+    let (better_candidate_id, better_candidate_reason) = if !raw_should_relay {
+        active_pair
+            .and_then(|(cur, _)| {
+                let top_id = ranked_auto_targets.first()?;
+                let top = accounts.iter().find(|a| &a.id == top_id)?;
+                let reason = evaluate_better_candidate(top, cur)?;
+                Some((Some(top.id.clone()), Some(reason.to_string())))
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
 
     Ok((
         EvaluatedPool {
@@ -1275,6 +1362,8 @@ fn evaluate_pool_with_context(
             child_shells,
             recovery,
             global_default_proxy,
+            better_candidate_id,
+            better_candidate_reason,
         },
         metas,
         PoolContext {
@@ -1355,6 +1444,8 @@ pub(crate) fn orchestrator_state_with_overrides_in(
         active_slots: eval.active_slots,
         recovery: eval.recovery,
         cli_default_proxy,
+        better_candidate_id: eval.better_candidate_id,
+        better_candidate_reason: eval.better_candidate_reason,
     })
 }
 

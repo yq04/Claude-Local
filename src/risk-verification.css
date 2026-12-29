@@ -8,6 +8,8 @@
 /* ==========================================================================
    1. Page Shell & Container Query Root
    ========================================================================== */
+
+@layer features {
 .risk-page .risk-header {
   display: flex;
   align-items: center;
@@ -1288,4 +1290,5 @@
 .risk-page .risk-exit-clusters li span {
   display: block;
   color: var(--muted-foreground);
+}
 }

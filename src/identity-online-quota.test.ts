@@ -14,12 +14,12 @@ test('native scheduler bridge starts disabled without issuing IPC', () => {
 
 test('scheduler admission reports no-dispatch reason and exact retry independently of POST ambiguity', () => {
   const text = formatOnlineQuotaStatus({status: 'cooldown', stage: 'scheduler', reason: 'backoff_cooldown', retry_at_ms: 61000}, 1000,
-    (key, slots) => `${key}${slots ? JSON.stringify(slots) : ''}`);
+    ((key: string, slots?: Record<string, string | number>) => `${key}${slots ? JSON.stringify(slots) : ''}`) as import('./i18n').TranslateFn);
   expect(text.message).toBe('wakeup.gate.backoff_cooldown wakeup.retryIn{"seconds":60}');
   expect(text.message).not.toContain('outcomeUnknown');
-  expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'request_timeout'}, 0, key => key).message)
+  expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'request_timeout'}, 0, ((key: string) => key) as import('./i18n').TranslateFn).message)
     .toBe('quotaOnline.browserFallback.request_timeout');
-  expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'bridge_version_mismatch'}, 0, key => key).message)
+  expect(formatOnlineQuotaStatus({status: 'auth_required', browser_fallback_status: 'bridge_version_mismatch'}, 0, ((key: string) => key) as import('./i18n').TranslateFn).message)
     .toBe('quotaOnline.browserFallback.bridge_version_mismatch');
 });
 
@@ -632,9 +632,9 @@ test('batch result acceptance requires a matching frozen fingerprint and whiteli
   expect(isMatchingBatchTarget(target, 'A'.repeat(64))).toBe(true);
   expect(isMatchingBatchTarget(target, 'b'.repeat(64))).toBe(false);
   expect(isMatchingBatchTarget(target, null)).toBe(false);
-  expect(formatOnlineQuotaStatus({status: 'unavailable', runtime_stage: 'probe', runtime_reason: 'no_compatible_runtime'}, 0, key => key).message)
+  expect(formatOnlineQuotaStatus({status: 'unavailable', runtime_stage: 'probe', runtime_reason: 'no_compatible_runtime'}, 0, ((key: string) => key) as import('./i18n').TranslateFn).message)
     .toBe('quotaOnline.runtime.probe.noCompatibleRuntime');
-  expect(formatOnlineQuotaStatus({status: 'route_unavailable', reason: 'unsupported_proxy'}, 0, key => key).message)
+  expect(formatOnlineQuotaStatus({status: 'route_unavailable', reason: 'unsupported_proxy'}, 0, ((key: string) => key) as import('./i18n').TranslateFn).message)
     .toBe('quotaOnline.reason.unsupportedProxy');
 });
 test('formatOnlineQuotaStatus and formatSubscriptionAndResets resolve real bilingual translations without raw keys or leaked slots', () => {

@@ -48,15 +48,18 @@ class RuntimeResourceTests(unittest.TestCase):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         resources = manifest["resources"]
         self.assertEqual(len(resources), 7)
-        self.assertIn("../browser-runtime/quota-bridge/background.v2.js", resources)
+        self.assertIn("../browser-runtime/quota-bridge/background.v3.js", resources)
+        self.assertNotIn("../browser-runtime/quota-bridge/background.v2.js", resources)
         self.assertNotIn("../browser-runtime/quota-bridge/background.js", resources)
 
         bridge_dir = ROOT / "browser-runtime/quota-bridge"
-        self.assertTrue((bridge_dir / "background.v2.js").is_file())
+        self.assertTrue((bridge_dir / "background.v3.js").is_file())
+        self.assertFalse((bridge_dir / "background.v2.js").exists())
         self.assertFalse((bridge_dir / "background.js").exists())
         ext_manifest = json.loads((bridge_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(ext_manifest["version"], "2.0.0")
-        self.assertEqual(ext_manifest["background"]["service_worker"], "background.v2.js")
+        self.assertEqual(ext_manifest["version"], "3.0.0")
+        self.assertEqual(ext_manifest["background"]["service_worker"], "background.v3.js")
+        self.assertIn("https://claude.ai/login*", ext_manifest["content_scripts"][1]["matches"])
         self.assertTrue(ext_manifest["key"].startswith("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApqiYNxlJ"))
 
         deploy_raw = (ROOT / "scripts/deploy-local.ps1").read_bytes()
@@ -65,6 +68,7 @@ class RuntimeResourceTests(unittest.TestCase):
         self.assertIn(".deploy-backups", deploy_text)
         self.assertNotIn("$destination + '.backup-'", deploy_text)
         self.assertIn("background.js", deploy_text)
+        self.assertIn("background.v2.js", deploy_text)
         self.assertIn("*.backup-*", deploy_text)
 
     def test_deploy_local_resource_sync_cleanup_and_rollback_in_sandbox(self):
@@ -78,9 +82,10 @@ class RuntimeResourceTests(unittest.TestCase):
             install_ok = temp_root / "install-ok"
             bridge_ok = install_ok / "browser-runtime/quota-bridge"
             bridge_ok.mkdir(parents=True)
-            (bridge_ok / "manifest.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+            (bridge_ok / "manifest.json").write_text('{"version":"2.0.0"}', encoding="utf-8")
             (bridge_ok / "content.js").write_text("/* legacy content */", encoding="utf-8")
             (bridge_ok / "background.js").write_text("/* legacy worker */", encoding="utf-8")
+            (bridge_ok / "background.v2.js").write_text("/* legacy v2 worker */", encoding="utf-8")
             (bridge_ok / "manifest.json.backup-20260101-000000-000").write_text("stale1", encoding="utf-8")
             (bridge_ok / "content.js.backup-20260102-000000-000").write_text("stale2", encoding="utf-8")
 
@@ -113,21 +118,24 @@ class RuntimeResourceTests(unittest.TestCase):
                     hashlib.sha256(dst.read_bytes()).hexdigest(),
                 )
             bridge_files = sorted(p.name for p in bridge_ok.iterdir())
-            self.assertEqual(bridge_files, ["background.v2.js", "content.js", "manifest.json"])
+            self.assertEqual(bridge_files, ["background.v3.js", "content.js", "manifest.json"])
             backup_matches = list((install_ok / ".deploy-backups").glob("*/browser-runtime/quota-bridge/background.js"))
             self.assertEqual(len(backup_matches), 1)
             self.assertEqual(backup_matches[0].read_text(encoding="utf-8"), "/* legacy worker */")
+            backup_v2_matches = list((install_ok / ".deploy-backups").glob("*/browser-runtime/quota-bridge/background.v2.js"))
+            self.assertEqual(len(backup_v2_matches), 1)
+            self.assertEqual(backup_v2_matches[0].read_text(encoding="utf-8"), "/* legacy v2 worker */")
 
-            # Scenario 2: Mid-batch failure triggers automatic rollback without touching retired background.js.
+            # Scenario 2: Mid-batch failure triggers automatic rollback without touching retired background.js / background.v2.js.
             fake_project = temp_root / "fake-project"
             (fake_project / "browser-runtime/quota-bridge").mkdir(parents=True)
-            (fake_project / "browser-runtime/quota-bridge/manifest.json").write_text('{"version":"2.0.0"}', encoding="utf-8")
-            (fake_project / "browser-runtime/quota-bridge/background.v2.js").write_text("/* new v2 */", encoding="utf-8")
+            (fake_project / "browser-runtime/quota-bridge/manifest.json").write_text('{"version":"3.0.0"}', encoding="utf-8")
+            (fake_project / "browser-runtime/quota-bridge/background.v3.js").write_text("/* new v3 */", encoding="utf-8")
             broken_manifest = temp_root / "broken-manifest.json"
             broken_manifest.write_text(json.dumps({
                 "schema": 1,
                 "resources": {
-                    "../browser-runtime/quota-bridge/background.v2.js": "browser-runtime/quota-bridge/background.v2.js",
+                    "../browser-runtime/quota-bridge/background.v3.js": "browser-runtime/quota-bridge/background.v3.js",
                     "../browser-runtime/quota-bridge/manifest.json": "browser-runtime/quota-bridge/manifest.json",
                     "../browser-runtime/quota-bridge/z-missing.js": "browser-runtime/quota-bridge/z-missing.js",
                 },
@@ -136,8 +144,9 @@ class RuntimeResourceTests(unittest.TestCase):
             install_fail = temp_root / "install-fail"
             bridge_fail = install_fail / "browser-runtime/quota-bridge"
             bridge_fail.mkdir(parents=True)
-            (bridge_fail / "manifest.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+            (bridge_fail / "manifest.json").write_text('{"version":"2.0.0"}', encoding="utf-8")
             (bridge_fail / "background.js").write_text("/* legacy worker intact */", encoding="utf-8")
+            (bridge_fail / "background.v2.js").write_text("/* legacy v2 worker intact */", encoding="utf-8")
 
             fail_res = subprocess.run(
                 [pwsh, "-NoProfile", "-Command", cmd],
@@ -151,9 +160,10 @@ class RuntimeResourceTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(fail_res.returncode, 0, "missing manifest file must fail and trigger rollback")
-            self.assertEqual((bridge_fail / "manifest.json").read_text(encoding="utf-8"), '{"version":"1.0.0"}')
-            self.assertFalse((bridge_fail / "background.v2.js").exists(), "newly copied file must be removed on rollback")
+            self.assertEqual((bridge_fail / "manifest.json").read_text(encoding="utf-8"), '{"version":"2.0.0"}')
+            self.assertFalse((bridge_fail / "background.v3.js").exists(), "newly copied file must be removed on rollback")
             self.assertEqual((bridge_fail / "background.js").read_text(encoding="utf-8"), "/* legacy worker intact */")
+            self.assertEqual((bridge_fail / "background.v2.js").read_text(encoding="utf-8"), "/* legacy v2 worker intact */")
             self.assertEqual(list(bridge_fail.glob("*.backup-*")), [])
 
 

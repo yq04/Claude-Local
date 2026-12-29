@@ -730,7 +730,7 @@ pub(crate) fn ensure_identity_slot(root: &Path, owner_id: &str) -> Result<PathBu
 pub(super) fn block(app: &tauri::AppHandle, root: &Path) -> Result<(), String> {
     private::directory(root)?;
     private::write(&root.join("identity-switch.pending"), b"1")?;
-    *app.state::<Browser>().session.lock().unwrap() = None;
+    app.state::<Browser>().clear_published_session();
     *app.state::<Browser>().host.lock().unwrap() = None;
     forget_start_url(app);
     Ok(())

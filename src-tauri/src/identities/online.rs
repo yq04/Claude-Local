@@ -358,20 +358,9 @@ pub struct WebMetadata {
 /// Normalizes a raw KYC status string against the fixed allowlist.
 pub(crate) fn normalize_kyc_status(raw: &str) -> Option<String> {
     let normalized = raw.trim().to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "not_required"
-            | "pending"
-            | "required"
-            | "in_progress"
-            | "completed"
-            | "approved"
-            | "verified"
-            | "failed"
-            | "declined"
-            | "expired"
-    )
-    .then_some(normalized)
+    crate::generated_specs::VALID_KYC_STATUSES
+        .contains(&normalized.as_str())
+        .then_some(normalized)
 }
 
 /// Normalizes an optional KYC check kind (`1..=32` ASCII `[a-z0-9_-]`).
@@ -407,54 +396,8 @@ pub async fn identities_quota_revision(app: tauri::AppHandle) -> Result<String, 
 
 /// Top-level `.claude.json` keys rewritten during normal CLI use (per-project stats, tips,
 /// feature-flag caches, counters). None is read by identity, quota or subscription state.
-const REVISION_IGNORED_CONFIG_KEYS: &[&str] = &[
-    "projects",
-    "tipsHistory",
-    "tipsHistoryByCommand",
-    "tipLifetimeShownCounts",
-    "numStartups",
-    "promptQueueUseCount",
-    "cachedGrowthBookFeatures",
-    "cachedGrowthBookFeaturesAt",
-    "cachedFeatureFlags",
-    "cachedFeatureFlagsAt",
-    "cachedStatsigGates",
-    "cachedDynamicConfigs",
-    "cachedExperimentData",
-    "cachedExperimentFeatures",
-    "cachedArtifactRoster",
-    "clientDataCacheSlots",
-    "skillUsage",
-    "pluginUsage",
-    "agentLastUsed",
-    "lastPlanModeUse",
-    "announcementImpressions",
-    "changelogLastFetched",
-    "closedIssuesLastChecked",
-    "autoCompactOffer",
-    "autoCompactWindowsCache",
-    "lowerAutoWindowAskedOf",
-    "lowerAutoWindowAnsweredBy",
-    "lowerAutoWindowTriedOn",
-    "stopHoldSecondsByAccount",
-    "autoModeEnvSetup",
-    "passesLastSeenByOrg",
-    "passesLastSeenRemaining",
-    "passesUpsellSeenCount",
-    "privacyCheckupCache",
-    "privacyCheckupShown",
-    "groveChoiceSeenAt",
-    "feedbackSurveyState",
-    "seenNotifications",
-    "seenSecurityWarnings",
-    "seenVividSundaeId",
-    "pluginUsageLspGraceAppliedIds",
-    "memoryUsageCount",
-    "lastReleaseNotesSeen",
-    "githubRepoPaths",
-    "githubWebConnectionStatusCache",
-    "remoteControlUpsellSeenCount",
-];
+const REVISION_IGNORED_CONFIG_KEYS: &[&str] =
+    crate::generated_specs::CLEANROOM_REVISION_IGNORED_KEYS;
 const REVISION_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1840,7 +1783,7 @@ fn metadata_entry(root: &Value, identity: &str, now_ms: u64) -> Option<WebMetada
 }
 
 pub(crate) fn read_metadata_root(vault: &Path) -> Option<Value> {
-    const MAX_WEB_META_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_WEB_META_BYTES: u64 = crate::generated_specs::MAX_WEB_META_BYTES;
     let path = vault.join("quota_web_metadata.json");
     let metadata = fs::symlink_metadata(&path).ok()?;
     if !metadata.is_file()

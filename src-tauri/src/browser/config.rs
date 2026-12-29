@@ -615,10 +615,7 @@ pub(crate) fn preflight_loopback_proxy(raw: &str) -> Result<(), String> {
     preflight_loopback_proxy_with_flag(raw, false)
 }
 
-const EXIT_TRACE_URLS: [&str; 2] = [
-    "https://1.1.1.1/cdn-cgi/trace",
-    "https://www.cloudflare.com/cdn-cgi/trace",
-];
+const EXIT_TRACE_URLS: &[&str] = crate::generated_specs::COUNTRY_TRACE_URLS;
 const EXIT_COUNTRY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const EXIT_CLIENT_POOL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const EXIT_CLIENT_POOL_MAX: usize = 16;
@@ -937,7 +934,7 @@ pub(crate) fn preflight_browser_launch_policy(
         machine,
         check_upstream_exit,
         allow_direct,
-        &EXIT_TRACE_URLS,
+        EXIT_TRACE_URLS,
     )
 }
 

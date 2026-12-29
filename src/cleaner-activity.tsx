@@ -7,8 +7,8 @@
 import { Button, Panel, cn } from 'cromma-ui';
 import { Refresh as ArrowClockwiseIcon } from 'cromma-ui/pika';
 import { useEffect, useRef, useState } from 'react';
-import {useI18n} from "./i18n";
-import { Channel } from '@tauri-apps/api/core';
+import {useI18n, tNativeError, type I18nKeyNoParams} from "./i18n";
+import { IpcChannel } from './ipc/client';
 export type Progress = {
     stage: string;
     status: 'running' | 'ok' | 'warning' | 'error';
@@ -27,13 +27,13 @@ export type Activity = {
     failed: boolean;
     warning?: boolean;
 };
-const labels: Record<string, string> = { delete:'直接删除',archive:'身份暂存',switch:'身份切换',identity:'身份管理',validate: '检查', clean: '逐项清理', verify: '复查', scan: '深度扫描', stop: '进程检查', system: '应用设置', browser: '浏览器操作', cli: 'CLI 安装', done: '结果' };
-const phaseLabels:Record<string,string>={...labels,identity:'准备身份操作',stop:'结束 Claude 进程',archive:'压缩暂存',compress:'写入加密归档',verify_archive:'验证身份归档',clear:'清空当前工作区',credentials:'处理登录凭据',restore:'恢复目标身份',cleanroom:'净室隔离与指纹对齐',commit:'保存身份状态',rollback:'恢复原有状态'};
+const labels: Record<string, I18nKeyNoParams> = { delete:'直接删除',archive:'身份暂存',switch:'身份切换',identity:'身份管理',validate: '检查', clean: '逐项清理', verify: '复查', scan: '深度扫描', stop: '进程检查', system: '应用设置', browser: '浏览器操作', cli: 'CLI 安装', done: '结果' };
+const phaseLabels:Record<string,I18nKeyNoParams>={...labels,identity:'准备身份操作',stop:'结束 Claude 进程',archive:'压缩暂存',compress:'写入加密归档',verify_archive:'验证身份归档',clear:'清空当前工作区',credentials:'处理登录凭据',restore:'恢复目标身份',cleanroom:'净室隔离与指纹对齐',commit:'保存身份状态',rollback:'恢复原有状态'};
 
 export type CleanroomMacroStageStatus = 'pending' | 'running' | 'ok' | 'warning' | 'error' | 'skipped';
 export type CleanroomMacroStage = {
     id: 'lock_guard' | 'cleanroom_vault' | 'exit_align';
-    labelKey: string;
+    labelKey: I18nKeyNoParams;
     status: CleanroomMacroStageStatus;
 };
 
@@ -174,7 +174,7 @@ export function useCleanupActivity() {
     }
     function channel(remap?: string) {
         const token = sequence.current;
-        return new Channel<Progress>(event => append({
+        return new IpcChannel<Progress>(event => append({
             ...event,
             stage: remap || event.stage,
             elapsed_ms: typeof event.elapsed_ms === 'number' && Number.isFinite(event.elapsed_ms) && event.elapsed_ms > 0
@@ -252,12 +252,12 @@ export function CleanupActivity({ activity,identity=false,showCleanroomBar=false
     const showSteps = identity && (activity.running || status !== 'ok' || resolvedSteps.length > 1);
     const macroStages = identity && showCleanroomBar ? summarizeCleanroomPipelineStages(activity.entries, activity.running, activity.failed) : [];
     return <Panel flat ref={panel} data-status={status} className={cn('cleanup-activity',identity&&'identity-operation', activity.running && 'activity-running', activity.failed && 'activity-failed',activity.warning&&'activity-warning')} aria-label={t(identity?'当前操作进度':"操作活动日志")}>
-    <div className="activity-header"><div>{activity.running ? <ArrowClockwiseIcon className="spin" size={17}/> : <span className="activity-result-symbol">{activity.failed||activity.warning ? '!' : '✓'}</span>}<strong>{activity.title?t(activity.title):activity.kind === 'clean' ? t("清理执行记录") : activity.kind === 'stop' ? t("进程操作记录") : activity.kind === 'system' ? t("电脑设置记录") : activity.kind === 'browser' ? t("浏览器操作记录") : activity.kind === 'identity' ? t("身份操作记录") : activity.kind === 'cli' ? t("CLI 安装记录") : t("扫描记录")}</strong><span className="activity-state">{activity.running ? t("运行中") : activity.failed ? t("已停止 · 请检查") : activity.warning?t('已完成 · 有提示'):t("已完成")}</span></div><div className="activity-header-actions"><time>{(elapsed / 1000).toFixed(1)} s</time><Button variant="ghost" size="small" type="button" className="activity-action-btn" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? t("收起日志") : t("展开日志")} [{activity.entries.length}]</Button>{!activity.running && <Button variant="ghost" size="small" type="button" className="activity-action-btn" data-activity-dismiss="" onClick={() => setDismissed(true)}>{t("关闭记录")}</Button>}</div></div>
+    <div className="activity-header"><div>{activity.running ? <ArrowClockwiseIcon className="spin" size={17}/> : <span className="activity-result-symbol">{activity.failed||activity.warning ? '!' : '✓'}</span>}<strong>{activity.title?tNativeError(activity.title):activity.kind === 'clean' ? t("清理执行记录") : activity.kind === 'stop' ? t("进程操作记录") : activity.kind === 'system' ? t("电脑设置记录") : activity.kind === 'browser' ? t("浏览器操作记录") : activity.kind === 'identity' ? t("身份操作记录") : activity.kind === 'cli' ? t("CLI 安装记录") : t("扫描记录")}</strong><span className="activity-state">{activity.running ? t("运行中") : activity.failed ? t("已停止 · 请检查") : activity.warning?t('已完成 · 有提示'):t("已完成")}</span></div><div className="activity-header-actions"><time>{(elapsed / 1000).toFixed(1)} s</time><Button variant="ghost" size="small" type="button" className="activity-action-btn" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? t("收起日志") : t("展开日志")} [{activity.entries.length}]</Button>{!activity.running && <Button variant="ghost" size="small" type="button" className="activity-action-btn" data-activity-dismiss="" onClick={() => setDismissed(true)}>{t("关闭记录")}</Button>}</div></div>
     {identity && showCleanroomBar && macroStages.length > 0 && <div className="cleanroom-macro-pipeline" aria-label={t('三段式净室切换管线')}>{macroStages.map(stage => <span key={stage.id} className={`cleanroom-macro-pill macro-${stage.status}`} data-macro-stage={stage.id} data-macro-status={stage.status}>{t(stage.labelKey)}</span>)}</div>}
-    {showSteps&&<ol className="identity-operation-steps" aria-label={t('实际执行阶段')}>{resolvedSteps.map((step,index)=><li key={index} className={`identity-operation-step step-${step.status}${activity.running&&index===resolvedSteps.length-1?' step-current':''}`} data-stage={step.stage} data-status={step.status} aria-current={activity.running&&index===resolvedSteps.length-1?'step':undefined}><span className="identity-operation-dot" aria-hidden="true">{step.status==='ok'?'✓':step.status==='error'||step.status==='warning'?'!':''}</span><span>{t(phaseLabels[step.stage]||step.stage)}</span>{step.total!==null&&<code>{step.current}/{step.total}</code>}</li>)}</ol>}
-    <div className={`activity-progress ${activity.running && !determinate ? 'indeterminate' : ''}`} role="progressbar" aria-label={identity?t('当前阶段进度'):t(labels[lastStage || 'scan'] || "操作进度")} aria-valuetext={identity?(count||t(activity.running?'处理中，尚无总量':'操作已结束')):undefined} aria-valuemin={0} aria-valuemax={100} aria-valuenow={determinate ? Math.round(fraction) : !activity.running && !activity.failed ? 100 : undefined}><span style={determinate ? { width: `${fraction}%` } : !activity.running && !activity.failed ? { width: '100%' } : { width: 0 }}/></div>
-    <div className="activity-current" role="status" aria-live="polite"><span>{t(last?.message || "准备中…")}{activity.running && <i className="activity-cursor">_</i>}</span>{count && <strong>{count}</strong>}</div>
+    {showSteps&&<ol className="identity-operation-steps" aria-label={t('实际执行阶段')}>{resolvedSteps.map((step,index)=><li key={index} className={`identity-operation-step step-${step.status}${activity.running&&index===resolvedSteps.length-1?' step-current':''}`} data-stage={step.stage} data-status={step.status} aria-current={activity.running&&index===resolvedSteps.length-1?'step':undefined}><span className="identity-operation-dot" aria-hidden="true">{step.status==='ok'?'✓':step.status==='error'||step.status==='warning'?'!':''}</span><span>{phaseLabels[step.stage]?t(phaseLabels[step.stage]):tNativeError(step.stage)}</span>{step.total!==null&&<code>{step.current}/{step.total}</code>}</li>)}</ol>}
+    <div className={`activity-progress ${activity.running && !determinate ? 'indeterminate' : ''}`} role="progressbar" aria-label={identity?t('当前阶段进度'):t(labels[lastStage || 'scan'] ?? "操作进度")} aria-valuetext={identity?(count||t(activity.running?'处理中，尚无总量':'操作已结束')):undefined} aria-valuemin={0} aria-valuemax={100} aria-valuenow={determinate ? Math.round(fraction) : !activity.running && !activity.failed ? 100 : undefined}><span style={determinate ? { width: `${fraction}%` } : !activity.running && !activity.failed ? { width: '100%' } : { width: 0 }}/></div>
+    <div className="activity-current" role="status" aria-live="polite"><span>{last?.message?tNativeError(last.message):t("准备中…")}{activity.running && <i className="activity-cursor">_</i>}</span>{count && <strong>{count}</strong>}</div>
     {open && <div className="activity-log" ref={logBox} role="log" aria-label={t("本次操作日志")} aria-live="off" onScroll={() => { const box = logBox.current; if (box)
-        follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40; }}>{activity.entries.map((entry, i) => <div className={`log-line log-${entry.status}`} key={i}><time>+{(entry.elapsed_ms / 1000).toFixed(2)}s</time><span className="log-tag">{entry.status === 'running' ? 'RUN' : entry.status === 'ok' ? 'OK' : entry.status === 'warning' ? 'NOTE' : 'FAIL'}</span><span>{t(entry.message)}{entry.total !== null && entry.total > 0 ? ` (${entry.current}/${entry.total})` : ''}</span></div>)}</div>}
+        follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40; }}>{activity.entries.map((entry, i) => <div className={`log-line log-${entry.status}`} key={i}><time>+{(entry.elapsed_ms / 1000).toFixed(2)}s</time><span className="log-tag">{entry.status === 'running' ? 'RUN' : entry.status === 'ok' ? 'OK' : entry.status === 'warning' ? 'NOTE' : 'FAIL'}</span><span>{tNativeError(entry.message)}{entry.total !== null && entry.total > 0 ? ` (${entry.current}/${entry.total})` : ''}</span></div>)}</div>}
   </Panel>;
 }

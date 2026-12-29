@@ -87,8 +87,8 @@ fn start_linux_companion(app: &tauri::AppHandle, urls: &[String]) -> Result<(), 
     let machine = config::machine()?;
     config.validate(&machine)?;
     let running = profile::running(&profile)?;
-    kill_switch::ensure_launch_route_healthy_when_triggered(app, Some(&slot), &config, &machine)?;
-    config::preflight_browser_launch_policy(&config, &machine, !running)?;
+    let options = config::LaunchOptions::for_purpose(config::LaunchPurpose::Verification);
+    launcher::BrowserLauncher::preflight(app, Some(&slot), &config, &machine, !running, options)?;
     if !running {
         profile::preferences(&profile, &config, &machine)?;
     }

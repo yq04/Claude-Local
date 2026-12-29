@@ -2529,3 +2529,180 @@ rules:
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn wave2a_yaml_ast_anchors_merge_keys_flow_collections_block_scalars_and_billion_laughs_guard() {
+        // 1. Anchors & `<<:` merge keys on listeners + flow sequences/maps + quoted escapes + secret skipping.
+        let yaml_with_anchors = r#"
+x-listener-base: &slot_base
+  type: mixed
+  listen: localhost
+  udp: false
+listeners:
+  - <<: *slot_base
+    name: slot-alpha
+    port: 7899
+    proxy: "US-Res-A"
+  - { <<: *slot_base, name: 'slot-beta''s', port: 7901, proxy: "US-Res-B" }
+  - name: exposed-slot
+    type: mixed
+    listen: 0.0.0.0
+    port: 7902
+    proxy: "US-Res-A"
+proxies:
+  - name: "SecretNode"
+    password: "DO_NOT_ALLOCATE_OR_LEAK_SECRET_999"
+tun:
+  enable: true
+  strict-route: true
+  inet4-address:
+    - 198.18.0.1/30
+  inet6-address:
+    - fdfe:dcba:9876::1/126
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver: ["https://1.1.1.1/dns-query#US-Res-A&h3=true"]
+rules: [
+  "GEOIP,LAN,DIRECT",
+  "GEOIP,PRIVATE,DIRECT",
+  "DOMAIN-SUFFIX,claude.ai,US-Res-A",
+  "DOMAIN-SUFFIX,withpersona.com,US-Res-A",
+  "DOMAIN-SUFFIX,sift.com,US-Res-A",
+  "DOMAIN-SUFFIX,hexagon-cdn.com,US-Res-A",
+  "DOMAIN-KEYWORD,datadoghq,US-Res-A",
+  "MATCH,DIRECT"
+]
+"#;
+        let audit = audit_mihomo_yaml_structure(yaml_with_anchors, Some("mihomo"));
+        assert!(audit.dns_projection_complete);
+        assert!(audit.dns_has_remote_doh);
+        assert_eq!(audit.tun_enabled, Some(true));
+        assert_eq!(audit.tun_strict_route, Some(true));
+        assert_eq!(audit.dedicated_listener_ports, vec![7899, 7901, 7902]);
+        assert_eq!(audit.dedicated_listener_exposed_ports, vec![7902]);
+        assert_eq!(audit.dedicated_listener_udp_ports, vec![7902]);
+        assert_eq!(audit.shared_listener_target_groups, vec![":7899 / :7902".to_string()]);
+        assert!(audit.has_claude_rules);
+        assert!(audit.has_persona_rules);
+        assert!(audit.has_sift_rules);
+        assert!(audit.has_telemetry_rules);
+        let serialized = serde_json::to_string(&audit).unwrap();
+        assert!(!serialized.contains("DO_NOT_ALLOCATE_OR_LEAK_SECRET_999"));
+        assert!(!serialized.contains("SecretNode"));
+
+        // 2. Block scalars (`|` and `>`) parse cleanly without breaking sibling keys.
+        let block_scalar_yaml = r#"
+notes: |
+  line one
+  line two
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://1.1.1.1/dns-query
+rules:
+  - DOMAIN-SUFFIX,claude.ai,DIRECT
+  - DOMAIN-SUFFIX,claude.ai,US-Res
+"#;
+        let bs_audit = audit_mihomo_yaml_structure(block_scalar_yaml, Some("mihomo"));
+        assert!(bs_audit.dns_projection_complete);
+        assert!(!bs_audit.has_claude_rules, "preceding DIRECT rule must still shadow later claude.ai rule");
+
+        // 3. Billion Laughs exponential alias expansion bomb MUST trip parser safety quota without OOM or hang!
+        let mut bomb = String::from("a0: &a0 [\"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\"]\n");
+        for i in 1..=12 {
+            bomb.push_str(&format!(
+                "a{i}: &a{i} [*a{}, *a{}, *a{}, *a{}, *a{}, *a{}]\n",
+                i - 1,
+                i - 1,
+                i - 1,
+                i - 1,
+                i - 1,
+                i - 1
+            ));
+        }
+        bomb.push_str("dns:\n  enable: true\n  nameserver:\n    - https://1.1.1.1/dns-query\n");
+        let bomb_doc = yaml_ast::parse_yaml_document(&bomb);
+        assert!(
+            bomb_doc.had_limits_or_errors,
+            "Billion Laughs alias bomb must trigger quota fail-closed"
+        );
+        let bomb_audit = audit_mihomo_yaml_structure(&bomb, Some("mihomo"));
+        assert!(!bomb_audit.dns_projection_complete);
+    }
+
+    #[test]
+    fn wave2a_native_adapter_snapshots_and_smhnr_dpapi_security_probe_trait() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        // 1. Adapter snapshots replicate virtual-switch-before-TUN ordering and link-local/ULA IPv6 DNS leak detection.
+        let adapters = vec![
+            system_net::AdapterSnapshot {
+                header: "tailscale tailscale tunnel (wintun userspace tunnel)".into(),
+                disconnected: false,
+                shared_campus_suffix: false,
+                ipv4s: vec![Ipv4Addr::new(100, 64, 1, 2)],
+                ipv6s: vec![],
+                has_gateway: false,
+                dns_ipv4s: vec![Ipv4Addr::new(100, 100, 100, 100)],
+                dns_ipv6s: vec![],
+                has_tun_ipv6_dns: false,
+            },
+            system_net::AdapterSnapshot {
+                header: "wi-fi intel(r) wi-fi 6e ax211".into(),
+                disconnected: false,
+                shared_campus_suffix: false,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 50, 12)],
+                ipv6s: vec!["240e:3b3:1234::1".parse::<Ipv6Addr>().unwrap()],
+                has_gateway: true,
+                dns_ipv4s: vec![Ipv4Addr::new(127, 0, 0, 1)],
+                dns_ipv6s: vec!["fe80::1".parse::<Ipv6Addr>().unwrap()],
+                has_tun_ipv6_dns: false,
+            },
+        ];
+        let mut audit = system_net::evaluate_adapter_snapshots(adapters);
+        assert!(!audit.tun_adapter_active, "Tailscale Wintun must not trigger tun_adapter_active");
+        assert!(audit.global_ipv6_active);
+        assert!(audit.secondary_plaintext_dns_active, "physical NIC fe80:: DNS must trigger leak");
+        assert_eq!(audit.lan_ipv4_candidates, vec!["192.168.50.12".to_string()]);
+
+        // 2. Synthetic SystemSecurityProbe tests SMHNR + DPAPI Claude/Anthropic counting with zero secret leakage.
+        struct MockSecurityProbe {
+            smhnr: Option<bool>,
+            targets: Option<Vec<String>>,
+        }
+        impl system_net::SystemSecurityProbe for MockSecurityProbe {
+            fn read_smhnr_disabled(&self) -> Option<bool> {
+                self.smhnr
+            }
+            fn list_dpapi_credential_targets(&self) -> Option<Vec<String>> {
+                self.targets.clone()
+            }
+        }
+        let mock = MockSecurityProbe {
+            smhnr: Some(true),
+            targets: Some(vec![
+                "Claude Code-credentials".into(),
+                "legacy_anthropic_api_secret_name".into(),
+                "git:https://github.com".into(),
+                "MicrosoftAccount:user=test".into(),
+            ]),
+        };
+        system_net::apply_system_security_probes(&mut audit, &mock);
+        assert_eq!(audit.smhnr_disabled, Some(true));
+        assert_eq!(audit.dpapi_claude_credential_count, Some(2));
+
+        let serialized = serde_json::to_string(&audit).unwrap();
+        assert!(serialized.contains("\"smhnr_disabled\":true"));
+        assert!(serialized.contains("\"dpapi_claude_credential_count\":2"));
+        assert!(!serialized.contains("legacy_anthropic_api_secret_name"));
+        assert!(!serialized.contains("Claude Code-credentials"));
+
+        // 3. Backward compatibility: legacy JSON missing smhnr_disabled/dpapi_claude_credential_count deserializes cleanly.
+        let legacy_json = r#"{"tun_adapter_active":true,"secondary_plaintext_dns_active":false,"lan_ipv4_candidates":[],"public_wan_detected":false}"#;
+        let parsed: SystemNetworkAudit = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.smhnr_disabled, None);
+        assert_eq!(parsed.dpapi_claude_credential_count, None);
+    }
