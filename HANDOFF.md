@@ -1,5 +1,5 @@
 <!--
-[INPUT]: v0.5.0 Phase 1-5 full-stack architectural milestone staged locally atop immutable v0.4.20 Latest (9809eeb00a146af8e496b8bc2440c5be2837057c); see docs/RELEASE_NOTES_0.5.0.md and docs/RELEASE_VERIFICATION_0.4.20.md.
+[INPUT]: Published immutable v0.5.0 Latest (5366d6614e5ba1df18bd1626d94582147bc177b2, 2026-12-29T05:56:36Z); see docs/RELEASE_NOTES_0.5.0.md and docs/RELEASE_VERIFICATION_0.5.0.md.
 [OUTPUT]: Lean active session handoff (<= 18 KB) covering current baseline, product/persistence hard boundaries, active status, completed Phase 0->5 architecture summary, release checklist and irreducible operational redlines.
 [POS]: Root active handoff for zero-context sessions; historical v0.1.0-v0.4.19 log is archived verbatim at docs/archive/HANDOFF_v0.1_v0.4.19.md and workstation-private receipts stay strictly in gitignored .local/.
 [PROTOCOL]: Keep HANDOFF.md <= 28 KB (target <= 18 KB) and UTF-8 no-BOM + pure LF; never append chronological changelogs here — convert recurring bugs into L1-L4 machine constraints (`scripts/ci_guard.py` / tests / specs) and verify with `python scripts/ci_guard.py`.
@@ -11,10 +11,9 @@
 
 ---
 
-## 1. 当前基线与 `v0.5.0` 落地进展
+## 1. 当前基线与已发布交付（`v0.5.0` Latest）
 
-- **上一个已发布不可变基线（`v0.4.20`）**：`v0.4.20` 固定于 [`9809eeb00a146af8e496b8bc2440c5be2837057c`](https://github.com/yq04/Claude-Local/commit/9809eeb00a146af8e496b8bc2440c5be2837057c)（详见 [`docs/RELEASE_NOTES_0.4.20.md`](docs/RELEASE_NOTES_0.4.20.md) 与 [`docs/RELEASE_VERIFICATION_0.4.20.md`](docs/RELEASE_VERIFICATION_0.4.20.md)）；所有历史标签 `v0.1.0`–`v0.4.20` 均不可移动或覆写。
-- **当前候选版本（`v0.5.0`，Phase 1–5 全部落地待 Stage-1 发布）**：6 处版本号已同步递增至 `0.5.0`，双语发布说明已定稿于 [`docs/RELEASE_NOTES_0.5.0.md`](docs/RELEASE_NOTES_0.5.0.md)（`RELEASE_VERIFICATION_0.5.0.md` 待 Stage-2 另起提交落盘）。
+- **当前已发布不可变基线（`v0.5.0`）**：`v0.5.0` 于 `2026-12-29T05:56:36Z` 发布为 [GitHub Release Latest](https://github.com/yq04/Claude-Local/releases/tag/v0.5.0)，带附注标签固定于 [`5366d6614e5ba1df18bd1626d94582147bc177b2`](https://github.com/yq04/Claude-Local/commit/5366d6614e5ba1df18bd1626d94582147bc177b2)（详见 [`docs/RELEASE_NOTES_0.5.0.md`](docs/RELEASE_NOTES_0.5.0.md) 与 [`docs/RELEASE_VERIFICATION_0.5.0.md`](docs/RELEASE_VERIFICATION_0.5.0.md)）；中性 NSIS 111 文件隐私审计、GitHub 服务端摘要与本机零中断全量热部署 6 路 SHA-256 均已 100% 对齐，所有历史标签 `v0.1.0`–`v0.5.0` 保持不可变。
 - **接手首要命令**：任何新会话开始前先执行 `git status --short && git log -n 3 --oneline` 核对工作区；`AGENTS.md` 含本地未提交规则，**严禁**执行 `git add .`、`git commit -a`、`git reset --hard` 或暂存 `AGENTS.md` 与 `.local/`。
 
 ---
@@ -37,7 +36,7 @@
 
 ## 3. 当前状态与待办
 
-- **无技术阻塞**：`v0.5.0`（Phase 1–5 全部工程改造）均已落盘并通过单域验收，待执行全量串行回归（Rust Release 测试 / Bun / 离线 Python / Playwright / E2E）、中性 NSIS 打包审计、用户授权后的 Stage-1 提交发版与 Stage-2 验证记录落盘。
+- **干净基线、无阻塞**：`v0.5.0`（Phase 1–5 全部工程改造）已完成全栈回归（`ci_guard` 6/6、`bun test` 273/273、Playwright 120+76、Clippy 0/0、Release Rust 580/580、12 套 Python 204/204）、中性 NSIS 111 文件审计、本机零中断全量热部署（6 路 SHA-256 对齐、`background.v2.js` 已清理、`missingClaudeCount == 0`）、Stage-1 发布与 Stage-2 核验落盘；后续新需求直接基于 `v0.5.0` 推进即可。
 - **遗留工作区行尾提示**：Git 索引 `i/crlf = 0`，本机旧工作树部分未触碰历史文件磁盘为 CRLF；CI 干净检出跑严格 `python scripts/ci_guard.py`，本机排查未改文件时使用 `python scripts/ci_guard.py --eol-mode=index`。
 
 ---
@@ -47,11 +46,11 @@
 | 阶段 | 状态 | 核心交付 |
 | :---: | :---: | :--- |
 | **Phase 0** | 已发 `v0.4.20` | 全栈安全并发加固；`scripts/ci_guard.py`；CI `clippy -D warnings`；`HANDOFF.md` 归档瘦身 |
-| **Phase 1** | 已落地 `v0.5.0` | 7 份 `spec/*.json` + 3 套生成器（`gen_specs`/`gen_ipc_bindings`/`gen_i18n_types`）+ `src/ipc/client.ts` 唯一网关 + `build.rs` 新鲜度 + `lock_rank.rs` 双车道锁序 |
-| **Phase 2** | 已落地 `v0.5.0` | YAML 1.2 AST `mihomo.rs` + Win32 `GetAdaptersAddresses` + SMHNR/DPAPI 只读体检；`SwitchTx<S>` / `ImmediateWriteTx` / `VaultUnitOfWork`；`browser/network/` + `KillSwitchFsm` + `BrowserLauncher` + `loopback_http.rs` + MV3 `v3.0.0` |
-| **Phase 3** | 已落地 `v0.5.0` | 原生 `--sentinel-hook`（~5ms）& `--relay-engine`（6 算子 + `cr -Status` 5m Prompt Cache）；`usage.rs` O(1) 流式解析；`usage_logs.rs` 全 SQLite 分页下推 |
-| **Phase 4** | 已落地 `v0.5.0` | 四大上帝 TSX 拆解（`-2,944` 行）+ 共享 `<RelayStrategyForm />`/`useMonitorWindowState`；全仓 CSS `@layer`（`!important` `84 -> 3`） |
-| **Phase 5** | 已落地 `v0.5.0` | `feature-map.json`（112/112）+ 无头 `--driver`/`--driver-http` E2E + 6 进程写锁压测 + PS1↔Rust 差分测试 + 4 份 TLA+ 规范（`docs/formal/*.tla`）+ 5 个 `pstack` 技能（`skills/cl-*/SKILL.md`） |
+| **Phase 1** | 已发 `v0.5.0` | 7 份 `spec/*.json` + 3 套生成器（`gen_specs`/`gen_ipc_bindings`/`gen_i18n_types`）+ `src/ipc/client.ts` 唯一网关 + `build.rs` 新鲜度 + `lock_rank.rs` 双车道锁序 |
+| **Phase 2** | 已发 `v0.5.0` | YAML 1.2 AST `mihomo.rs` + Win32 `GetAdaptersAddresses` + SMHNR/DPAPI 只读体检；`SwitchTx<S>` / `ImmediateWriteTx` / `VaultUnitOfWork`；`browser/network/` + `KillSwitchFsm` + `BrowserLauncher` + `loopback_http.rs` + MV3 `v3.0.0` |
+| **Phase 3** | 已发 `v0.5.0` | 原生 `--sentinel-hook`（~5ms）& `--relay-engine`（6 算子 + `cr -Status` 5m Prompt Cache）；`usage.rs` O(1) 流式解析；`usage_logs.rs` 全 SQLite 分页下推 |
+| **Phase 4** | 已发 `v0.5.0` | 四大上帝 TSX 拆解（`-2,944` 行）+ 共享 `<RelayStrategyForm />`/`useMonitorWindowState`；全仓 CSS `@layer`（`!important` `84 -> 3`） |
+| **Phase 5** | 已发 `v0.5.0` | `feature-map.json`（112/112）+ 无头 `--driver`/`--driver-http` E2E + 6 进程写锁压测 + PS1↔Rust 差分测试 + 4 份 TLA+ 规范（`docs/formal/*.tla`）+ 5 个 `pstack` 技能（`skills/cl-*/SKILL.md`） |
 
 ### 标准串行验证与发版速查（严禁并发跑 Vite / Cargo Release）
 
@@ -80,7 +79,7 @@
 
 ## 6. 核心入口快速导航
 
-- **规则、真源与形式化地图**：[`AGENTS.md`](AGENTS.md)（本地禁提）、[`CLAUDE.md`](CLAUDE.md)、[`feature-map.json`](feature-map.json)、[`spec/version.json`](spec/version.json)、[`docs/formal/README.md`](docs/formal/README.md)、[`skills/cl-spec-sync/SKILL.md`](skills/cl-spec-sync/SKILL.md)、[`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md)、[`docs/RELEASE_NOTES_0.5.0.md`](docs/RELEASE_NOTES_0.5.0.md)
+- **规则、真源与形式化地图**：[`AGENTS.md`](AGENTS.md)（本地禁提）、[`CLAUDE.md`](CLAUDE.md)、[`feature-map.json`](feature-map.json)、[`spec/version.json`](spec/version.json)、[`docs/formal/README.md`](docs/formal/README.md)、[`skills/cl-spec-sync/SKILL.md`](skills/cl-spec-sync/SKILL.md)、[`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md)、[`docs/RELEASE_NOTES_0.5.0.md`](docs/RELEASE_NOTES_0.5.0.md)、[`docs/RELEASE_VERIFICATION_0.5.0.md`](docs/RELEASE_VERIFICATION_0.5.0.md)
 - **CI 与护栏套件**：[`.github/workflows/checks.yml`](.github/workflows/checks.yml)、[`scripts/ci_guard.py`](scripts/ci_guard.py)、[`scripts/gen_specs.py`](scripts/gen_specs.py)、[`scripts/gen_ipc_bindings.py`](scripts/gen_ipc_bindings.py)、[`scripts/gen_i18n_types.py`](scripts/gen_i18n_types.py)、[`scripts/test-driver-e2e.py`](scripts/test-driver-e2e.py)、[`scripts/test-multiprocess-ledger.py`](scripts/test-multiprocess-ledger.py)、[`scripts/test-relay-engine-differential.py`](scripts/test-relay-engine-differential.py)
 - **Rust 原生核心**：[`src-tauri/src/main.rs`](src-tauri/src/main.rs)、[`src-tauri/src/driver.rs`](src-tauri/src/driver.rs)、[`src-tauri/src/lock_rank.rs`](src-tauri/src/lock_rank.rs)、[`src-tauri/src/identities/switch_tx.rs`](src-tauri/src/identities/switch_tx.rs)、[`src-tauri/src/identities/unit_of_work.rs`](src-tauri/src/identities/unit_of_work.rs)、[`src-tauri/src/identities/orchestrator/relay_engine.rs`](src-tauri/src/identities/orchestrator/relay_engine.rs)、[`src-tauri/src/browser/kill_switch_fsm.rs`](src-tauri/src/browser/kill_switch_fsm.rs)、[`src-tauri/src/browser/loopback_http.rs`](src-tauri/src/browser/loopback_http.rs)、[`src-tauri/src/risk_check/yaml_ast.rs`](src-tauri/src/risk_check/yaml_ast.rs)
 - **前端与双语**：[`src/main.tsx`](src/main.tsx)、[`src/ipc/client.ts`](src/ipc/client.ts)、[`src/i18n.ts`](src/i18n.ts)、[`src/identities.tsx`](src/identities.tsx)、[`src/index.css`](src/index.css)、[`src/locales/zh.yaml`](src/locales/zh.yaml)、[`src/locales/en.yaml`](src/locales/en.yaml)
